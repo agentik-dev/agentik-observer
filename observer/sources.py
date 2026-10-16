@@ -1,0 +1,677 @@
+"""The sources, all read-only (observer-r1 section 3.2).
+
+Pure readers: each takes paths or text and returns dicts, and none decides a
+verdict. Every child goes through `guard.run`, every transcript read through
+`guard.read_tail`; nothing here writes. `gather` joins the readers into one dict
+per session, the input `verdict.decide` reads.
+
+Times are epoch floats. A file that is absent reads None; a file that is present
+but unreadable or misshapen reads None and adds `{path, what}` to the session's
+`errors`, which the verdict and the record name.
+"""
+import datetime
+import glob
+import json
+import os
+import re
+
+from observer import guard
+
+ZONES = ("clear", "notice", "wind-down", "reserve", "exhausted")
+STAMPS = ("activity.json", "helper-activity.json", "turn-ended.json")
+UNTIMED = ("api-request-blob", "last-prompt", "mode", "permission-mode", "atis-latch",
+           "file-history-snapshot", "ai-title", "cost-state")
+AGENTS = "agentik-agents"
+PS_ARGV = ["ps", "-axo", "pid,ppid,etime,command"]
+
+# claude's options that take the next word as their value; any other option is a flag
+CLAUDE_VALUED = ("--session-id", "--resume", "-r", "--model", "--permission-mode", "--settings",
+                 "--add-dir", "--plugin-dir", "--append-system-prompt", "--system-prompt",
+                 "--mcp-config", "--allowedTools", "--allowed-tools", "--disallowedTools",
+                 "--disallowed-tools", "--agents", "--agent", "--fallback-model",
+                 "--output-format", "--input-format", "--max-turns", "--setting-sources",
+                 "--betas", "--name")
+SID = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+GLOB_WORD = re.compile(r"\S*\*\S*")
+
+
+# ---- time ------------------------------------------------------------------
+
+def parse_iso(text):
+    """An ISO 8601 time as an epoch float; None when it is not one. A time
+    without a zone is read as UTC."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return when.timestamp()
+
+
+def iso(epoch):
+    """An epoch as `YYYY-MM-DDTHH:MM:SSZ`, UTC."""
+    if epoch is None:
+        return None
+    when = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def etime_seconds(text):
+    """`ps`'s elapsed time, `[[dd-]hh:]mm:ss`, in seconds; None when misshapen."""
+    days = 0
+    if "-" in text:
+        head, text = text.split("-", 1)
+        if not head.isdigit():
+            return None
+        days = int(head)
+    parts = text.split(":")
+    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return days * 86400 + seconds
+
+
+def natural(name):
+    """A sort key that orders `2026-10-16-10` after `2026-10-16-9`."""
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"(\d+)", name)]
+
+
+# ---- files -----------------------------------------------------------------
+
+def _read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def read_json(path, errors=None):
+    """A JSON file's value; None when absent, or unreadable or misshapen (noted)."""
+    try:
+        text = _read_text(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if errors is not None:
+            errors.append({"path": path, "what": "unreadable: %s" % (exc.strerror or exc)})
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        if errors is not None:
+            errors.append({"path": path, "what": "misshapen: not JSON"})
+        return None
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def _stamp(path, errors, keys=("at",)):
+    """A one-line stamp `{..., "at": <epoch float>}`; None when absent or misshapen."""
+    value = read_json(path, errors)
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not all(isinstance(value.get(k), (int, float)) for k in keys):
+        errors.append({"path": path, "what": "misshapen: no epoch %s" % "/".join(keys)})
+        return None
+    return value
+
+
+# ---- processes -------------------------------------------------------------
+
+def _claude_args(words):
+    """(options, prompt) of a claude command line after its program word."""
+    options, i = {}, 0
+    while i < len(words):
+        word = words[i]
+        if not word.startswith("-") or word == "-":
+            break
+        if "=" in word and word.startswith("--"):
+            name, value = word.split("=", 1)
+            options[name] = value
+            i += 1
+        elif word in CLAUDE_VALUED and i + 1 < len(words):
+            value = words[i + 1]
+            if word in ("--resume", "-r") and not SID.match(value):
+                options[word] = None
+                i += 1
+            else:
+                options[word] = value
+                i += 2
+        else:
+            options[word] = True
+            i += 1
+    return options, " ".join(words[i:])
+
+
+def _launcher(words):
+    """The respawn launcher's facts when the command is one: its form and `--chain`."""
+    names = [os.path.basename(w) for w in words]
+    form = None
+    for i, name in enumerate(names):
+        if name == "agentik-session" and "run" in names[i + 1:i + 2]:
+            form, rest = "agentik-session run", words[i + 2:]
+            break
+        if name == "-m" and words[i + 1:i + 3] == ["claude_session", "run"]:
+            form, rest = "python -m claude_session run", words[i + 3:]
+            break
+    if form is None:
+        return None
+    chain, profile = None, None
+    for i, word in enumerate(rest):
+        if word == "--":
+            break
+        if word == "--chain" and i + 1 < len(rest):
+            chain = rest[i + 1]
+        elif word.startswith("--chain="):
+            chain = word.split("=", 1)[1]
+        elif word == "--profile" and i + 1 < len(rest):
+            profile = rest[i + 1]
+    return {"form": form, "chain": chain, "profile": profile}
+
+
+def loop_glob(prompt):
+    """The charter glob a `/loop` prompt names, as written; None without one."""
+    if not prompt or not prompt.startswith("/loop"):
+        return None
+    for word in GLOB_WORD.findall(prompt):
+        word = word.strip("`'\".,;:()")
+        if word.endswith(".md"):
+            return word
+    return None
+
+
+def processes(ps_text):
+    """The `ps -axo pid,ppid,etime,command` listing, read: one dict per process.
+
+    Each: `pid`, `ppid`, `elapsed` (seconds), `command`, and `claude` (whether its
+    program is `claude`; a shell whose text merely holds `claude --session-id` is
+    not one). A claude process also has `sid` (from `--session-id` or `--resume`,
+    None without one), `model`, `resumed`, `prompt` (the first prompt), `loop`
+    (the prompt when it is a `/loop` line), `glob` (the charter glob it names)
+    and `launcher` (the respawn launcher's facts when it is the parent: `pid`,
+    `form`, `chain`, `profile`).
+    """
+    rows = []
+    for line in ps_text.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        rows.append({"pid": int(parts[0]), "ppid": int(parts[1]),
+                     "elapsed": etime_seconds(parts[2]), "command": parts[3], "claude": False})
+    by_pid = {row["pid"]: row for row in rows}
+    for row in rows:
+        words = row["command"].split()
+        if os.path.basename(words[0]) != "claude":
+            continue
+        options, prompt = _claude_args(words[1:])
+        sid = options.get("--session-id") or options.get("--resume") or options.get("-r")
+        parent = by_pid.get(row["ppid"])
+        launcher = _launcher(parent["command"].split()) if parent else None
+        if launcher:
+            launcher["pid"] = parent["pid"]
+        model = options.get("--model")
+        row.update({"claude": True, "sid": sid if isinstance(sid, str) and SID.match(sid) else None,
+                    "model": model if isinstance(model, str) else None,
+                    "resumed": "--resume" in options or "-r" in options,
+                    "prompt": prompt, "loop": prompt if prompt.startswith("/loop") else None,
+                    "glob": loop_glob(prompt), "launcher": launcher})
+    return rows
+
+
+# ---- the session plugin's root ---------------------------------------------
+
+def session_dir(root, sid):
+    """One session's state directory, every stamp as an epoch float or None.
+
+    Keys: `dir`, `exists`, `readable`, `errors`, `activity`, `helper_activity`,
+    `turn_ended`, `calls` (one `{path, at}` per open helper call), `limited`,
+    `respawn`, `charter_path`, `meter` (with `ts_at` and `started_at`),
+    `request`, `respawn_config` (`resolved.json`'s `session.respawn`).
+    """
+    path = os.path.join(root, "sessions", sid)
+    out = {"sid": sid, "dir": path, "exists": os.path.isdir(path), "readable": False,
+           "errors": [], "activity": None, "helper_activity": None, "turn_ended": None,
+           "calls": [], "limited": None, "respawn": None, "charter_path": None, "meter": None,
+           "request": None, "respawn_config": None}
+    if not out["exists"]:
+        return out
+    try:
+        names = os.listdir(path)
+    except OSError as exc:
+        out["errors"].append({"path": path, "what": "unreadable: %s" % (exc.strerror or exc)})
+        return out
+    out["readable"] = True
+    errors = out["errors"]
+    join = lambda name: os.path.join(path, name)  # noqa: E731
+    out["activity"] = _stamp(join("activity.json"), errors)
+    out["helper_activity"] = _stamp(join("helper-activity.json"), errors)
+    out["turn_ended"] = _stamp(join("turn-ended.json"), errors)
+    out["limited"] = _stamp(join("limited.json"), errors)
+    out["respawn"] = _stamp(join("respawn.json"), errors, keys=("written",))
+    charter = read_json(join("charter.json"), errors)
+    if isinstance(charter, dict) and isinstance(charter.get("path"), str):
+        out["charter_path"] = charter["path"]
+    elif charter is not None:
+        errors.append({"path": join("charter.json"), "what": "misshapen: no path"})
+    meter = read_json(join("meter.json"), errors)
+    if isinstance(meter, dict):
+        meter["ts_at"] = parse_iso(meter.get("ts"))
+        meter["started_at"] = parse_iso(meter.get("started"))
+        out["meter"] = meter
+    elif meter is not None:
+        errors.append({"path": join("meter.json"), "what": "misshapen: not an object"})
+    request = read_json(join("request.json"), errors)
+    if isinstance(request, dict):
+        out["request"] = request
+    resolved = read_json(join("resolved.json"), errors)
+    if isinstance(resolved, dict):
+        respawn = (resolved.get("session") or {}).get("respawn")
+        if isinstance(respawn, dict):
+            out["respawn_config"] = respawn
+    if "calls" in names:
+        calls_dir = join("calls")
+        try:
+            call_names = sorted(os.listdir(calls_dir))
+        except OSError:
+            call_names = []
+        for name in call_names:
+            call_path = os.path.join(calls_dir, name)
+            value = read_json(call_path, errors)
+            at = value.get("at") if isinstance(value, dict) else None
+            if not isinstance(at, (int, float)):
+                at = _mtime(call_path)
+            out["calls"].append({"path": call_path, "at": at})
+    return out
+
+
+def session_ids(root):
+    """The sids with a state directory, sorted."""
+    try:
+        return sorted(n for n in os.listdir(os.path.join(root, "sessions"))
+                      if os.path.isdir(os.path.join(root, "sessions", n)))
+    except OSError:
+        return []
+
+
+def ledger(root):
+    """`ledger.jsonl`: `{"sessions": {sid: [ended, ...]}, "chains": [...], "errors": [...]}`.
+
+    A session row has no `kind` and an `ended`; a chain line is `restart` or
+    `stop`, with `chain`, `at`, `from_session` and `to_session`.
+    """
+    path = os.path.join(root, "ledger.jsonl")
+    out = {"path": path, "sessions": {}, "chains": [], "errors": []}
+    try:
+        text = _read_text(path)
+    except FileNotFoundError:
+        return out
+    except OSError as exc:
+        out["errors"].append({"path": path, "what": "unreadable: %s" % (exc.strerror or exc)})
+        return out
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            out["errors"].append({"path": path, "what": "misshapen: line %d not JSON" % n})
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("kind")
+        if kind in ("restart", "stop"):
+            out["chains"].append({"kind": kind, "chain": row.get("chain"), "at": parse_iso(row.get("at")),
+                                  "from_session": row.get("from_session") or row.get("session"),
+                                  "to_session": row.get("to_session"), "line": n})
+        elif kind is None and isinstance(row.get("session"), str):
+            ended = parse_iso(row.get("ended"))
+            if ended is not None:
+                out["sessions"].setdefault(row["session"], []).append(ended)
+    return out
+
+
+ALL_CHAINS = "*"
+
+
+def stop_path(root, chain):
+    """`respawn/<chain>/STOP`, or `respawn/STOP` for every chain."""
+    if chain == ALL_CHAINS:
+        return os.path.join(root, "respawn", "STOP")
+    return os.path.join(root, "respawn", chain, "STOP")
+
+
+def stop_files(root):
+    """The owner's holds, `{chain: mtime}`; `respawn/STOP`, which holds every chain, is `*`."""
+    base = os.path.join(root, "respawn")
+    out = {}
+    if os.path.isfile(stop_path(root, ALL_CHAINS)):
+        out[ALL_CHAINS] = _mtime(stop_path(root, ALL_CHAINS))
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for name in names:
+        if os.path.isfile(stop_path(root, name)):
+            out[name] = _mtime(stop_path(root, name))
+    return out
+
+
+def band(root):
+    """`admission/band.json`'s reset time, `{path, resets_at}`; None when absent."""
+    path = os.path.join(root, "admission", "band.json")
+    value = read_json(path)
+    if not isinstance(value, dict):
+        return None
+    return {"path": path, "resets_at": parse_iso(value.get("resetsAt"))}
+
+
+# ---- the relay's root ------------------------------------------------------
+
+def _night_reason(status):
+    reason = status.get("reason") or ""
+    state = status.get("state") or ""
+    if not reason and ":" in state:
+        reason = state.split(":", 1)[1]
+    return reason
+
+
+def nights(relay_root):
+    """The newest night per repo root: `{realpath(root): {...}}`.
+
+    Newest by name, in natural order. A night without `root` joins no repo and is
+    ignored. Each: `night`, `path`, `state`, `reason`, `pid`, `mtime` (its stop
+    time, the relay's last write), `rows`, `resume`, `root`.
+    """
+    base = os.path.join(relay_root, "nights")
+    try:
+        names = sorted(os.listdir(base), key=natural)
+    except OSError:
+        return {}
+    out = {}
+    for name in names:
+        path = os.path.join(base, name, "status.json")
+        status = read_json(path)
+        if not isinstance(status, dict) or not isinstance(status.get("root"), str):
+            continue
+        rows = [r for r in status.get("rows") or [] if isinstance(r, dict)]
+        resume = [r for r in status.get("resume") or [] if isinstance(r, str)]
+        out[os.path.realpath(status["root"])] = {
+            "night": status.get("night") or name, "path": path, "state": status.get("state") or "",
+            "reason": _night_reason(status), "pid": status.get("pid"), "mtime": _mtime(path),
+            "rows": rows, "resume": resume, "root": status["root"]}
+    return out
+
+
+# ---- the watched repo ------------------------------------------------------
+
+def charter(path):
+    """A charter's `## Next act` first line, its Done-ness lines and its agents row.
+
+    `{path, next_act, done, done_lines, agents}`; None when the file cannot be read.
+    """
+    try:
+        text = _read_text(path)
+    except OSError:
+        return None
+    part, next_act, done_lines, agents = None, None, [], None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if line.startswith("## "):
+            part = line[3:].strip().lower()
+            continue
+        if part is None and stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) >= 2 and cells[0] == "agents":
+                agents = cells[1]
+        elif part == "done-ness" and stripped.startswith("- [x]"):
+            done_lines.append(stripped[5:].strip())
+        elif part == "next act" and next_act is None and stripped:
+            next_act = stripped
+    return {"path": path, "next_act": next_act, "done": len(done_lines),
+            "done_lines": done_lines, "agents": agents}
+
+
+def newest_charter(cwd, pattern):
+    """The newest file the loop line's glob matches, relative to the cwd."""
+    if not cwd or not pattern:
+        return None
+    matches = [p for p in glob.glob(os.path.join(cwd, pattern)) if os.path.isfile(p)]
+    if not matches:
+        return None
+    return max(matches, key=lambda p: (natural(os.path.basename(p)), _mtime(p) or 0))
+
+
+def find_repo(path):
+    """The nearest ancestor of path (itself included) holding `.git`; None without one."""
+    if not path:
+        return None
+    probe = os.path.abspath(path)
+    if not os.path.isdir(probe):
+        probe = os.path.dirname(probe)
+    while True:
+        if os.path.exists(os.path.join(probe, ".git")):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return None
+        probe = parent
+
+
+QUESTION = re.compile(r"^## (\d+)\.\s*(.*)$")
+ANSWER = "**Your answer:**"
+
+
+def open_questions(repo):
+    """`OPEN-QUESTIONS.md`'s `## N.` blocks whose `**Your answer:**` line is empty, as `N. title`."""
+    try:
+        text = _read_text(os.path.join(repo, "OPEN-QUESTIONS.md"))
+    except OSError:
+        return []
+    out, block = [], None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            match = QUESTION.match(line)
+            block = "%s. %s" % (match.group(1), match.group(2).strip()) if match else None
+            continue
+        if block is not None and line.strip().startswith(ANSWER):
+            if not line.strip()[len(ANSWER):].strip():
+                out.append(block)
+            block = None
+    return out
+
+
+def transcript_tail(path, cap=guard.TAIL_CAP):
+    """The time of the last timestamped `assistant` or `user` line in the transcript's last 64 KiB.
+
+    An epoch float; None when the file is absent or holds none. Only a
+    top-level `timestamp` counts; the untimed line types are skipped.
+    """
+    if not path:
+        return None
+    try:
+        lines = guard.read_tail(path, cap)
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") in UNTIMED:
+            continue
+        if row.get("type") not in ("assistant", "user"):
+            continue
+        at = parse_iso(row.get("timestamp"))
+        if at is not None:
+            return at
+    return None
+
+
+def agents_status(since_minutes=30):
+    """`agentik-agents status --json --since <minutes>`, parsed; None when the tool is absent.
+
+    A run that fails or prints no JSON object gives `{"agents": [], "error": ...}`.
+    """
+    result = guard.run([AGENTS, "status", "--json", "--since", str(int(since_minutes))])
+    if result.code in (126, 127):
+        return None
+    if result.code != 0:
+        return {"agents": [], "error": "exit %d" % result.code}
+    try:
+        value = json.loads(result.out)
+    except ValueError:
+        return {"agents": [], "error": "not JSON"}
+    if not isinstance(value, dict):
+        return {"agents": [], "error": "not an object"}
+    value["agents"] = [r for r in value.get("agents") or [] if isinstance(r, dict)]
+    return value
+
+
+def git_log_since(repo, since=None):
+    """`[(sha, subject, epoch)]` on HEAD since an epoch; the last commit alone when since is None.
+
+    None when git says no (not a repository, no commit).
+    """
+    argv = ["git", "-C", repo, "log", "--format=%h%x09%s%x09%ct"]
+    if since is None:
+        argv.append("--max-count=1")
+    else:
+        argv.append("--since=%s" % iso(since).replace("Z", "+00:00"))
+    argv.append("HEAD")
+    result = guard.run(argv)
+    if result.code != 0:
+        return None
+    out = []
+    for line in result.out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[-1].isdigit():
+            out.append((parts[0], "\t".join(parts[1:-1]), float(parts[-1])))
+    return out
+
+
+def git_dirty(repo):
+    """Whether the tree has changes; None when git says no."""
+    result = guard.run(["git", "-C", repo, "--no-optional-locks", "status", "--porcelain"])
+    if result.code != 0:
+        return None
+    return bool(result.out.strip())
+
+
+def git_worktrees(repo):
+    """The worktrees' paths; None when git says no."""
+    result = guard.run(["git", "-C", repo, "worktree", "list", "--porcelain"])
+    if result.code != 0:
+        return None
+    return [line[len("worktree "):] for line in result.out.splitlines() if line.startswith("worktree ")]
+
+
+def ps_listing():
+    """The live process listing's text, through the guard."""
+    result = guard.run(PS_ARGV)
+    return result.out if result.code == 0 else ""
+
+
+# ---- the join --------------------------------------------------------------
+
+def _chain(files, process, request, cwd):
+    respawn = files.get("respawn") or {}
+    if isinstance(respawn.get("chain"), str) and respawn["chain"]:
+        return respawn["chain"]
+    launcher = (process or {}).get("launcher")
+    if not launcher:
+        return None
+    if launcher.get("chain"):
+        return launcher["chain"]
+    profile = launcher.get("profile") or request.get("profile")
+    if cwd and profile:
+        return "%s-%s" % (os.path.basename(os.path.normpath(cwd)), profile)
+    return None
+
+
+def _has_stamp_files(files):
+    return any(files.get(k) for k in ("activity", "helper_activity", "turn_ended"))
+
+
+def _recent(files, now, horizon):
+    """Whether the meter or the request was written within the horizon."""
+    for name in ("meter.json", "request.json"):
+        mtime = _mtime(os.path.join(files["dir"], name))
+        if mtime is not None and now - mtime <= horizon:
+            return True
+    return False
+
+
+def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None):
+    """Every session the sources know of, joined: one dict per sid, sorted by sid.
+
+    The universe is the union of the claude processes with a sid and the state
+    directories; `verdict.decide` says which are gone. `agents` is
+    `agents_status()`'s object, or None when the tool is absent. No git read
+    happens here. Returns `(sessions, meta)`.
+    """
+    procs = processes(ps_text)
+    claudes = {}
+    for row in procs:
+        if row["claude"] and row["sid"] and row["sid"] not in claudes:
+            claudes[row["sid"]] = row
+    anonymous = sum(1 for row in procs if row["claude"] and not row["sid"])
+    live_pids = {row["pid"] for row in procs}
+    led = ledger(session_root)
+    stops = stop_files(session_root)
+    nts = nights(relay_root)
+    bnd = band(session_root)
+    rows = (agents or {}).get("agents") or []
+    root_exists = os.path.isdir(session_root)
+    questions = {}
+    out = []
+    for sid in sorted(set(session_ids(session_root)) | set(claudes)):
+        files = session_dir(session_root, sid)
+        process = claudes.get(sid)
+        request = files.get("request") or {}
+        meter = files.get("meter") or {}
+        cwd = request.get("cwd")
+        charter_path = files.get("charter_path")
+        if not charter_path and process:
+            charter_path = newest_charter(cwd, process.get("glob"))
+        repo = find_repo(charter_path) or find_repo(cwd)
+        repo_name = os.path.basename(repo) if repo else (os.path.basename(os.path.normpath(cwd)) if cwd else None)
+        chain = _chain(files, process, request, cwd)
+        started = meter.get("started_at")
+        if started is None and process and process.get("elapsed") is not None:
+            started = now - process["elapsed"]
+        transcript = None
+        if not _has_stamp_files(files) and files["exists"] and (process or _recent(files, now, horizon)):
+            path = (meter.get("transcript") or {}).get("path") or request.get("transcript_path")
+            at = transcript_tail(path)
+            transcript = {"path": path, "at": at} if at is not None else None
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+        holds = [{"path": stop_path(session_root, c), "mtime": stops[c]}
+                 for c in (ALL_CHAINS, chain) if c and c in stops]
+        model = meter.get("model") or request.get("model") or (process or {}).get("model")
+        session = dict(files)
+        session.update({
+            "sid": sid, "root_exists": root_exists, "process": process, "cwd": cwd,
+            "profile": request.get("profile"), "model": model, "chain": chain,
+            "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
+            "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript,
+            "ledger_rows": led["sessions"].get(sid, []), "ledger_path": led["path"],
+            "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
+            "stops": holds, "night": night,
+            "night_pid_alive": (night["pid"] in live_pids) if night and isinstance(night.get("pid"), int) else None,
+            "band": bnd, "open_questions": questions.get(repo, []) if repo else [],
+            "seat": next((r for r in rows if r.get("id") == sid and not r.get("parent")), None),
+            "helpers": [r for r in rows if r.get("parent") == sid], "dirty": None,
+        })
+        out.append(session)
+    return out, {"anonymous": anonymous, "ledger_errors": led["errors"],
+                 "agents": agents is not None, "root_exists": root_exists}
