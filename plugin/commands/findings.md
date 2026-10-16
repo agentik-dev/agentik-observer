@@ -1,6 +1,6 @@
 ---
-description: The defects the observer saw in the tools it reads
-argument-hint: "[--json] [--clear ID]"
+description: The record's tool lines, each sighting of a tool misbehaving
+argument-hint: "[--json] [--since T]"
 allowed-tools: Bash(agentik-observer *)
 ---
 
