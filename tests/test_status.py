@@ -1,0 +1,75 @@
+"""`status` (observer-r1 sections 3.1 and 6; criterion 1)."""
+import json
+import os
+import unittest
+
+from tests import kit
+
+
+class TestStatus(kit.FixtureCase):
+    def status_json(self, *extra):
+        code, out, err = self.cli("status", "--json", *(list(extra) + self.hooks()))
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_one_busy_session(self):
+        facts = self.status_json()
+        rows = {row["sid"]: row for row in facts["sessions"]}
+        row = rows[kit.sid("busy")]
+        self.assertEqual(row["repo"], "alpha")
+        self.assertEqual(row["model"], "claude-fable-5-1")
+        self.assertEqual(row["zone"], "clear")
+        self.assertEqual(row["verdict"], "busy")
+        self.assertTrue(row["evidence"][0]["path"].endswith("activity.json"))
+        self.assertIn("(1 min)", row["evidence"][0]["line"])
+        self.assertEqual(row["pid"], 5121)
+        self.assertEqual(row["chain"], "alpha-orchestrator")
+
+    def test_the_live_count_and_each_verdict(self):
+        facts = self.status_json()
+        rows = {row["sid"]: row for row in facts["sessions"]}
+        want = {s["sid"]: s["verdict"] for s in kit.MAP["sessions"].values()
+                if s["verdict"] != "gone" and s["sid"] != kit.sid("nostamps")}
+        self.assertEqual(len(rows), 13)
+        self.assertEqual({sid: rows[sid]["name"] for sid in want}, want)
+        self.assertEqual(facts["known"], 15)
+        self.assertEqual(facts["anonymous_claudes"], 2)
+
+    def test_all_shows_the_gone_too(self):
+        facts = self.status_json("--all")
+        self.assertEqual(len(facts["sessions"]), 15)
+
+    def test_the_table_and_helpers_under_their_seat(self):
+        code, out, err = self.cli("status", *self.hooks())
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("sid"))
+        seat = next(i for i, line in enumerate(lines) if line.startswith(kit.sid("waiting-helper")[:8]))
+        self.assertTrue(lines[seat + 1].startswith("  helper "))
+        self.assertIn("13 live of 15 known", lines[-1])
+
+    def test_status_writes_nothing(self):
+        self.cli("status", *self.hooks())
+        self.cli("status", "--json", *self.hooks())
+        self.assertFalse(os.path.exists(self.observer_state))
+
+    def test_an_unreadable_session_root_exits_2(self):
+        os.environ["AGENTIK_SESSION_STATE"] = os.path.join(self.tmp, "absent")
+        code, out, err = self.cli("status", *self.hooks())
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("not readable", err)
+
+    def test_a_bad_now_is_usage(self):
+        code, _out, err = self.cli("status", "--ps", self.ps_path, "--now", "noon")
+        self.assertEqual(code, 2)
+        self.assertIn("--now", err)
+
+    def test_the_hooks_are_named_as_test_hooks(self):
+        for verb in ("status", "report"):
+            _code, out, _err = self.cli(verb, "--help")
+            self.assertEqual(out.count("test hook"), 2, verb)
+
+
+if __name__ == "__main__":
+    unittest.main()

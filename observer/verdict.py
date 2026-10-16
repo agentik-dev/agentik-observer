@@ -1,0 +1,476 @@
+"""The verdicts (observer-r1 section 3.3, as amended by sections 9 and 10).
+
+`decide(session, now, config)` reads one session dict from `sources.gather` and
+returns its Verdict: the first rule that fires, in this order, wins:
+
+    gone, limited, stuck (a) to (f), waiting on you, idle, waiting on a helper,
+    busy, unknown
+
+Each rule is one function, the stuck rules with their letter in the name; each
+returns a Verdict or None. Every comparison takes `now`. "A stamp" is
+`activity.json`, `helper-activity.json` or `turn-ended.json`; "a main stamp" is
+the first or the last; a session with no stamp file reads its transcript tail's
+last timed line as a main stamp. `past 80%` and `dirty` are attributes, never
+verdicts, and an open question is a move (`moves`), never a verdict.
+"""
+import collections
+import os
+import re
+import time
+
+DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
+RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
+NOTICE = ("notice", "wind-down", "reserve", "exhausted")
+NIGHT_DONE = ("queue-empty", "count-reached", "until-reached", "owner-kill")
+NIGHT_LIMIT = "usage-limit"
+WAKE_TOOL = "ScheduleWakeup"
+S2 = "S2"
+# The ledger tool's command the You line names for an open question (section 3.5).
+ASK = "/decisions:ask"
+LOOP_CUT = 120
+WHY_CUT = 80
+
+# The verdicts by name, in the table's order; the report's urgency follows it.
+ORDER = ("gone", "limited", "stuck", "waiting on you", "idle", "waiting on a helper", "busy", "unknown")
+COLON = ("limited", "stuck", "waiting on you", "unknown")
+
+Verdict = collections.namedtuple("Verdict", "name why level evidence attributes")
+
+
+def config(overrides=None):
+    """The thresholds in seconds: quiet, wake_ceiling, horizon; and waiting_count."""
+    merged = dict(DEFAULTS, **(overrides or {}))
+    return {"quiet": merged["quiet_minutes"] * 60, "wake_ceiling": merged["wake_ceiling_minutes"] * 60,
+            "horizon": merged["horizon_hours"] * 3600, "waiting_count": merged["waiting_count"]}
+
+
+def label(v):
+    """`stuck: <why>`, `limited: <error>`, ...; the bare name for the others."""
+    return "%s: %s" % (v.name, v.why) if v.name in COLON and v.why else v.name
+
+
+# ---- small readers ---------------------------------------------------------
+
+def cut(text, n=LOOP_CUT):
+    """The text cut to n characters, its last one an ellipsis when cut."""
+    return text if len(text) <= n else text[:n - 1] + "\u2026"
+
+
+def hhmm(epoch):
+    return time.strftime("%H:%M", time.localtime(epoch)) if epoch is not None else "?"
+
+
+def age(now, epoch):
+    """`N min`, or `N h` past two hours; `?` without a time."""
+    if epoch is None:
+        return "?"
+    minutes = int(max(0, now - epoch) // 60)
+    if minutes < 120:
+        return "%d min" % minutes
+    return "%d h" % (minutes // 60)
+
+
+def _at(stamp):
+    return stamp.get("at") if stamp else None
+
+
+def _path(session, name):
+    return os.path.join(session.get("dir") or "", name)
+
+
+def _ev(path, line):
+    return {"path": path, "line": line}
+
+
+def stamps(session):
+    """`[(file, at)]` for the stamps present; the transcript tail when there is none."""
+    out = [(name, _at(session.get(key))) for name, key in
+           (("activity.json", "activity"), ("helper-activity.json", "helper_activity"),
+            ("turn-ended.json", "turn_ended")) if _at(session.get(key)) is not None]
+    if not out and session.get("transcript"):
+        out.append(("transcript", session["transcript"]["at"]))
+    return out
+
+
+def main_stamps(session):
+    return [(n, t) for n, t in stamps(session) if n != "helper-activity.json"]
+
+
+def newest(pairs):
+    return max(pairs, key=lambda p: p[1]) if pairs else None
+
+
+def _stamp_path(session, name):
+    if name == "transcript":
+        return session["transcript"]["path"]
+    return _path(session, name)
+
+
+def _stamp_ev(session, pair, now, what=None):
+    name, at = pair
+    activity = session.get("activity") or {}
+    if what is None and name == "activity.json":
+        what = "%s %s" % (activity.get("event", "?"), activity.get("tool", "?"))
+    elif what is None and name == "transcript":
+        what = "the transcript's last timed line"
+    elif what is None:
+        what = name.replace(".json", "")
+    return _ev(_stamp_path(session, name), "%s at %s (%s)" % (what, hhmm(at), age(now, at)))
+
+
+def turn_ended_after_activity(session):
+    ended, act = _at(session.get("turn_ended")), _at(session.get("activity"))
+    return ended is not None and (act is None or ended >= act)
+
+
+def last_tool(session):
+    return (session.get("activity") or {}).get("tool")
+
+
+def zone(session):
+    return (session.get("meter") or {}).get("zone")
+
+
+def holding_stop(session):
+    """The STOP file that holds the session's chain: its mtime at or after the sitting's start."""
+    started = session.get("started")
+    for stop in session.get("stops") or []:
+        if stop.get("mtime") is not None and (started is None or stop["mtime"] >= started):
+            return stop
+    return None
+
+
+def _night_stopped(session):
+    night = session.get("night")
+    if not night or not night.get("state", "").startswith("stopped"):
+        return None
+    started = session.get("started")
+    if night.get("mtime") is None or started is None or night["mtime"] <= started:
+        return None
+    return night
+
+
+def _night_ev(night, now):
+    return _ev(night["path"], "night %s %s, its last write %s (%s)"
+               % (night["night"], night["state"], hhmm(night["mtime"]), age(now, night["mtime"])))
+
+
+# ---- the rules -------------------------------------------------------------
+
+def rule_gone(s, now, cfg):
+    every = stamps(s)
+    top = newest(every)
+    rows = s.get("ledger_rows") or []
+    process = s.get("process")
+    if rows:
+        ended = max(rows)
+        restarted = process and process.get("elapsed") is not None and now - process["elapsed"] > ended
+        if (top is None or ended > top[1]) and not restarted:
+            return Verdict("gone", "the ledger ended it at %s" % hhmm(ended), "",
+                           [_ev(s.get("ledger_path"), "a row for %s ended %s (%s)"
+                                % (s["sid"], hhmm(ended), age(now, ended)))], [])
+    if process is None and (top is None or now - top[1] > cfg["horizon"]):
+        ev = [_stamp_ev(s, top, now)] if top else [_ev(s.get("dir"), "no stamp")]
+        return Verdict("gone", "no process and no stamp within %d h" % (cfg["horizon"] // 3600), "", ev, [])
+    return None
+
+
+def rule_limited(s, now, cfg):
+    limited = s.get("limited")
+    if limited and all(limited["at"] > at for _n, at in stamps(s)):
+        error = limited.get("error") or "limit"
+        ev = [_ev(_path(s, "limited.json"), "%s at %s (%s)" % (error, hhmm(limited["at"]), age(now, limited["at"])))]
+        band = s.get("band")
+        if band and band.get("resets_at"):
+            ev.append(_ev(band["path"], "resetsAt %s" % hhmm(band["resets_at"])))
+        return Verdict("limited", error, S2, ev, [])
+    night = _night_stopped(s)
+    if night and night["reason"] == NIGHT_LIMIT:
+        return Verdict("limited", NIGHT_LIMIT, S2, [_night_ev(night, now)], [])
+    return None
+
+
+def rule_stuck_a(s, now, cfg):
+    """A RESPAWN mark past floor + settle + 600 s, alive, no restart from it, no STOP."""
+    respawn = s.get("respawn")
+    if not respawn or s.get("process") is None:
+        return None
+    conf = s.get("respawn_config") or {}
+    floor = conf.get("floor") if isinstance(conf.get("floor"), (int, float)) else RESPAWN_FLOOR
+    settle = conf.get("settle") if isinstance(conf.get("settle"), (int, float)) else RESPAWN_SETTLE
+    written = respawn["written"]
+    if now - written <= floor + settle + RESPAWN_SLACK:
+        return None
+    for line in s.get("chain_lines") or []:
+        if line["kind"] == "restart" and line.get("from_session") == s["sid"] and (line["at"] or 0) >= written:
+            return None
+    if holding_stop(s):
+        return None
+    why = "(a) RESPAWN written %s (%s), no restart of chain %s" % (hhmm(written), age(now, written), s.get("chain"))
+    return Verdict("stuck", why, S2, [_ev(_path(s, "respawn.json"), "written %s (%s), chain %s"
+                                          % (hhmm(written), age(now, written), s.get("chain")))], [])
+
+
+def rule_stuck_b(s, now, cfg):
+    """A PreToolUse newer than the meter by more than 1 s, no turn end since, past the quiet window."""
+    activity = s.get("activity")
+    ts = (s.get("meter") or {}).get("ts_at")
+    if not activity or activity.get("event") != "PreToolUse" or ts is None:
+        return None
+    at = activity["at"]
+    ended = _at(s.get("turn_ended"))
+    if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
+        why = "(b) a %s call open since %s (%s)" % (activity.get("tool", "?"), hhmm(at), age(now, at))
+        return Verdict("stuck", why, S2, [_stamp_ev(s, ("activity.json", at), now),
+                                          _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))], [])
+    return None
+
+
+def rule_stuck_c(s, now, cfg):
+    """The meter at notice or beyond and no stamp within the quiet window."""
+    if zone(s) not in NOTICE:
+        return None
+    top = newest(stamps(s))
+    if top is not None and now - top[1] <= cfg["quiet"]:
+        return None
+    meter = s.get("meter") or {}
+    why = "(c) %s at %s%% and quiet %s" % (zone(s), meter.get("pct_context"), age(now, top[1]) if top else "")
+    ev = [_ev(_path(s, "meter.json"), "zone %s, pct_context %s" % (zone(s), meter.get("pct_context")))]
+    if top:
+        ev.append(_stamp_ev(s, top, now))
+    return Verdict("stuck", why.strip(), S2, ev, [])
+
+
+def rule_stuck_d(s, now, cfg):
+    """ScheduleWakeup, the turn ended, no main stamp past the wake ceiling."""
+    if last_tool(s) != WAKE_TOOL or not turn_ended_after_activity(s):
+        return None
+    top = newest(main_stamps(s))
+    if top is None or now - top[1] <= cfg["wake_ceiling"]:
+        return None
+    why = "(d) the wake did not come: asleep since %s (%s)" % (hhmm(top[1]), age(now, top[1]))
+    return Verdict("stuck", why, S2, [_stamp_ev(s, top, now)], [])
+
+
+def rule_stuck_e(s, now, cfg):
+    """The repo's newest night stopped after the sitting's start, on a reason not a normal end."""
+    night = _night_stopped(s)
+    if not night or night["reason"] in NIGHT_DONE or night["reason"] == NIGHT_LIMIT:
+        return None
+    why = "(e) night %s %s at %s" % (night["night"], night["state"], hhmm(night["mtime"]))
+    return Verdict("stuck", why, S2, [_night_ev(night, now)], [])
+
+
+def rule_stuck_f(s, now, cfg):
+    """The repo's newest night running while its pid is absent from the listing."""
+    night = s.get("night")
+    if not night or night.get("state") != "running" or s.get("night_pid_alive") is not False:
+        return None
+    why = "(f) night %s running, its pid %s gone" % (night["night"], night.get("pid"))
+    return Verdict("stuck", why, S2, [_ev(night["path"], "state running, pid %s absent from ps" % night.get("pid"))], [])
+
+
+WAITING = re.compile(r"^WAITING (\d+)")
+
+
+def rule_waiting_on_you(s, now, cfg):
+    charter = s.get("charter") or {}
+    next_act = charter.get("next_act") or ""
+    path = charter.get("path")
+    match = WAITING.match(next_act)
+    if match and int(match.group(1)) >= cfg["waiting_count"]:
+        return Verdict("waiting on you", cut(next_act, WHY_CUT), S2, [_ev(path, next_act)], [])
+    if next_act.startswith("RESPAWN:"):
+        stop = holding_stop(s)
+        if stop:
+            return Verdict("waiting on you", "RESPAWN under a STOP file set %s" % hhmm(stop["mtime"]), S2,
+                           [_ev(path, next_act), _ev(stop["path"], "STOP set %s" % hhmm(stop["mtime"]))], [])
+        lines = sorted(s.get("chain_lines") or [], key=lambda c: c["at"] or 0)
+        if lines and lines[-1]["kind"] == "stop":
+            return Verdict("waiting on you", "RESPAWN, chain %s stopped %s" % (s.get("chain"), hhmm(lines[-1]["at"])),
+                           S2, [_ev(path, next_act), _ev(s.get("ledger_path"), "line %d: stop" % lines[-1]["line"])], [])
+    if next_act.startswith("STOPPED"):
+        return Verdict("waiting on you", cut(next_act, WHY_CUT), S2, [_ev(path, next_act)], [])
+    if turn_ended_after_activity(s) and last_tool(s) != WAKE_TOOL:
+        ended = _at(s.get("turn_ended"))
+        limited = s.get("limited")
+        if limited and limited["at"] >= ended:
+            return None
+        recent = [at for _n, at in stamps(s)] + [c["at"] for c in s.get("calls") or [] if c.get("at")]
+        if all(now - at > cfg["quiet"] for at in recent):
+            return Verdict("waiting on you", "no loop armed since %s" % hhmm(ended), S2,
+                           [_stamp_ev(s, ("turn-ended.json", ended), now, "turn ended"),
+                            _stamp_ev(s, ("activity.json", _at(s.get("activity"))), now)
+                            if s.get("activity") else _ev(_path(s, "activity.json"), "absent")], [])
+    return None
+
+
+def rule_idle(s, now, cfg):
+    """ScheduleWakeup, the turn ended after it, and the wake still due."""
+    if last_tool(s) != WAKE_TOOL or not turn_ended_after_activity(s):
+        return None
+    top = newest(main_stamps(s))
+    if top is None or now - top[1] > cfg["wake_ceiling"]:
+        return None
+    due = top[1] + cfg["wake_ceiling"]
+    return Verdict("idle", "asleep since %s, wake due by %s" % (hhmm(top[1]), hhmm(due)), "",
+                   [_stamp_ev(s, ("activity.json", _at(s["activity"])), now)], [])
+
+
+def rule_waiting_on_helper(s, now, cfg):
+    calls = [c for c in s.get("calls") or [] if c.get("at") is not None and now - c["at"] <= cfg["quiet"]]
+    helper, activity = _at(s.get("helper_activity")), _at(s.get("activity"))
+    fresh_helper = helper is not None and now - helper <= cfg["quiet"] and (activity is None or helper > activity)
+    if not calls and not fresh_helper:
+        return None
+    ev = [_ev(c["path"], "an open call since %s (%s)" % (hhmm(c["at"]), age(now, c["at"]))) for c in calls]
+    if helper is not None:
+        ev.append(_stamp_ev(s, ("helper-activity.json", helper), now,
+                            "helper %s" % (s.get("helper_activity") or {}).get("tool", "?")))
+    n = len(s.get("calls") or [])
+    why = "%d open call%s" % (n, "" if n == 1 else "s") if n else "helper activity %s" % age(now, helper)
+    return Verdict("waiting on a helper", why, "", ev, [])
+
+
+def rule_busy(s, now, cfg):
+    top = newest(main_stamps(s))
+    if top is not None and now - top[1] <= cfg["quiet"]:
+        return Verdict("busy", "%s %s" % (top[0].replace(".json", ""), age(now, top[1])), "",
+                       [_stamp_ev(s, top, now)], [])
+    night = s.get("night")
+    if night and night.get("state") == "running" and s.get("night_pid_alive"):
+        running = [r.get("id") for r in night["rows"] if r.get("state") == "running"]
+        if running:
+            return Verdict("busy", "night %s running row %s" % (night["night"], ", ".join(map(str, running))), "",
+                           [_ev(night["path"], "running, pid %s alive" % night.get("pid"))], [])
+    return None
+
+
+def rule_unknown(s, now, cfg):
+    errors = s.get("errors") or []
+    if errors:
+        first = errors[0]
+        return Verdict("unknown", "%s %s" % (os.path.basename(first["path"]), first["what"]), "",
+                       [_ev(e["path"], e["what"]) for e in errors], [])
+    top = newest(stamps(s))
+    ev = [_stamp_ev(s, top, now)] if top else [_ev(s.get("dir"), "no stamp")]
+    return Verdict("unknown", "no rule fired", "", ev, [])
+
+
+RULES = (rule_gone, rule_limited, rule_stuck_a, rule_stuck_b, rule_stuck_c, rule_stuck_d,
+         rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle, rule_waiting_on_helper,
+         rule_busy)
+
+
+def attributes(s, now, cfg):
+    out = []
+    top = newest(stamps(s))
+    if zone(s) in NOTICE and top is not None and now - top[1] <= cfg["quiet"]:
+        out.append("past 80%")
+    if s.get("dirty"):
+        out.append("dirty")
+    return out
+
+
+def decide(session, now, cfg=None):
+    """The session's Verdict: the first rule that fires, its evidence and its attributes.
+
+    A misshapen or unreadable file reads as absent (`sources` notes it in `errors`,
+    which the record's tool line names): the rules run on the readable fields, and
+    `unknown` is left for an unreadable state directory or a session no rule fires
+    for, when it names the noted files.
+    """
+    cfg = cfg or config()
+    if session.get("exists") and not session.get("readable"):
+        errors = session.get("errors") or [{"path": session.get("dir"), "what": "unreadable"}]
+        return Verdict("unknown", "the state directory is unreadable", "",
+                       [_ev(e["path"], e["what"]) for e in errors], attributes(session, now, cfg))
+    for rule in RULES:
+        verdict = rule(session, now, cfg)
+        if verdict is not None:
+            return verdict._replace(attributes=attributes(session, now, cfg))
+    return rule_unknown(session, now, cfg)._replace(attributes=attributes(session, now, cfg))
+
+
+# ---- the owner's moves -----------------------------------------------------
+
+RANK = {"stuck": 0, "limited": 1, "waiting on you": 2, "question": 3}
+
+
+def loop_line(session):
+    """The session's `/loop` line, read from ps: its own, else its launcher's."""
+    process = session.get("process") or {}
+    return process.get("loop")
+
+
+def _reenter(session):
+    loop = loop_line(session)
+    return "re-enter its loop in its terminal: %s" % cut(loop) if loop else "re-enter its loop in its terminal"
+
+
+def moves(session, verdict, name=None):
+    """The owner's moves for one session: `[{rank, sid, repo, text}]`; empty when none is the owner's."""
+    name = name or session.get("repo_name") or session["sid"][:8]
+    v, why = verdict.name, verdict.why
+    text = None
+    if v == "stuck":
+        letter = why[1] if why.startswith("(") else ""
+        if letter == "a":
+            written = (session.get("respawn") or {}).get("written")
+            text = "%s stalled at RESPAWN since %s: no restart of chain %s; look at its launcher's terminal" % (
+                name, hhmm(written), session.get("chain"))
+        elif letter == "b":
+            activity = session.get("activity") or {}
+            text = "%s has a %s call open since %s; answer its prompt or end the command in its terminal" % (
+                name, activity.get("tool", "?"), hhmm(_at(activity)))
+        elif letter == "c":
+            text = "%s is past its checkpoint and quiet; bring its charter current and let it exit" % name
+        elif letter == "d":
+            text = "%s: its wake did not come; %s" % (name, _reenter(session))
+        elif letter == "e":
+            night = session.get("night") or {}
+            resume = "; ".join(night.get("resume") or []) or "the relay's status names its door"
+            text = "%s: night %s %s; %s" % (name, night.get("night"), night.get("state"), resume)
+        else:
+            text = "%s: %s" % (name, why)
+    elif v == "limited":
+        band = session.get("band") or {}
+        reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
+        text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
+    elif v == "waiting on you":
+        if why.startswith("WAITING"):
+            ended = _at(session.get("turn_ended"))
+            text = "%s stopped at its %s (%s); %s" % (name, why.split(":")[0], hhmm(ended), _reenter(session))
+        elif why.startswith("RESPAWN under "):
+            stop = holding_stop(session) or {}
+            text = "%s holds at RESPAWN under the STOP file %s" % (name, stop.get("path"))
+        elif why.startswith("RESPAWN"):
+            text = "%s at RESPAWN and its chain stopped; restart its launcher in its terminal" % name
+        elif why.startswith("STOPPED"):
+            text = "%s says %s" % (name, cut(why, 80))
+        else:
+            text = "%s: %s; %s" % (name, why, _reenter(session))
+    if text is None:
+        return []
+    return [{"rank": RANK[v], "sid": session["sid"], "repo": session.get("repo_name"), "text": text}]
+
+
+def question_moves(sessions):
+    """One move per repo with open questions, among the sessions given."""
+    out, seen = [], set()
+    for s in sessions:
+        repo = s.get("repo")
+        if not repo or repo in seen or not s.get("open_questions"):
+            continue
+        seen.add(repo)
+        qs = s["open_questions"]
+        more = " and %d more" % (len(qs) - 1) if len(qs) > 1 else ""
+        out.append({"rank": RANK["question"], "sid": None, "repo": s.get("repo_name"),
+                    "text": "%s has open question %s%s; %s in %s"
+                            % (s.get("repo_name"), qs[0], more, ASK, s.get("repo_name"))})
+    return out
+
+
+def is_live(verdict):
+    return verdict.name != "gone"
+

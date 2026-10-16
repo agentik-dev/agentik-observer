@@ -18,17 +18,23 @@ they are not in this slice and exit 2.
 One per session, the first rule that fires wins, each with its evidence (the
 file or field, and its age):
 
-- `gone`: the session has ended, or nothing of it moved within the horizon (6 h).
-- `stuck: <why>`: a respawn that never came, a tool call open past the quiet
-  window, a wind-down with no stamp, a wake that did not come, or a night stopped
-  on a failure.
+- `gone`: the ledger ended the session, or it has no process and nothing of it
+  moved within the horizon (6 h).
+- `limited: <error>`: a usage limit ended its turn and no turn has followed; it
+  waits on the reset or a model switch.
+- `stuck: <why>`: (a) a respawn that never came, (b) a tool call open past the
+  quiet window, (c) past its checkpoint with no stamp, (d) a wake that did not
+  come, (e) its repo's night stopped on a failure, or (f) a night running with
+  its pid gone.
 - `waiting on you: <what>`: the owner's move: a third WAITING, a RESPAWN under a
-  STOP file, an open question, or no loop armed.
+  STOP file or a stopped chain, STOPPED, or no loop armed.
+- `idle`: it scheduled its wake and the wake is still due.
 - `waiting on a helper`: a helper's call is open within the quiet window (30 min).
 - `busy`: the main thread stamped within the quiet window, or its night runs a row.
-- `idle`: its wake is armed and still due.
+- `unknown: <evidence>`: a state file misshapen, or no rule fired.
 
-A dirty worktree is an attribute, not a verdict. "No loop armed" may be the
+A dirty worktree and a sitting past 80% that still acts are attributes, not
+verdicts; an open question is a move on the You line, not a verdict. "No loop armed" may be the
 owner typing; the observer says so rather than "stopped".
 
 ## The report

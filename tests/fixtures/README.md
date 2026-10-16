@@ -72,3 +72,7 @@ A night's stop time is its `status.json` mtime, and a STOP file holds a chain on
 ## Anonymization
 
 Every value is made up: paths under `/opt/work` and `/opt/tools`, repos `alpha`, `beacon` and `gamma`, fresh UUID4 sids, agent ids of 17 hex characters, hashes drawn at random, round costs and turns. The only model ids are `claude-fable-5-1`, `claude-opus-5-5` and `claude-sonnet-5-5`. No person, email, host or address appears. Nothing is copied from a live file but its keys.
+
+## How the tests use them
+
+`tests/kit.py` builds the tree once per run into a template whose `repos/alpha` and `repos/beacon` are git repositories (three dated commits, 10:30, 11:45 and 11:15), copies the template to a temporary folder per test, rewrites `/opt/work` to the copy's `repos/` in every state file, sets the mtimes above, points `AGENTIK_SESSION_STATE`, `AGENTIK_RELAY_STATE` (`state/relay/` or `state/relay-stopped/`) and `AGENTIK_OBSERVER_STATE` (an empty folder in the copy) at it, runs on UTC, and puts a fake `agentik-agents` that prints `agents-status.json` first on a PATH of its own. A test that needs the tail calls `put_tail()`.

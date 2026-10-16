@@ -1,0 +1,227 @@
+"""The sources (observer-r1 sections 3.2 and 7; criterion 5)."""
+import json
+import os
+import unittest
+from unittest import mock
+
+from observer import guard, sources
+from tests import kit
+
+NOW = kit.NOW
+
+
+class TestProcesses(kit.FixtureCase):
+    def rows(self):
+        return {row["pid"]: row for row in sources.processes(self.ps_text)}
+
+    def test_sids_from_session_id_and_resume(self):
+        rows = self.rows()
+        self.assertEqual(rows[5121]["sid"], kit.sid("busy"))
+        self.assertEqual(rows[5780]["sid"], kit.sid("resumed"))
+        self.assertTrue(rows[5780]["resumed"])
+        self.assertEqual(rows[5560]["model"], "opus")
+
+    def test_a_shell_holding_the_text_is_not_a_claude(self):
+        rows = self.rows()
+        self.assertFalse(rows[6230]["claude"])
+        claudes = [r for r in rows.values() if r["claude"]]
+        self.assertEqual(sum(1 for r in claudes if not r["sid"]), 2)
+        self.assertNotIn(kit.sid("gone"), {r["sid"] for r in claudes})
+
+    def test_the_launcher_and_its_chain(self):
+        rows = self.rows()
+        self.assertEqual(rows[5121]["launcher"]["chain"], "alpha-orchestrator")
+        self.assertEqual(rows[5121]["launcher"]["pid"], 5120)
+        self.assertEqual(rows[5341]["launcher"]["chain"], None)
+        self.assertIsNone(rows[5670]["launcher"])
+        self.assertEqual(rows[5121]["glob"], "history/sittings/*-orient.md")
+        self.assertTrue(rows[5121]["loop"].startswith("/loop Continue"))
+
+    def test_elapsed(self):
+        self.assertEqual(sources.etime_seconds("15-22:51:12"), 15 * 86400 + 22 * 3600 + 51 * 60 + 12)
+        self.assertEqual(sources.etime_seconds("45:02"), 45 * 60 + 2)
+        self.assertIsNone(sources.etime_seconds("x"))
+
+
+class TestSessionDir(kit.FixtureCase):
+    def test_stamps_as_epoch_floats(self):
+        files = sources.session_dir(self.session_root, kit.sid("waiting-helper"))
+        self.assertTrue(files["readable"])
+        for key in ("activity", "helper_activity", "turn_ended"):
+            self.assertIsInstance(files[key]["at"], float, key)
+        self.assertEqual(len(files["calls"]), 1)
+        self.assertIsInstance(files["meter"]["ts_at"], float)
+        self.assertIsInstance(files["meter"]["started_at"], float)
+        self.assertIsNone(files["limited"])
+        self.assertEqual(files["errors"], [])
+
+    def test_a_misshapen_stamp_is_noted(self):
+        path = os.path.join(self.session_dir("busy"), "turn-ended.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"at": "soon"}')
+        files = sources.session_dir(self.session_root, kit.sid("busy"))
+        self.assertIsNone(files["turn_ended"])
+        self.assertEqual([e["path"] for e in files["errors"]], [path])
+
+    def test_an_absent_directory(self):
+        files = sources.session_dir(self.session_root, "00000000-0000-4000-8000-000000000000")
+        self.assertFalse(files["exists"])
+
+
+class TestLedgerAndStops(kit.FixtureCase):
+    def test_session_rows_and_chain_lines(self):
+        led = sources.ledger(self.session_root)
+        self.assertIn(kit.sid("resumed"), led["sessions"])
+        self.assertIn(kit.sid("gone"), led["sessions"])
+        kinds = sorted((c["kind"], c["chain"]) for c in led["chains"])
+        self.assertEqual(kinds, [("restart", "alpha-orchestrator"), ("stop", "gamma")])
+
+    def test_stop_files_by_chain(self):
+        stops = sources.stop_files(self.session_root)
+        self.assertEqual(list(stops), ["beacon"])
+        self.assertEqual(stops["beacon"], sources.parse_iso("2026-10-16T11:40:00+00:00"))
+
+
+class TestNights(kit.FixtureCase):
+    def test_the_newest_night_by_name_joins_its_repo_by_root(self):
+        nights = sources.nights(self.relay_root)
+        alpha = os.path.realpath(os.path.join(self.repos, "alpha"))
+        self.assertEqual(list(nights), [alpha])
+        self.assertEqual(nights[alpha]["night"], "2026-10-16-1")
+        self.assertEqual(nights[alpha]["state"], "running")
+        self.assertEqual(nights[alpha]["mtime"], sources.parse_iso("2026-10-16T11:59:00+00:00"))
+
+    def test_a_night_without_root_is_ignored(self):
+        folder = os.path.join(self.relay_root, "nights", "2026-10-16-9")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "status.json"), "w", encoding="utf-8") as fh:
+            json.dump({"night": "2026-10-16-9", "state": "running", "pid": 1}, fh)
+        alpha = os.path.realpath(os.path.join(self.repos, "alpha"))
+        self.assertEqual(sources.nights(self.relay_root)[alpha]["night"], "2026-10-16-1")
+
+    def test_natural_order(self):
+        self.assertGreater(sources.natural("2026-10-16-10"), sources.natural("2026-10-16-9"))
+
+
+class TestRepo(kit.FixtureCase):
+    def test_charter(self):
+        path = os.path.join(self.repos, "alpha", "history", "sittings", "2026-10-16-1-orient.md")
+        charter = sources.charter(path)
+        self.assertTrue(charter["next_act"].startswith("Act 3, the importer's dry run"))
+        self.assertEqual(charter["done"], 3)
+        self.assertTrue(charter["agents"].startswith("2 ("))
+
+    def test_open_questions_read_the_blocks_not_the_preamble(self):
+        self.assertEqual(sources.open_questions(os.path.join(self.repos, "beacon")),
+                         ["2. Where the served plan lives"])
+        self.assertEqual(sources.open_questions(os.path.join(self.repos, "alpha")), [])
+
+    def test_the_charter_from_the_loop_glob(self):
+        beacon = os.path.join(self.repos, "beacon")
+        newest = sources.newest_charter(beacon, "history/sittings/*-beacon.md")
+        self.assertTrue(newest.endswith("2026-10-16-3-beacon.md"))
+
+    def test_git_reads_through_the_guard(self):
+        alpha = os.path.join(self.repos, "alpha")
+        since = sources.git_log_since(alpha, sources.parse_iso("2026-10-16T11:00:00+00:00"))
+        self.assertEqual([c[1] for c in since], ["act 3, the importer's dry run over the sample set"])
+        self.assertEqual(len(sources.git_log_since(alpha)), 1)
+        self.assertFalse(sources.git_dirty(alpha))
+        with open(os.path.join(alpha, "scratch.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        self.assertTrue(sources.git_dirty(alpha))
+        self.assertEqual([os.path.realpath(p) for p in sources.git_worktrees(alpha)], [os.path.realpath(alpha)])
+        self.assertIsNone(sources.git_log_since(self.tmp))
+
+
+class TestTranscriptTail(kit.FixtureCase):
+    def test_the_untimed_lines_and_the_nested_timestamp_ignored(self):
+        path = self.put_tail()
+        self.assertEqual(sources.transcript_tail(path), sources.parse_iso("2026-10-16T11:55:00Z"))
+
+    def test_reads_at_most_64_kib_of_a_1_mib_file(self):
+        path = os.path.join(self.tmp, "big.jsonl")
+        line = json.dumps({"type": "assistant", "timestamp": "2026-10-16T11:00:00Z", "body": "x" * 200})
+        with open(path, "w", encoding="utf-8") as fh:
+            while fh.tell() < 1024 * 1024:
+                fh.write(line + "\n")
+        counted = []
+        real_open = guard._open
+
+        class Counting:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._fh.close()
+
+            def read(self, n=-1):
+                data = self._fh.read(n)
+                counted.append(len(data))
+                return data
+
+            def seek(self, *args):
+                return self._fh.seek(*args)
+
+            def tell(self):
+                return self._fh.tell()
+
+        with mock.patch.object(guard, "_open", side_effect=lambda *a, **k: Counting(real_open(*a, **k))):
+            at = sources.transcript_tail(path)
+        self.assertEqual(at, sources.parse_iso("2026-10-16T11:00:00Z"))
+        self.assertGreater(os.path.getsize(path), 1024 * 1024 - 1)
+        self.assertLessEqual(sum(counted), 65536)
+
+
+class TestAgents(kit.FixtureCase):
+    def test_present(self):
+        value = sources.agents_status()
+        self.assertEqual(len(value["agents"]), 9)
+        sessions, meta = self.gather(agents=value)
+        self.assertTrue(meta["agents"])
+        helpers = sessions[kit.sid("waiting-helper")]["helpers"]
+        self.assertEqual(sorted(h["state"] for h in helpers), ["busy", "done"])
+
+    def test_absent(self):
+        os.remove(os.path.join(self.bin, "agentik-agents"))
+        self.assertIsNone(sources.agents_status())
+        sessions, meta = self.gather(agents=None)
+        self.assertFalse(meta["agents"])
+        self.assertEqual(sessions[kit.sid("waiting-helper")]["helpers"], [])
+
+
+class TestGather(kit.FixtureCase):
+    def live(self, sessions):
+        from observer import verdict
+        return [s for s in sessions.values() if verdict.decide(s, NOW).name != "gone"]
+
+    def test_the_live_count_without_the_tail(self):
+        sessions, meta = self.gather()
+        self.assertEqual(len(sessions), 15)
+        self.assertEqual(len(self.live(sessions)), 13)
+        self.assertEqual(meta["anonymous"], 2)
+
+    def test_the_live_count_with_the_tail(self):
+        self.put_tail()
+        sessions, _meta = self.gather()
+        self.assertEqual(len(self.live(sessions)), 14)
+
+    def test_the_chain_names(self):
+        sessions, _meta = self.gather()
+        self.assertEqual(sessions[kit.sid("busy")]["chain"], "alpha-orchestrator")
+        self.assertEqual(sessions[kit.sid("idle")]["chain"], "beacon-orchestrator")
+        self.assertEqual(sessions[kit.sid("waiting-you-respawn-stop")]["chain"], "beacon")
+        self.assertEqual(sessions[kit.sid("stuck-respawn-stall")]["chain"], "alpha-orchestrator")
+
+    def test_the_repo_from_the_charter_else_the_cwd(self):
+        sessions, _meta = self.gather()
+        self.assertEqual(sessions[kit.sid("busy")]["repo_name"], "alpha")
+        self.assertEqual(sessions[kit.sid("waiting-you-question")]["repo_name"], "beacon")
+        self.assertIsNone(sessions[kit.sid("waiting-you-question")]["charter"])
+
+
+if __name__ == "__main__":
+    unittest.main()

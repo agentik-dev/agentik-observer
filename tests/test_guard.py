@@ -1,11 +1,13 @@
 """The guard (observer-r1 sections 3.8 and 6, criteria 4 and 5)."""
+import ast
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from observer import guard
+from observer import guard, sources as readers
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE = os.path.join(ROOT, "observer")
@@ -54,6 +56,116 @@ class TestSourceGrep(unittest.TestCase):
         self.assertTrue(WRITE_OPEN.search("open(path, mode='ab')"))
         self.assertTrue(WRITE_OPEN.search('open(path, "r+")'))
         self.assertFalse(WRITE_OPEN.search('open(path, "rb")'))
+
+
+# section 3.8: the calls no module but guard.py may make
+FORBIDDEN_CALLS = {("os", "system"), ("os", "popen"), ("os", "kill"), ("os", "killpg"), ("os", "open"),
+                   ("os", "replace"), ("os", "rename"), ("os", "fdopen")}
+FORBIDDEN_MODULES = ("subprocess", "signal", "pty")
+
+
+def violations(text, name="module.py"):
+    """What the AST walk of section 3.8 finds in one module's source."""
+    found = []
+    tree = ast.parse(text, name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += ["import %s" % a.name for a in node.names if a.name.split(".")[0] in FORBIDDEN_MODULES]
+        elif isinstance(node, ast.ImportFrom):
+            module = (node.module or "").split(".")[0]
+            if module in FORBIDDEN_MODULES:
+                found.append("from %s import" % module)
+            for alias in node.names:
+                if (module, alias.name) in FORBIDDEN_CALLS or (module == "shutil" and alias.name.startswith("copy")):
+                    found.append("from %s import %s" % (module, alias.name))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                owner = func.value.id if isinstance(func.value, ast.Name) else None
+                if (owner, func.attr) in FORBIDDEN_CALLS:
+                    found.append("%s.%s()" % (owner, func.attr))
+                elif owner == "shutil" and func.attr.startswith("copy"):
+                    found.append("shutil.%s()" % func.attr)
+                elif func.attr in ("write_text", "write_bytes"):
+                    found.append(".%s()" % func.attr)
+            if isinstance(func, ast.Name) and func.id == "open" or (
+                    isinstance(func, ast.Attribute) and func.attr == "open"
+                    and isinstance(func.value, ast.Name) and func.value.id == "io"):
+                mode = node.args[1] if len(node.args) > 1 else next(
+                    (k.value for k in node.keywords if k.arg == "mode"), None)
+                if mode is None:
+                    continue
+                if not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)):
+                    found.append("open() with a mode that is not a literal")
+                elif set(mode.value) & set("wax+"):
+                    found.append("open(..., %r)" % mode.value)
+    return found
+
+
+class TestAstWalk(unittest.TestCase):
+    def test_nothing_outside_guard(self):
+        for name, text in sources():
+            if name == "guard.py":
+                continue
+            with self.subTest(module=name):
+                self.assertEqual(violations(text, name), [])
+
+    def test_guard_is_the_one_place(self):
+        found = violations(dict(sources())["guard.py"])
+        self.assertIn("import subprocess", found)
+        self.assertIn("os.replace()", found)
+
+    def test_the_walk_sees_each_form(self):
+        for text in ("import subprocess", "from subprocess import run", "import os\nos.system('x')",
+                     "import os\nos.popen('x')", "import os\nos.kill(1, 9)", "import os\nos.open('p', 1)",
+                     "import os\nos.replace('a', 'b')", "import os\nos.rename('a', 'b')",
+                     "import shutil\nshutil.copyfile('a', 'b')", "from shutil import copy2",
+                     "p.write_text('x')", "p.write_bytes(b'x')", "open('p', 'w')", "open('p', mode='ab')",
+                     "open('p', 'x')", "open('p', 'r+')", "open('p', m)", "from os import replace"):
+            with self.subTest(text=text):
+                self.assertTrue(violations(text), text)
+        for text in ("open('p')", "open('p', 'rb')", "open('p', encoding='utf-8')", "os.path.join('a')"):
+            with self.subTest(text=text):
+                self.assertEqual(violations(text), [], text)
+
+
+class TestAdmittedForms(unittest.TestCase):
+    """Each argv the sources build is one the guard admits (packet ruling 4)."""
+
+    def argv_of(self, call, out=""):
+        seen = []
+
+        def run(argv, timeout=guard.TIMEOUT):
+            seen.append(guard.check(argv))
+            return guard.Result(0, out, "")
+
+        with mock.patch.object(guard, "run", side_effect=run):
+            call()
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def test_git_log_since_format_head(self):
+        argv = self.argv_of(lambda: readers.git_log_since("repo", 1792148400.0))
+        self.assertEqual(argv, ["git", "-C", "repo", "log", "--format=%h%x09%s%x09%ct",
+                                "--since=2026-10-16T11:00:00+00:00", "HEAD"])
+        argv = self.argv_of(lambda: readers.git_log_since("repo"))
+        self.assertEqual(argv[-2:], ["--max-count=1", "HEAD"])
+
+    def test_git_no_optional_locks_status_porcelain(self):
+        argv = self.argv_of(lambda: readers.git_dirty("repo"))
+        self.assertEqual(argv, ["git", "-C", "repo", "--no-optional-locks", "status", "--porcelain"])
+
+    def test_git_worktree_list_porcelain(self):
+        argv = self.argv_of(lambda: readers.git_worktrees("repo"))
+        self.assertEqual(argv, ["git", "-C", "repo", "worktree", "list", "--porcelain"])
+
+    def test_agents_status_json_since(self):
+        argv = self.argv_of(lambda: readers.agents_status(30), out='{"agents": []}')
+        self.assertEqual(argv, ["agentik-agents", "status", "--json", "--since", "30"])
+
+    def test_ps_listing(self):
+        argv = self.argv_of(readers.ps_listing)
+        self.assertEqual(argv, ["ps", "-axo", "pid,ppid,etime,command"])
 
 
 class TestRun(unittest.TestCase):
@@ -105,6 +217,37 @@ class TestRun(unittest.TestCase):
             result = guard.run(["git", "-C", tmp, "--no-optional-locks", "status", "--porcelain"])
         self.assertIsInstance(result, guard.Result)
         self.assertIsInstance(result.code, int)
+
+    def test_git_env_disables_every_program_a_repo_config_names(self):
+        # The fix round's aside: log.showSignature and gpg.program can start a program too.
+        env = guard.GIT_ENV
+        n = int(env["GIT_CONFIG_COUNT"])
+        pairs = {env["GIT_CONFIG_KEY_%d" % i]: env["GIT_CONFIG_VALUE_%d" % i] for i in range(n)}
+        self.assertEqual(pairs["core.fsmonitor"], "false")
+        self.assertEqual(pairs["log.showSignature"], "false")
+        self.assertEqual(pairs["gpg.program"], "/usr/bin/false")
+
+    def test_git_status_does_not_run_the_repos_fsmonitor(self):
+        # Review F2: a watched repo's core.fsmonitor names a program; status must not start it.
+        hermetic = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, hermetic):
+            repo, marker, hook = (os.path.join(tmp, n) for n in ("repo", "marker", "hook.sh"))
+            subprocess.run(["git", "init", "-q", "--template=", repo], check=True, capture_output=True)
+            with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+                fh.write("a\n")
+            subprocess.run(["git", "-C", repo, "add", "a.txt"], check=True, capture_output=True)
+            with open(hook, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n/usr/bin/touch '%s'\n" % marker)
+            os.chmod(hook, 0o755)
+            with open(os.path.join(repo, ".git", "config"), "a", encoding="utf-8") as fh:
+                fh.write("[core]\n\tfsmonitor = %s\n" % hook)
+            argv = ["git", "-C", repo, "--no-optional-locks", "status", "--porcelain"]
+            subprocess.run(argv, capture_output=True, timeout=30)
+            self.assertTrue(os.path.exists(marker), "the hook did not run without the guard; the test proves nothing")
+            os.unlink(marker)
+            result = guard.run(argv)
+            self.assertEqual(result.code, 0, result.err)
+            self.assertFalse(os.path.exists(marker), "guard.run started the repo's core.fsmonitor")
 
     def test_a_missing_program_is_127(self):
         with mock.patch.dict(os.environ, {"PATH": tempfile.gettempdir()}):

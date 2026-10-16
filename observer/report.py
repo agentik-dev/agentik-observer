@@ -1,0 +1,228 @@
+"""The report and the status table (observer-r1 sections 3.1 and 3.5).
+
+`lines` gives the hand-run shape, at most twelve lines: the headline, the
+owner's moves (the You lines), one line per session, and the Tools line. One move
+per You line, the most urgent first (stuck, limited, waiting on you, an open
+question), at most four; the fifth and later fold into one line. Session lines
+fold from the least urgent: the busy ones into one line, then the idle ones, then
+those waiting on a helper; a session that is stuck, limited or waiting on you
+keeps its own line, and when those alone pass the cap the last session line ends
+`+N more in status`.
+
+Every function here is pure: the sessions come from `sources.gather` with the
+CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
+`verdict.decide`.
+"""
+from observer import sources, verdict as verdicts
+
+CAP = 12
+YOU_MAX = 4
+SUBJECT_CUT = 80
+FOLD = ("busy", "idle", "waiting on a helper")
+URGENCY = ("stuck", "limited", "waiting on you", "unknown", "waiting on a helper", "idle", "busy", "gone")
+PHRASE = {"stuck": "%d stuck", "limited": "%d limited", "waiting on you": ("%d waits on you", "%d wait on you"),
+          "unknown": "%d unknown", "waiting on a helper": ("%d waits on a helper", "%d wait on a helper"),
+          "idle": "%d idle", "busy": "%d busy", "gone": "%d gone"}
+
+
+def names(sessions):
+    """Each session's label: its repo's name, with the sid's first 8 when the name repeats."""
+    counts = {}
+    for s in sessions:
+        base = s.get("repo_name") or s["sid"][:8]
+        counts[base] = counts.get(base, 0) + 1
+    out = {}
+    for s in sessions:
+        base = s.get("repo_name") or s["sid"][:8]
+        out[s["sid"]] = base if counts[base] == 1 or base == s["sid"][:8] else "%s/%s" % (base, s["sid"][:8])
+    return out
+
+
+def _phrase(name, n):
+    form = PHRASE[name]
+    if isinstance(form, tuple):
+        form = form[0] if n == 1 else form[1]
+    return form % n
+
+
+def headline(sessions, verdict_by_sid, now):
+    counts = {}
+    for s in sessions:
+        name = verdict_by_sid[s["sid"]].name
+        counts[name] = counts.get(name, 0) + 1
+    parts = [_phrase(n, counts[n]) for n in URGENCY if counts.get(n)]
+    text = "Observer %s: %d session%s" % (verdicts.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s")
+    if parts:
+        text += "; " + ", ".join(parts)
+    if not counts.get("stuck"):
+        text += "; nothing stuck"
+    return text
+
+
+def you_lines(moves):
+    ordered = sorted(moves, key=lambda m: m["rank"])
+    if not ordered:
+        return ["You: nothing"]
+    out = ["You: %s" % m["text"] for m in ordered[:YOU_MAX]]
+    if len(ordered) > YOU_MAX:
+        out.append("You: and %d more; status --json has them" % (len(ordered) - YOU_MAX))
+    return out
+
+
+def tools_line(tools):
+    if not tools:
+        return "Tools: none"
+    more = "; findings has them" if len(tools) > 1 else ""
+    return "Tools: %d sighting%s: %s%s" % (len(tools), "" if len(tools) == 1 else "s", tools[0]["what"], more)
+
+
+def night_text(night):
+    rows = []
+    for row in night.get("rows") or []:
+        state = row.get("state") or "?"
+        if state == "running" and row.get("turns"):
+            state = "running at turn %s" % row["turns"]
+        rows.append("%s %s" % (row.get("id"), state))
+    text = "night %s %s" % (night["night"], night["state"])
+    return text + (" (%s)" % ", ".join(rows) if rows else "")
+
+
+def session_text(s, v, now, name):
+    head = verdicts.label(v)
+    if v.attributes:
+        head += " (%s)" % ", ".join(v.attributes)
+    parts = [head]
+    commits, since, seen = s.get("commits"), s.get("since"), s.get("seen")
+    if commits is not None:
+        if since is not None:
+            if commits:
+                parts.append("%d commit%s since %s (newest: %s)" % (
+                    len(commits), "" if len(commits) == 1 else "s", verdicts.hhmm(since),
+                    verdicts.cut(commits[0][1], SUBJECT_CUT)))
+            else:
+                parts.append("no commits since %s" % verdicts.hhmm(since))
+        elif commits:
+            parts.append("last commit: %s" % verdicts.cut(commits[0][1], SUBJECT_CUT))
+    charter = s.get("charter")
+    if charter:
+        if seen is None:
+            parts.append("%d done" % charter["done"])
+        elif charter["done"] - (seen.get("done") or 0) > 0:
+            parts.append("+%d done" % (charter["done"] - (seen.get("done") or 0)))
+    if s.get("night"):
+        parts.append(night_text(s["night"]))
+    if charter and charter.get("next_act") and (seen is None or seen.get("next") != charter["next_act"]):
+        parts.append("next: %s" % verdicts.cut(charter["next_act"], SUBJECT_CUT))
+    return "%s: %s" % (name, "; ".join(parts))
+
+
+def _urgency(v):
+    return URGENCY.index(v.name) if v.name in URGENCY else len(URGENCY)
+
+
+def session_lines(sessions, verdict_by_sid, now, budget):
+    label = names(sessions)
+    ordered = sorted(sessions, key=lambda s: (_urgency(verdict_by_sid[s["sid"]]), label[s["sid"]]))
+    own = list(ordered)
+    folded = []
+    for group in FOLD:
+        if len(own) + len(folded) <= budget:
+            break
+        members = [s for s in own if verdict_by_sid[s["sid"]].name == group]
+        if len(members) < 2:
+            continue
+        own = [s for s in own if verdict_by_sid[s["sid"]].name != group]
+        folded.insert(0, ("%s: %s" % (group, ", ".join(label[s["sid"]] for s in members)), len(members)))
+    out = [(session_text(s, verdict_by_sid[s["sid"]], now, label[s["sid"]]), 1) for s in own] + folded
+    if len(out) > budget:
+        hidden = sum(n for _text, n in out[budget:])
+        kept = out[:budget]
+        kept[-1] = ("%s +%d more in status" % (kept[-1][0], hidden), kept[-1][1])
+        out = kept
+    return [text for text, _n in out]
+
+
+def lines(sessions, verdict_by_sid, moves, since, now, tools=()):
+    """The report, at most twelve lines. `sessions` are the live ones; `since` the look's start."""
+    you = you_lines(moves)
+    budget = CAP - 2 - len(you)
+    return ([headline(sessions, verdict_by_sid, now)] + you
+            + session_lines(sessions, verdict_by_sid, now, budget) + [tools_line(tools)])
+
+
+def session_json(s, v, now):
+    charter = s.get("charter") or {}
+    night = s.get("night")
+    process = s.get("process") or {}
+    meter = s.get("meter") or {}
+    return {
+        "sid": s["sid"], "repo": s.get("repo_name"), "repo_path": s.get("repo"), "cwd": s.get("cwd"),
+        "chain": s.get("chain"), "model": s.get("model"), "zone": meter.get("zone"),
+        "pct_context": meter.get("pct_context"), "pct_turns": meter.get("pct_turns"),
+        "verdict": verdicts.label(v), "name": v.name, "why": v.why, "level": v.level,
+        "evidence": v.evidence, "attributes": v.attributes,
+        "pid": process.get("pid"), "loop": process.get("loop"),
+        "started": sources.iso(s.get("started")),
+        "charter": {"path": charter.get("path"), "next_act": charter.get("next_act"),
+                    "done": charter.get("done")} if charter else None,
+        "night": {"night": night["night"], "state": night["state"], "reason": night["reason"],
+                  "resume": night["resume"]} if night else None,
+        "helpers": [{"id": h.get("id"), "state": h.get("state"), "what": h.get("what"), "turns": h.get("turns"),
+                     "last_tool": h.get("last_tool"), "last_tool_at": h.get("last_tool_at")}
+                    for h in s.get("helpers") or []],
+        "open_calls": len(s.get("calls") or []),
+        "open_questions": s.get("open_questions") or [],
+        "commits": [{"sha": c[0], "subject": c[1]} for c in s.get("commits") or []],
+    }
+
+
+def render_json(sessions, verdict_by_sid, moves, since, now, tools=()):
+    return {"now": sources.iso(now), "since": sources.iso(since),
+            "lines": lines(sessions, verdict_by_sid, moves, since, now, tools),
+            "you": sorted(moves, key=lambda m: m["rank"]),
+            "sessions": [session_json(s, verdict_by_sid[s["sid"]], now) for s in sessions],
+            "tools": list(tools)}
+
+
+# ---- the status table ------------------------------------------------------
+
+def model_short(model):
+    if not model:
+        return "?"
+    return model[len("claude-"):] if model.startswith("claude-") else model
+
+
+def _evidence_text(v):
+    if not v.evidence:
+        return ""
+    first = v.evidence[0]
+    base = (first.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
+    return "%s: %s" % (base, first["line"]) if base else first["line"]
+
+
+def table(sessions, verdict_by_sid, now, agents_present):
+    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers under their seat."""
+    rows = [("sid", "repo", "model", "zone", "verdict", "evidence")]
+    extra = {}
+    for s in sessions:
+        v = verdict_by_sid[s["sid"]]
+        head = verdicts.label(v) + (" (%s)" % ", ".join(v.attributes) if v.attributes else "")
+        rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
+                     (s.get("meter") or {}).get("zone") or "-", head, _evidence_text(v)))
+        helpers = []
+        for h in s.get("helpers") or []:
+            at = sources.parse_iso(h.get("last_tool_at"))
+            helpers.append("  helper %s %s: %s; %s turns; %s %s" % (
+                str(h.get("id"))[:8], h.get("state"), h.get("what"), h.get("turns"),
+                h.get("last_tool") or "-", verdicts.age(now, at)))
+        if not agents_present and s.get("calls"):
+            helper = (s.get("helper_activity") or {}).get("at")
+            helpers.append("  helpers: %d open call%s; helper activity %s" % (
+                len(s["calls"]), "" if len(s["calls"]) == 1 else "s", verdicts.age(now, helper)))
+        extra[len(rows) - 1] = helpers
+    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    out = []
+    for i, row in enumerate(rows):
+        out.append("  ".join(cell.ljust(widths[j]) for j, cell in enumerate(row[:5])) + "  " + row[5])
+        out.extend(extra.get(i, []))
+    return [line.rstrip() for line in out]
