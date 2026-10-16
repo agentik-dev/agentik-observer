@@ -151,6 +151,14 @@ def _root_state(facts, child):
     return state + _how(facts["found_by"])
 
 
+def _tilde(path):
+    """A path under the home folder as `~/...`, for the table; JSON keeps it whole."""
+    home = os.path.expanduser("~")
+    if home not in ("", "/", "~") and (path == home or path.startswith(home + os.sep)):
+        return "~" + path[len(home):]
+    return path
+
+
 def doctor_table(facts):
     observer = facts["observer"]
     if observer["exists"]:
@@ -172,7 +180,7 @@ def doctor_table(facts):
     widths = [max(len(row[i]) for row in rows) for i in range(2)]
     lines = ["%s %s" % (PROG, facts["version"])]
     for name, state, path in rows:
-        lines.append("%-*s  %-*s  %s" % (widths[0], name, widths[1], state, path))
+        lines.append("%-*s  %-*s  %s" % (widths[0], name, widths[1], state, _tilde(path)))
     if facts["ok"]:
         lines.append("doctor: ok, the session state root is readable")
     return "\n".join(lines)

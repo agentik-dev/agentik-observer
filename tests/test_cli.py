@@ -80,6 +80,7 @@ class TestDoctor(unittest.TestCase):
             "AGENTIK_RELAY_STATE": self.relay,
             "AGENTIK_OBSERVER_STATE": self.observer,
             "XDG_CONFIG_HOME": os.path.join(self.tmp.name, "config"),
+            "HOME": self.tmp.name,
         })
         env.start()
         self.addCleanup(env.stop)
@@ -95,6 +96,7 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("readable, 1 sessions", out)
         self.assertIn("readable, 1 nights", out)
         self.assertIn("doctor: ok", out)
+        self.assertIn("~%ssession" % os.sep, out)
 
     def test_exits_2_without_one(self):
         code, out, err = call("doctor")
@@ -112,6 +114,7 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(facts["session"]["sessions"], 1)
         self.assertEqual(facts["relay"]["nights"], 1)
         self.assertEqual(facts["session"]["path"], self.session)
+        self.assertNotIn("~", out)
         self.assertIn("on_path", facts["agents"])
         self.assertFalse(facts["observer"]["exists"])
         self.assertTrue(facts["observer"]["writable"])
