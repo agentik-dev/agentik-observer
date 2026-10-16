@@ -15,3 +15,8 @@ history/sessions/*.md: sibling
 
 # The generated block's first line, written by `agentik decisions render`, names the tool by its old short name.
 CLAUDE.md: renamed
+
+# The design records and the design pointer name the sibling tools whose state they read.
+design/*.md: sibling
+DESIGN.md: sibling
+NICE_TO_HAVE.md: sibling

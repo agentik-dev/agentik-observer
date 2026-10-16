@@ -16,4 +16,6 @@ This file holds the decisions about agentik-observer. The suite's shared convent
 
 ## Proposed
 
+4. **What the observer is at rest.** A watch window (proposed 2026-10-16; OPEN-QUESTIONS.md)
+
 ## Superseded

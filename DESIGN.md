@@ -1,3 +1,5 @@
 # agentik-observer: the design
 
-Not yet written. The first sitting writes it (its brief, `history/sessions/PROMPT-2026-10-16-observer.md`, Act 1), and this file then points at the design of record.
+The design of record is `design/observer-r1.md` (r1, 2026-10-16): a stdlib Python reader over the state the session plugin, the agents tool and the relay already write, with one verdict per live session (busy, idle, waiting on a helper, waiting on you, stuck, gone), a twelve-line report with the owner's moves first, a cursor for "since you last looked", a findings file for agentik-hq, and a safety guard that is code. Read it by section with `/session:read design/observer-r1.md`.
+
+Reviews of the record sit beside it as `design/review-r1.md`.
