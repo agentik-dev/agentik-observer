@@ -31,5 +31,6 @@ These were reversible, so the sitting that met each one decided it and logged it
 - 2026-10-16, sitting 1: a tool defect the observer sees goes to a findings file in its own state directory, which agentik-hq reads; the observer writes in no repo (observer-r1 §3.6, §9.3).
 - 2026-10-16, sitting 1: the quiet window is 30 minutes and the wake ceiling 65 minutes, both from measured practice and both configurable (observer-r1 §3.3, §9.4).
 - 2026-10-16, sitting 1: the tool is stdlib Python like session, decisions and respeak, since it reads JSON and text files and Go would buy nothing (observer-r1 §9.6).
+- 2026-10-16, sitting 1: when one stopped night marks several sessions of a repo stuck, their identical You moves fold into one line, since the owner's move is one (the slice-1 builder's fork, decided on its recommendation).
 
 ## Answered
