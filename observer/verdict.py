@@ -169,9 +169,19 @@ def rule_gone(s, now, cfg):
             return Verdict("gone", "the ledger ended it at %s" % hhmm(ended), "",
                            [_ev(s.get("ledger_path"), "a row for %s ended %s (%s)"
                                 % (s["sid"], hhmm(ended), age(now, ended)))], [])
-    if process is None and (top is None or now - top[1] > cfg["horizon"]):
-        ev = [_stamp_ev(s, top, now)] if top else [_ev(s.get("dir"), "no stamp")]
-        return Verdict("gone", "no process and no stamp within %d h" % (cfg["horizon"] // 3600), "", ev, [])
+    if process is None and (top is None or now - top[1] > cfg["quiet"]):
+        # Unjoined: no process carries the sid. Within the quiet window it may be one
+        # of the claudes without a sid, so the rules read it; past it, it is gone.
+        if top:
+            ev = [_ev(_stamp_path(s, top[0]), "no process carries the sid; last stamp at %s (%s)"
+                      % (hhmm(top[1]), age(now, top[1])))]
+        else:
+            ev = [_ev(s.get("dir"), "no process carries the sid; no stamp")]
+        return Verdict("gone", "no process carries the sid and no stamp within %d min"
+                       % (cfg["quiet"] // 60), "", ev, [])
+    if top is not None and now - top[1] > cfg["horizon"]:
+        return Verdict("gone", "no stamp within %d h" % (cfg["horizon"] // 3600), "",
+                       [_stamp_ev(s, top, now)], [])
     return None
 
 
