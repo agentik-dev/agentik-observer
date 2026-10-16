@@ -23,3 +23,15 @@ NICE_TO_HAVE.md: sibling
 
 # The fixture repos' OPEN-QUESTIONS.md keep the ledger tool's own heading and preamble, which name the tool.
 tests/fixtures/repos/*/OPEN-QUESTIONS.md: sibling
+
+# scripts/doclint stays byte-identical across the repos (pinned by sha256 until r2); it names the relay's old packet stems.
+scripts/doclint: renamed
+
+# The roots resolver falls back to the session and relay state folders' names before agentik-r1, aliases until 2026-12-31.
+observer/roots.py: renamed,sibling
+
+# The Makefile names the sibling tools whose steps it runs: the ledger check and the README renderer.
+Makefile: sibling
+
+# The README's source names the renderer it is written for.
+design/readme/*.md: sibling
