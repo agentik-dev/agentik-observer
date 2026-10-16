@@ -1,0 +1,221 @@
+"""The safety contract as code (observer-r1 section 3.8).
+
+`run` is the only path to a child process, `write` the only path to a file
+write, and `make_dir` the only path to a new folder; `read_tail` reads a
+transcript's tail under a byte cap. The tests grep the package: the
+child-process module, a write-mode open and `os.replace` appear in this file
+alone.
+
+`run` refuses any program but `ps`, `git` and `agentik-agents`, named bare and
+found on PATH. Of git it allows the verbs `log`, `status` (with
+`--no-optional-locks` before it and `--porcelain` after it), `worktree list` and
+`rev-parse`, each with the options listed below; before the verb only `-C <dir>`,
+`--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program. Of
+`agentik-agents` it allows `status` alone. A child gets no stdin and a timeout;
+on the timeout `subprocess` ends that child, the one signal this package ever
+causes, and only to a child it started.
+
+`write` and `make_dir` refuse any path that does not resolve inside the
+observer's own state root, a symlink that leads out included: never a repo, a
+worktree, or another tool's state root.
+"""
+import collections
+import os
+import subprocess
+import tempfile
+
+from observer import roots
+
+PROGRAMS = ("ps", "git", "agentik-agents")
+TIMEOUT = 20
+TAIL_CAP = 65536
+
+GIT_VERBS = ("log", "status", "worktree", "rev-parse")
+# before the verb; `-C` takes the next argument
+GIT_GLOBALS = ("--no-optional-locks", "--no-pager")
+# after the verb, by name (`--name` or `--name=value`); an argument that is not an
+# option is a revision or a path, and `--` ends the options
+LOG_OPTIONS = ("--since", "--until", "--after", "--before", "--format", "--pretty",
+               "--oneline", "--max-count", "--no-merges", "--first-parent", "--date",
+               "--reverse", "--no-color", "--abbrev-commit", "--no-decorate", "--all",
+               "--branches", "-n")
+STATUS_OPTIONS = ("--porcelain", "-z", "--branch", "-b", "--untracked-files", "-u",
+                  "-uno", "-unormal", "-uall", "--ignore-submodules", "--no-renames",
+                  "--ahead-behind", "--no-ahead-behind")
+WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
+AGENTS_VERBS = ("status",)
+
+Result = collections.namedtuple("Result", "code out err")
+
+# The reader's opener; a test wraps it to count the bytes `read_tail` reads.
+_open = open
+
+
+class GuardError(Exception):
+    """A refused child or write; the message names what was refused and why."""
+
+
+def check(argv):
+    """The argv as a list when the guard allows it; else GuardError."""
+    if isinstance(argv, (str, bytes)) or not argv:
+        raise GuardError("refused: a child is a non-empty argument list, never a shell line")
+    argv = list(argv)
+    if not all(isinstance(arg, str) for arg in argv):
+        raise GuardError("refused: every argument is a string")
+    program = argv[0]
+    if program not in PROGRAMS:
+        raise GuardError("refused: %r is not one of %s" % (program, ", ".join(PROGRAMS)))
+    if program == "git":
+        _check_git(argv[1:])
+    elif program == "agentik-agents":
+        if len(argv) < 2 or argv[1] not in AGENTS_VERBS:
+            first = argv[1] if len(argv) > 1 else "(none)"
+            raise GuardError("refused: agentik-agents %s; only status" % first)
+    return argv
+
+
+def _check_git(args):
+    i, seen = 0, set()
+    while i < len(args) and args[i].startswith("-"):
+        arg = args[i]
+        if arg == "-C":
+            if i + 1 >= len(args):
+                raise GuardError("refused: git -C without a directory")
+            i += 2
+            continue
+        if arg not in GIT_GLOBALS:
+            raise GuardError("refused: git option %r before the verb" % arg)
+        seen.add(arg)
+        i += 1
+    if i >= len(args):
+        raise GuardError("refused: git without a verb")
+    verb, rest = args[i], args[i + 1:]
+    if verb not in GIT_VERBS:
+        raise GuardError("refused: git %s; only log, status, worktree list and rev-parse" % verb)
+    if verb == "log":
+        _check_options("log", rest, LOG_OPTIONS)
+    elif verb == "status":
+        porcelain = any(a == "--porcelain" or a.startswith("--porcelain=") for a in rest)
+        if "--no-optional-locks" not in seen or not porcelain:
+            raise GuardError("refused: git status needs --no-optional-locks and --porcelain")
+        _check_options("status", rest, STATUS_OPTIONS)
+    elif verb == "worktree":
+        if not rest or rest[0] != "list":
+            raise GuardError("refused: git worktree %s; only list" % (rest[0] if rest else "(none)"))
+        _check_options("worktree list", rest[1:], WORKTREE_LIST_OPTIONS)
+    # rev-parse reads only; its options pass
+
+
+def _check_options(verb, args, allowed):
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return
+        if arg.startswith("-") and arg != "-":
+            name = arg.split("=", 1)[0]
+            if verb == "log" and (arg[1:].isdigit() or (arg.startswith("-n") and arg[2:].isdigit())):
+                pass
+            elif name not in allowed:
+                raise GuardError("refused: git %s %s" % (verb, arg))
+            elif arg == "-n":
+                i += 1
+        i += 1
+
+
+def run(argv, timeout=TIMEOUT):
+    """Run an allowed child: Result(code, out, err), text, decoded with replacement.
+
+    A program not found is code 127, one that cannot start 126, a timeout 124;
+    a refused argv raises GuardError and starts nothing.
+    """
+    argv = check(argv)
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors="replace", timeout=timeout, env=env)
+    except FileNotFoundError:
+        return Result(127, "", "%s: not found on PATH" % argv[0])
+    except subprocess.TimeoutExpired:
+        return Result(124, "", "%s: no answer within %s s" % (argv[0], timeout))
+    except OSError as exc:
+        return Result(126, "", "%s: %s" % (argv[0], exc.strerror or exc))
+    return Result(done.returncode, done.stdout, done.stderr)
+
+
+def _root():
+    return os.path.realpath(roots.observer_root())
+
+
+def _resolve(path):
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def _inside(path, root, allow_root=False):
+    """The resolved path when it lies inside root; else GuardError."""
+    real = _resolve(path)
+    if real == root:
+        if allow_root:
+            return real
+    elif os.path.commonpath([root, real]) == root:
+        return real
+    raise GuardError("refused: %s is outside the observer's state root %s" % (path, root))
+
+
+def make_dir(path):
+    """Create a folder at or inside the observer's state root; its resolved path."""
+    real = _inside(path, _root(), allow_root=True)
+    os.makedirs(real, exist_ok=True)
+    return real
+
+
+def write(path, text):
+    """Write text to a file inside the observer's state root, atomically.
+
+    The text goes to a temporary file in the target's own folder, then
+    `os.replace` moves it over the target; a failure leaves the old file whole.
+    Returns the resolved path.
+    """
+    if not isinstance(text, str):
+        raise TypeError("write takes text")
+    root = _root()
+    target = _inside(path, root)
+    parent = make_dir(os.path.dirname(target))
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix="." + os.path.basename(target) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def read_tail(path, cap=TAIL_CAP):
+    """At most the last `cap` bytes of a file, as lines.
+
+    Decoded as UTF-8 with replacement; when the read starts inside the file its
+    first line, which may be partial, is dropped.
+    """
+    with _open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        start = max(0, size - cap)
+        fh.seek(start)
+        data = fh.read(cap)
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return lines
+
+
+def state_root():
+    """The observer's own state root, created through `make_dir` when absent."""
+    make_dir(roots.observer_root())
+    return roots.observer_root()
