@@ -76,6 +76,26 @@ class TestVerdicts(kit.FixtureCase):
     def test_gone_without_stamps_or_process(self):
         self.assertVerdict("nostamps", "gone", "no process")
 
+    def test_gone_unjoined_past_the_quiet_window(self):
+        # The live proof of 16:21: no process carries the sid, its newest stamp 43 min old.
+        v = self.assertVerdict("waiting-you-noloop", "gone", "no process carries the sid",
+                               ps_text=without(self.ps_text, 5890))
+        self.assertTrue(v.evidence[0]["path"].endswith("turn-ended.json"), v.evidence)
+        self.assertEqual(v.evidence[0]["line"], "no process carries the sid; last stamp at 11:16 (43 min)")
+
+    def test_unjoined_within_the_quiet_window_reads_by_the_rules(self):
+        # It may be one of the claudes without a sid: a stamp 10 min old, no process, busy.
+        with open(os.path.join(self.session_dir("waiting-you-noloop"), "activity.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write('{"event": "PostToolUse", "tool": "Bash", "at": %.5f}' % (NOW - 600))
+        self.assertVerdict("waiting-you-noloop", "busy", "activity 10 min", ps_text=without(self.ps_text, 5890))
+
+    def test_gone_with_a_process_and_no_stamp_within_the_horizon(self):
+        def stale(s):
+            s["activity"]["at"] = NOW - 7 * 3600
+            s["turn_ended"]["at"] = NOW - 7 * 3600
+        self.assertVerdict("busy", "gone", "no stamp within 6 h", mutate=stale)
+
     def test_unknown_misshapen_stamp(self):
         # The misshapen stamp reads as absent; with its night gone too no rule fires,
         # and unknown names the file.
