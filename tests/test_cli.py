@@ -1,4 +1,4 @@
-"""The command line: --version, each verb's --help, the stubs, and doctor."""
+"""The command line: --version, each verb's --help, the stub, and doctor."""
 import contextlib
 import io
 import json
@@ -12,7 +12,7 @@ from unittest import mock
 from observer import __version__, cli
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STUBS = ("status", "report", "watch", "findings")
+STUBS = ("watch",)
 DOCTOR_KEYS = {"version", "ok", "session", "relay", "observer", "agents", "config"}
 
 
@@ -49,12 +49,13 @@ class TestSurface(unittest.TestCase):
     def test_the_options_the_design_gives(self):
         for verb, flag in (("status", "--json"), ("status", "--all"), ("report", "--peek"),
                            ("report", "--since"), ("report", "--json"), ("watch", "--every"),
-                           ("findings", "--json"), ("findings", "--clear"), ("doctor", "--json")):
+                           ("findings", "--json"), ("findings", "--since"), ("doctor", "--json"),
+                           ("status", "--ps"), ("status", "--now"), ("report", "--ps"), ("report", "--now")):
             with self.subTest(verb=verb, flag=flag):
                 _code, out, _err = call(verb, "--help")
                 self.assertIn(flag, out)
 
-    def test_each_stub_exits_2_on_stderr(self):
+    def test_the_stub_exits_2_on_stderr(self):
         for verb in STUBS:
             with self.subTest(verb=verb):
                 code, out, err = call(verb)

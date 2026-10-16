@@ -2,18 +2,24 @@
 
     agentik-observer [--version] <verb> [options]
 
-The verbs are `status`, `report`, `watch`, `findings` and `doctor`. In this
-slice only `doctor` works; the other four print that they are not in this slice
-and exit 2. Exit codes report the task: 0 done, 1 a check said no, 2 usage or an
-unreadable state root.
+The verbs are `status`, `report`, `watch`, `findings` and `doctor`. `watch` is
+not in this slice: it says so and exits 2. Exit codes report the task, not the
+sessions' states: 0 done, 1 a check said no, 2 usage or an unreadable state root.
+
+`status` and `report` take two test hooks, `--ps <file>` (a saved `ps -axo
+pid,ppid,etime,command` listing in place of running `ps`) and `--now <iso>` (the
+clock); without them the CLI runs `ps` through the guard and reads the clock.
 """
 import argparse
+import datetime
 import json
 import os
+import re
 import shutil
 import sys
+import time
 
-from observer import __version__, roots
+from observer import __version__, cursor, guard, record, report, roots, sources, verdict
 
 PROG = "agentik-observer"
 VERBS = ("status", "report", "watch", "findings", "doctor")
@@ -31,6 +37,15 @@ def _every(value):
     return n
 
 
+def _hooks(parser):
+    parser.add_argument("--ps", metavar="FILE",
+                        help="test hook: read this saved `ps -axo pid,ppid,etime,command` listing "
+                             "instead of running ps")
+    parser.add_argument("--now", metavar="ISO",
+                        help="test hook: the clock, an ISO 8601 time (2026-10-16T12:00:00Z), "
+                             "instead of the system's")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog=PROG,
@@ -45,26 +60,28 @@ def build_parser():
                                         "verdict and evidence, helpers under their seat. Writes nothing.")
     status.add_argument("--json", action="store_true", help="the same facts as JSON")
     status.add_argument("--all", action="store_true", help="every session in the state root, the gone ones too")
+    _hooks(status)
 
     report = sub.add_parser("report", help="the twelve-line read, your moves first",
                             description="The twelve-line read, the owner's moves first; moves the "
-                                        "last-look cursor unless --peek.")
+                                        "last-look cursor unless --peek, and appends one session "
+                                        "line per session and one tool line per sighting to the record.")
     report.add_argument("--peek", action="store_true", help="read without moving the cursor")
-    report.add_argument("--since", metavar="T", help="override the cursor once: 3h, or 14:00")
+    report.add_argument("--since", metavar="T", help="override the cursor once: 3h, 90m, 14:00 or an ISO time")
     report.add_argument("--json", action="store_true", help="the same facts as one JSON object")
-    report.add_argument("--strict", action="store_true", help="exit 1 when a session is stuck")
+    _hooks(report)
 
-    watch = sub.add_parser("watch", help="redraw status every N seconds; log a report on a change",
+    watch = sub.add_parser("watch", help="redraw status every N seconds; record a verdict's change",
                            description="A foreground process: redraws status every N seconds and "
-                                       "appends a report to its log whenever a verdict changes.")
+                                       "appends to the record whenever a verdict changes.")
     watch.add_argument("--every", metavar="N", type=_every, default=300,
                        help="seconds between redraws (default 300)")
 
-    findings = sub.add_parser("findings", help="the tool-defect ledger for agentik-hq",
-                              description="The defects the observer saw in the tools it reads, "
-                                          "deduplicated; --clear removes one.")
-    findings.add_argument("--json", action="store_true", help="the ledger as JSON")
-    findings.add_argument("--clear", metavar="ID", help="remove the finding with this id")
+    findings = sub.add_parser("findings", help="the tool lines of the record, for agentik-hq",
+                              description="The record's tool lines: each sighting of a tool the "
+                                          "observer reads misbehaving, one line per sighting. Writes nothing.")
+    findings.add_argument("--json", action="store_true", help="the lines as JSON")
+    findings.add_argument("--since", metavar="T", help="from a time: 3h, 90m, 14:00 or an ISO time")
 
     doctor = sub.add_parser("doctor", help="the state roots it can read and the tools it finds",
                             description="The state roots it can read, the tools it finds and the "
@@ -199,6 +216,173 @@ def doctor(args):
     return 0
 
 
+class UsageError(Exception):
+    """A value the user gave that the verb cannot read; exit 2."""
+
+
+def parse_now(value):
+    """`--now`'s ISO time as an epoch; the system clock without it."""
+    if value is None:
+        return time.time()
+    at = sources.parse_iso(value)
+    if at is None:
+        raise UsageError("--now: not an ISO 8601 time: %r" % value)
+    return at
+
+
+RELATIVE = re.compile(r"^(\d+)\s*([mhd])$")
+
+
+def parse_since(value, now):
+    """`--since`: `3h`, `90m`, `2d` before now; `14:00`, the last such local time; or an ISO time."""
+    match = RELATIVE.match(value.strip())
+    if match:
+        return now - int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    clock = re.match(r"^(\d{1,2}):(\d{2})$", value.strip())
+    if clock:
+        hour, minute = int(clock.group(1)), int(clock.group(2))
+        if hour > 23 or minute > 59:
+            raise UsageError("--since: not a time of day: %r" % value)
+        today = datetime.datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        at = today.timestamp()
+        return at - 86400 if at > now else at
+    at = sources.parse_iso(value)
+    if at is None:
+        raise UsageError("--since: not 3h, 90m, 14:00 or an ISO time: %r" % value)
+    return at
+
+
+def _ps_text(args):
+    if args.ps is None:
+        return sources.ps_listing()
+    try:
+        with open(args.ps, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError as exc:
+        raise UsageError("--ps: cannot read %s: %s" % (args.ps, exc.strerror or exc))
+
+
+def look(args, now):
+    """One read of every source: (sessions, verdicts by sid, meta); None when the session root is unreadable."""
+    session_root = roots.session_root()
+    if not _readable(session_root):
+        print("observer: the session state root is not readable: %s" % session_root, file=sys.stderr)
+        return None
+    cfg = verdict.config()
+    ps_text = _ps_text(args)
+    agents = sources.agents_status(cfg["quiet"] // 60)
+    sessions, meta = sources.gather(session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents)
+    dirty = {}
+    for s in sessions:
+        if s.get("repo"):
+            if s["repo"] not in dirty:
+                dirty[s["repo"]] = sources.git_dirty(s["repo"])
+            s["dirty"] = dirty[s["repo"]]
+    verdicts = {s["sid"]: verdict.decide(s, now, cfg) for s in sessions}
+    return sessions, verdicts, meta
+
+
+def _moves(live, verdicts):
+    names = report.names(live)
+    out = []
+    for s in live:
+        out.extend(verdict.moves(s, verdicts[s["sid"]], names[s["sid"]]))
+    return out + verdict.question_moves(live)
+
+
+def status(args):
+    try:
+        now = parse_now(args.now)
+        seen = look(args, now)
+    except UsageError as exc:
+        print("observer: %s" % exc, file=sys.stderr)
+        return 2
+    if seen is None:
+        return 2
+    sessions, verdicts, meta = seen
+    live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    shown = sessions if args.all else live
+    if args.json:
+        out = {"now": sources.iso(now), "sessions": [report.session_json(s, verdicts[s["sid"]], now) for s in shown],
+               "moves": sorted(_moves(live, verdicts), key=lambda m: m["rank"]),
+               "tools": record.sightings(live, verdicts, now),
+               "known": len(sessions), "anonymous_claudes": meta["anonymous"], "agents": meta["agents"]}
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    for line in report.table(shown, verdicts, now, meta["agents"]):
+        print(line)
+    print("status: %d live of %d known at %s; %d claude process%s without a sid" % (
+        len(live), len(sessions), verdict.hhmm(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es"))
+    return 0
+
+
+def report_verb(args):
+    try:
+        now = parse_now(args.now)
+        override = parse_since(args.since, now) if args.since else None
+        seen = look(args, now)
+    except UsageError as exc:
+        print("observer: %s" % exc, file=sys.stderr)
+        return 2
+    if seen is None:
+        return 2
+    sessions, verdicts, _meta = seen
+    live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    last = cursor.read()
+    logs = {}
+    for s in live:
+        at, entry = cursor.since(last, s)
+        s["seen"] = entry
+        s["since"] = override if override is not None else at
+        if s.get("repo"):
+            key = (s["repo"], s["since"])
+            if key not in logs:
+                logs[key] = sources.git_log_since(s["repo"], s["since"])
+            s["commits"] = logs[key]
+    since = override if override is not None else last.get("at")
+    moves = _moves(live, verdicts)
+    tools = record.sightings(live, verdicts, now)
+    if args.json:
+        print(json.dumps(report.render_json(live, verdicts, moves, since, now, tools), indent=2, sort_keys=True))
+    else:
+        for line in report.lines(live, verdicts, moves, since, now, tools):
+            print(line)
+    try:
+        record.append([record.session_line(s, verdicts[s["sid"]], now) for s in live] + tools)
+        if not args.peek:
+            per = {}
+            for s in live:
+                charter = s.get("charter") or {}
+                commits = s.get("commits") or []
+                old = s.get("seen") or {}
+                per[s["sid"]] = {"done": charter.get("done"), "next": charter.get("next_act"),
+                                 "commit": commits[0][0] if commits else old.get("commit")}
+            cursor.write(now, per)
+    except (guard.GuardError, OSError) as exc:
+        print("observer: the record or the cursor was not written: %s" % exc, file=sys.stderr)
+        return 2
+    return 0
+
+
+def findings(args):
+    try:
+        since = parse_since(args.since, time.time()) if args.since else None
+    except UsageError as exc:
+        print("observer: %s" % exc, file=sys.stderr)
+        return 2
+    rows = record.read(since=since, kind="tool")
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("findings: none in %s" % record.path())
+        return 0
+    for row in rows:
+        paths = ", ".join(e.get("path") or "?" for e in row.get("evidence") or [])
+        print("%s %s: %s (%s)" % (row.get("ts"), row.get("tool"), row.get("what"), paths))
+    return 0
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -208,6 +392,12 @@ def main(argv=None):
         return 2
     if args.verb == "doctor":
         return doctor(args)
+    if args.verb == "status":
+        return status(args)
+    if args.verb == "report":
+        return report_verb(args)
+    if args.verb == "findings":
+        return findings(args)
     print(STUB % args.verb, file=sys.stderr)
     return 2
 
