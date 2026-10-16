@@ -2,7 +2,7 @@
 import os
 import unittest
 
-from observer import verdict
+from observer import record, verdict
 from tests import kit
 
 NOW = kit.NOW
@@ -77,12 +77,35 @@ class TestVerdicts(kit.FixtureCase):
         self.assertVerdict("nostamps", "gone", "no process")
 
     def test_unknown_misshapen_stamp(self):
+        # The misshapen stamp reads as absent; with its night gone too no rule fires,
+        # and unknown names the file.
         folder = self.session_dir("busy")
         with open(os.path.join(folder, "activity.json"), "w", encoding="utf-8") as fh:
             fh.write("{not json")
         os.remove(os.path.join(folder, "turn-ended.json"))
-        v = self.assertVerdict("busy", "unknown", "activity.json misshapen")
+        self.assertEqual(self.decide("busy").name, "busy")
+        v = self.assertVerdict("busy", "unknown", "activity.json misshapen",
+                               mutate=lambda s: s.update(night=None))
         self.assertIn("activity.json", v.evidence[0]["path"])
+
+    def test_a_misshapen_file_no_rule_reads_keeps_the_verdict(self):
+        # Review F1: a corrupt request.json leaves stuck (b), its level and its move,
+        # and the record still gets its tool line.
+        with open(os.path.join(self.session_dir("stuck-open-call"), "request.json"), "w", encoding="utf-8") as fh:
+            fh.write("{\n")
+        sessions, _meta = self.gather()
+        session = sessions[kit.sid("stuck-open-call")]
+        self.assertEqual([os.path.basename(e["path"]) for e in session["errors"]], ["request.json"])
+        v = verdict.decide(session, NOW)
+        self.assertEqual((v.name, v.level), ("stuck", verdict.S2), v)
+        self.assertTrue(v.why.startswith("(b) a Bash call open"), v.why)
+        self.assertEqual(len(verdict.moves(session, v)), 1)
+        code, _out, err = self.cli("report", "--peek", *self.hooks())
+        self.assertEqual(code, 0, err)
+        rows = record.read()
+        line = [r for r in rows if r["kind"] == "session" and r["session"]["sid"] == kit.sid("stuck-open-call")]
+        self.assertEqual([(r["verdict"], r["level"]) for r in line], [("stuck", verdict.S2)])
+        self.assertTrue(any(r["kind"] == "tool" and r["what"] == "request.json misshapen: not JSON" for r in rows), rows)
 
     def test_open_question_is_a_move_not_a_verdict(self):
         sessions, _meta = self.gather()

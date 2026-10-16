@@ -373,7 +373,13 @@ def attributes(s, now, cfg):
 
 
 def decide(session, now, cfg=None):
-    """The session's Verdict: the first rule that fires, its evidence and its attributes."""
+    """The session's Verdict: the first rule that fires, its evidence and its attributes.
+
+    A misshapen or unreadable file reads as absent (`sources` notes it in `errors`,
+    which the record's tool line names): the rules run on the readable fields, and
+    `unknown` is left for an unreadable state directory or a session no rule fires
+    for, when it names the noted files.
+    """
     cfg = cfg or config()
     if session.get("exists") and not session.get("readable"):
         errors = session.get("errors") or [{"path": session.get("dir"), "what": "unreadable"}]
@@ -381,8 +387,6 @@ def decide(session, now, cfg=None):
                        [_ev(e["path"], e["what"]) for e in errors], attributes(session, now, cfg))
     for rule in RULES:
         verdict = rule(session, now, cfg)
-        if verdict is None and rule is rule_gone and session.get("errors"):
-            verdict = rule_unknown(session, now, cfg)
         if verdict is not None:
             return verdict._replace(attributes=attributes(session, now, cfg))
     return rule_unknown(session, now, cfg)._replace(attributes=attributes(session, now, cfg))
