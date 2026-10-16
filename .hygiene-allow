@@ -20,3 +20,6 @@ CLAUDE.md: renamed
 design/*.md: sibling
 DESIGN.md: sibling
 NICE_TO_HAVE.md: sibling
+
+# The fixture repos' OPEN-QUESTIONS.md keep the ledger tool's own heading and preamble, which name the tool.
+tests/fixtures/repos/*/OPEN-QUESTIONS.md: sibling
