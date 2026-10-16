@@ -46,8 +46,15 @@ STATUS_OPTIONS = ("--porcelain", "-z", "--branch", "-b", "--untracked-files", "-
                   "--ahead-behind", "--no-ahead-behind")
 WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
 AGENTS_VERBS = ("status",)
-# a git child's config from the environment, over every config file: no fsmonitor program
-GIT_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false"}
+# a git child's config from the environment, over every config file: no fsmonitor program, no
+# signature display (which would start the gpg program a repo's config names), and a gpg
+# program that only fails, should any verb reach for it.
+GIT_ENV = {
+    "GIT_CONFIG_COUNT": "3",
+    "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+    "GIT_CONFIG_KEY_1": "log.showSignature", "GIT_CONFIG_VALUE_1": "false",
+    "GIT_CONFIG_KEY_2": "gpg.program", "GIT_CONFIG_VALUE_2": "/usr/bin/false",
+}
 
 Result = collections.namedtuple("Result", "code out err")
 

@@ -218,6 +218,15 @@ class TestRun(unittest.TestCase):
         self.assertIsInstance(result, guard.Result)
         self.assertIsInstance(result.code, int)
 
+    def test_git_env_disables_every_program_a_repo_config_names(self):
+        # The fix round's aside: log.showSignature and gpg.program can start a program too.
+        env = guard.GIT_ENV
+        n = int(env["GIT_CONFIG_COUNT"])
+        pairs = {env["GIT_CONFIG_KEY_%d" % i]: env["GIT_CONFIG_VALUE_%d" % i] for i in range(n)}
+        self.assertEqual(pairs["core.fsmonitor"], "false")
+        self.assertEqual(pairs["log.showSignature"], "false")
+        self.assertEqual(pairs["gpg.program"], "/usr/bin/false")
+
     def test_git_status_does_not_run_the_repos_fsmonitor(self):
         # Review F2: a watched repo's core.fsmonitor names a program; status must not start it.
         hermetic = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
