@@ -1,0 +1,17 @@
+# .hygiene-allow: <path-glob>: <group>[,<group>]; `*` stays inside one path segment.
+# The groups `person` and `env` come from the private list outside the repo (scripts/hygiene's docstring);
+# without that list these entries match nothing.
+
+# The copyright line keeps the owner's name.
+LICENSE: person
+
+# A suite repo names its sibling tools (agentik-decisions' verbs, agentik-respeak) by design.
+README.md: sibling
+CLAUDE.md: sibling
+DECISION[S].md: sibling
+OPEN-QUESTIONS.md: sibling
+history/sessions/*.md: sibling
+.hygiene-allow: sibling
+
+# The generated block's first line, written by `agentik decisions render`, names the tool by its old short name.
+CLAUDE.md: renamed
