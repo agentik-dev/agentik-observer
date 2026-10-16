@@ -10,7 +10,9 @@ alone.
 found on PATH. Of git it allows the verbs `log`, `status` (with
 `--no-optional-locks` before it and `--porcelain` after it), `worktree list` and
 `rev-parse`, each with the options listed below; before the verb only `-C <dir>`,
-`--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program. Of
+`--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program; and
+every git child runs with `core.fsmonitor` set false in its environment
+(`GIT_ENV`), so a watched repo's config cannot start its fsmonitor program. Of
 `agentik-agents` it allows `status` alone. A child gets no stdin and a timeout;
 on the timeout `subprocess` ends that child, the one signal this package ever
 causes, and only to a child it started.
@@ -44,6 +46,8 @@ STATUS_OPTIONS = ("--porcelain", "-z", "--branch", "-b", "--untracked-files", "-
                   "--ahead-behind", "--no-ahead-behind")
 WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
 AGENTS_VERBS = ("status",)
+# a git child's config from the environment, over every config file: no fsmonitor program
+GIT_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false"}
 
 Result = collections.namedtuple("Result", "code out err")
 
@@ -131,6 +135,8 @@ def run(argv, timeout=TIMEOUT):
     """
     argv = check(argv)
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    if argv[0] == "git":
+        env.update(GIT_ENV)
     try:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, errors="replace", timeout=timeout, env=env)

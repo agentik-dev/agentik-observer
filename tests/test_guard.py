@@ -2,6 +2,7 @@
 import ast
 import os
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -216,6 +217,28 @@ class TestRun(unittest.TestCase):
             result = guard.run(["git", "-C", tmp, "--no-optional-locks", "status", "--porcelain"])
         self.assertIsInstance(result, guard.Result)
         self.assertIsInstance(result.code, int)
+
+    def test_git_status_does_not_run_the_repos_fsmonitor(self):
+        # Review F2: a watched repo's core.fsmonitor names a program; status must not start it.
+        hermetic = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, hermetic):
+            repo, marker, hook = (os.path.join(tmp, n) for n in ("repo", "marker", "hook.sh"))
+            subprocess.run(["git", "init", "-q", "--template=", repo], check=True, capture_output=True)
+            with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+                fh.write("a\n")
+            subprocess.run(["git", "-C", repo, "add", "a.txt"], check=True, capture_output=True)
+            with open(hook, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n/usr/bin/touch '%s'\n" % marker)
+            os.chmod(hook, 0o755)
+            with open(os.path.join(repo, ".git", "config"), "a", encoding="utf-8") as fh:
+                fh.write("[core]\n\tfsmonitor = %s\n" % hook)
+            argv = ["git", "-C", repo, "--no-optional-locks", "status", "--porcelain"]
+            subprocess.run(argv, capture_output=True, timeout=30)
+            self.assertTrue(os.path.exists(marker), "the hook did not run without the guard; the test proves nothing")
+            os.unlink(marker)
+            result = guard.run(argv)
+            self.assertEqual(result.code, 0, result.err)
+            self.assertFalse(os.path.exists(marker), "guard.run started the repo's core.fsmonitor")
 
     def test_a_missing_program_is_127(self):
         with mock.patch.dict(os.environ, {"PATH": tempfile.gettempdir()}):
