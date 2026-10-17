@@ -78,3 +78,7 @@ A session never runs the report on a loop of its own. Continuous watching is
 `agentik observer watch`, a foreground process in the owner's terminal that costs
 no tokens. Run `status` or `report` once, when asked, and relay the output
 verbatim.
+
+The band above the prompt reads `headline.json`, which the owner's `watch` and
+`report` write. `stale; is watch running?` there means the owner's watch is off: a
+session never starts `watch` to clear it, and never writes the file.

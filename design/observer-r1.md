@@ -33,6 +33,8 @@ A stdlib Python tool, `agentik-observer` on PATH (`agentik observer <verb>` thro
 
 Every verb takes `--help`; `--version` prints the version. Exit codes report the task, not the content (GUIDE §10; portfolio entry 25): 0 done, whatever the sessions' states, which belong in the output; 1 a check said no (`doctor` unwell); 2 usage or an unreadable state root; 3 not installed (the front door). No hooks, no agents, no Mod in r1: the observer is not in any watched session's hook chain, so installing it changes nothing in a session.
 
+Note, 2026-10-17 (`design/band-r1.md`, entry 6 of `DECISIONS.md`, the owner's word; `design/packets/slice-5.md`): `report` and `watch` also write `headline.json` in the observer's own root, the band's six facts, through the guard's write; `status` still writes nothing. band-r1 is the design of record for it.
+
 ### §3.2 The sources, all read-only
 The universe of sessions is the union of the live `claude` processes and the recent session state directories, less the sessions the ledger says have ended.
 
@@ -95,6 +97,8 @@ agentik-hq runs the suite's development and asked (its ask of 2026-10-16) for on
 Continuous watching is `agentik observer watch`: a foreground process in a terminal or a tmux window of the owner's, redrawing `status` every five minutes and appending to the record when any verdict changes (a session enters `stuck` or `waiting on you`, a night stops, a session is gone). No model and no tokens: this is what replaces the hand-run observer's three-hourly loop. A band above every session's prompt (one line: "3 sessions; 1 waits on you") is a candidate for r2 and goes to `NICE_TO_HAVE.md`.
 
 Note, 2026-10-17 (`design/packets/slice-3.md`, entry 5 of `DECISIONS.md`, the owner's word): `watch` no longer redraws `status`; it draws a live screen every 60 seconds: the headline, YOU with each move's paste line (the exact line to feed in, printed whole), SESSIONS with the stuck first, CHANGES (this run's record lines) and TOOLS. The record stays the log, and `report` gains the paste line under each You line.
+
+Note, 2026-10-17 (`design/band-r1.md`, entry 6 of `DECISIONS.md`, the owner's word; `design/packets/slice-5.md`): the plugin gains one hooks module, `plugin/hooks/band.tsx`, the band above every session's prompt; it reads only `headline.json`, runs nothing and hooks no gating event. band-r1 amends this section for the band alone.
 
 ### §3.8 What it never does
 The safety contract, as code, not prose: one `guard.run(argv)` is the only path to a subprocess, and it refuses any program but `ps`, `git` (with `-C <repo>` and the global option `--no-optional-locks` allowed before the verb; verbs `log`, `status` with `--porcelain`, `worktree list`, `rev-parse`) and `agentik-agents status`; `guard.write(path)` and `guard.append(path)` (append-only, for the record; slice 2) are the only paths to a write, and each refuses any path outside `<state>` (`${XDG_STATE_HOME:-~/.local/state}/agentik-observer`, or `AGENTIK_OBSERVER_STATE`); the transcript reader opens with a 64 KiB cap. Never `claude`, never a relay binary, never `tmux`, never a signal, never a write in a repo, a worktree or another tool's state root. A test walks the AST of every module but `guard.py` and fails on any `import subprocess`, any call to `os.system`, `os.popen`, `os.kill`, `os.open`, `os.replace`, `os.rename`, `shutil.copy*` or `Path.write_*`, and any `open(...)` whose mode holds `w`, `a` or `x`; `guard.py` is read as the one place they may appear.

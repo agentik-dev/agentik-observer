@@ -2,4 +2,4 @@
 
 Findings that block nothing.
 
-- S4, r2: a band above every session's prompt, one line ("3 sessions; 1 waits on you"), as a Mod in the observer plugin; the design of record (observer-r1 §3.7) leaves it out of r1 so that installing the observer changes nothing in a session.
+- S4, slice-5: the packet's §6 Report asks for A1 to A12 while its acceptance row lists A1 to A11 (band-r1 §6 line 12, `make validate` and `make modtest`, sits in its verify row); name A12 in the row, or read A1 to A11 in §6.
