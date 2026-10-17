@@ -16,7 +16,10 @@ verdicts, and an open question is a move (`moves`), never a verdict.
 import collections
 import os
 import re
+import shlex
 import time
+
+from observer.sources import CLAUDE_VALUED, SID
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
@@ -445,17 +448,109 @@ def _reenter(session):
     return "re-enter its loop in its terminal: %s" % cut(loop) if loop else "re-enter its loop in its terminal"
 
 
+NOT_ON_DISK = "its start line is not on disk: add the /loop line"
+SID_OPTIONS = ("--session-id", "--resume", "-r")
+
+
+def last_restart(session):
+    """The chain's newest `restart` line in the ledger, or None."""
+    lines = [c for c in session.get("chain_lines") or [] if c["kind"] == "restart"]
+    return max(lines, key=lambda c: (c["at"] or 0, c["line"])) if lines else None
+
+
+def cap_reached(session):
+    """`(restarts_24h, cap)` when the chain's newest `restart` line has reached its cap, else None."""
+    row = last_restart(session) or {}
+    n, cap = row.get("restarts_24h"), row.get("cap")
+    if isinstance(n, int) and isinstance(cap, int) and not isinstance(n, bool) and n >= cap:
+        return n, cap
+    return None
+
+
+def _own_args(process):
+    """The session's own claude line after its program word, its sid options dropped; None when none remain."""
+    words = (process.get("command") or "").split()[1:]
+    out, i = [], 0
+    while i < len(words):
+        word = words[i]
+        if word in SID_OPTIONS and i + 1 < len(words):
+            i += 2
+            continue
+        if word.split("=", 1)[0] in SID_OPTIONS and "=" in word:
+            i += 1
+            continue
+        out.append(word)
+        i += 1
+    return " ".join(out) or None
+
+
+def _restart(session):
+    """`(line, source)` for a chain stalled at RESPAWN (ruling 3), source 1 to 3; `(None, None)` without a chain."""
+    chain = session.get("chain")
+    row = last_restart(session) or {}
+    repo = session.get("repo") or session.get("cwd") or row.get("repo")
+    if not chain or not repo:
+        return None, None
+    process = session.get("process") or {}
+    args, source = ((process.get("launcher") or {}).get("args"), 1)
+    if not args:
+        args, source = _own_args(process), 2
+    if not args:
+        model = row.get("start_model")
+        args, source = ("--model %s" % model if isinstance(model, str) and model else ""), 3
+    line = "cd %s && agentik session run --chain %s --" % (shlex.quote(repo), shlex.quote(chain))
+    words = " ".join(shlex.quote(w) for w in _claude_words(args))
+    return (line + " " + words if words else line), source
+
+
+def _claude_words(args):
+    """A claude line's words for a shell: each option word its own, the prompt (from its first
+    non-option word on) one word; `ps` keeps no quoting, so the prompt's words are joined by one space."""
+    words = (args or "").split()
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if not word.startswith("-") or word == "-":
+            break
+        valued = word in CLAUDE_VALUED and i + 1 < len(words)
+        if valued and word in ("--resume", "-r") and not SID.match(words[i + 1]):
+            valued = False
+        i += 2 if valued else 1
+    prompt = " ".join(words[i:])
+    return words[:i] + ([prompt] if prompt else [])
+
+
+def restart_line(session):
+    """The line that restarts a chain stalled at RESPAWN, in the session's terminal; None without a chain."""
+    return _restart(session)[0]
+
+
+def _move(rank, sid, repo, text, paste=None):
+    return {"rank": rank, "sid": sid, "repo": repo, "text": text, "paste": paste}
+
+
 def moves(session, verdict, name=None):
-    """The owner's moves for one session: `[{rank, sid, repo, text}]`; empty when none is the owner's."""
+    """The owner's moves for one session: `[{rank, sid, repo, text, paste}]`; empty when none is the owner's.
+
+    `paste` is the exact line to feed in, whole, or None (slice 3 ruling 2).
+    """
     name = name or session.get("repo_name") or session["sid"][:8]
     v, why = verdict.name, verdict.why
-    text = None
+    text, paste = None, None
     if v == "stuck":
         letter = why[1] if why.startswith("(") else ""
         if letter == "a":
             written = (session.get("respawn") or {}).get("written")
-            text = "%s stalled at RESPAWN since %s: no restart of chain %s; look at its launcher's terminal" % (
-                name, hhmm(written), session.get("chain"))
+            paste, source = _restart(session)
+            capped = cap_reached(session)
+            if capped:
+                text = "%s stalled at RESPAWN since %s: its launcher reached its cap of %d restarts in 24 h; " \
+                       "restart it in its terminal" % (name, hhmm(written), capped[1])
+            else:
+                text = "%s stalled at RESPAWN since %s: no restart of chain %s; look at its launcher's terminal" % (
+                    name, hhmm(written), session.get("chain"))
+            if source == 3:
+                text += "; %s" % NOT_ON_DISK
         elif letter == "b":
             activity = session.get("activity") or {}
             tool = activity.get("tool", "?")
@@ -465,10 +560,13 @@ def moves(session, verdict, name=None):
             text = "%s is past its checkpoint and quiet; bring its charter current and let it exit" % name
         elif letter == "d":
             text = "%s: its wake did not come; %s" % (name, _reenter(session))
+            paste = loop_line(session)
         elif letter == "e":
             night = session.get("night") or {}
-            resume = "; ".join(night.get("resume") or []) or "the relay's status names its door"
-            text = "%s: night %s %s; %s" % (name, night.get("night"), night.get("state"), resume)
+            resume = night.get("resume") or []
+            text = "%s: night %s %s; %s" % (name, night.get("night"), night.get("state"),
+                                             "; ".join(resume) or "the relay's status names its door")
+            paste = resume[0] if resume else None
         else:
             text = "%s: %s" % (name, why)
     elif v == "limited":
@@ -479,18 +577,22 @@ def moves(session, verdict, name=None):
         if why.startswith("WAITING"):
             ended = _at(session.get("turn_ended"))
             text = "%s stopped at its %s (%s); %s" % (name, why.split(":")[0], hhmm(ended), _reenter(session))
+            paste = loop_line(session)
         elif why.startswith("RESPAWN under "):
             stop = holding_stop(session) or {}
             text = "%s holds at RESPAWN under the STOP file %s" % (name, stop.get("path"))
+            paste = stop.get("path")
         elif why.startswith("RESPAWN"):
             text = "%s at RESPAWN and its chain stopped; restart its launcher in its terminal" % name
+            paste = restart_line(session)
         elif why.startswith("STOPPED"):
             text = "%s says %s" % (name, cut(why, 80))
         else:
             text = "%s: %s; %s" % (name, why, _reenter(session))
+            paste = loop_line(session)
     if text is None:
         return []
-    return [{"rank": RANK[v], "sid": session["sid"], "repo": session.get("repo_name"), "text": text}]
+    return [_move(RANK[v], session["sid"], session.get("repo_name"), text, paste)]
 
 
 def question_moves(sessions):
@@ -503,9 +605,9 @@ def question_moves(sessions):
         seen.add(repo)
         qs = s["open_questions"]
         more = " and %d more" % (len(qs) - 1) if len(qs) > 1 else ""
-        out.append({"rank": RANK["question"], "sid": None, "repo": s.get("repo_name"),
-                    "text": "%s has open question %s%s; %s in %s"
-                            % (s.get("repo_name"), qs[0], more, ASK, s.get("repo_name"))})
+        out.append(_move(RANK["question"], None, s.get("repo_name"),
+                         "%s has open question %s%s; %s in %s" % (s.get("repo_name"), qs[0], more, ASK,
+                                                                   s.get("repo_name")), ASK))
     return out
 
 

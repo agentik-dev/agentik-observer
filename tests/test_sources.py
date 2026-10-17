@@ -33,9 +33,20 @@ class TestProcesses(kit.FixtureCase):
         self.assertEqual(rows[5121]["launcher"]["chain"], "alpha-orchestrator")
         self.assertEqual(rows[5121]["launcher"]["pid"], 5120)
         self.assertEqual(rows[5341]["launcher"]["chain"], None)
-        self.assertIsNone(rows[5670]["launcher"])
+        self.assertEqual(rows[5670]["launcher"]["pid"], 5669)
+        self.assertIsNone(rows[5560]["launcher"])
         self.assertEqual(rows[5121]["glob"], "history/sittings/*-orient.md")
         self.assertTrue(rows[5121]["loop"].startswith("/loop Continue"))
+
+    def test_the_launcher_keeps_the_text_after_its_double_dash(self):
+        rows = self.rows()
+        args = rows[5670]["launcher"]["args"]
+        self.assertTrue(args.startswith("--model fable /loop Continue from the Next act"), args)
+        self.assertEqual(args, "--model fable " + rows[5670]["loop"])
+        self.assertTrue(rows[5341]["launcher"]["args"].startswith("--model sonnet /loop"))
+        bare = self.ps_text.replace("--chain alpha-orchestrator -- --model fable", "--chain alpha-orchestrator", 1)
+        rows = {row["pid"]: row for row in sources.processes(bare)}
+        self.assertIsNone(rows[5121]["launcher"]["args"])
 
     def test_elapsed(self):
         self.assertEqual(sources.etime_seconds("15-22:51:12"), 15 * 86400 + 22 * 3600 + 51 * 60 + 12)
@@ -91,7 +102,16 @@ class TestLedgerAndStops(kit.FixtureCase):
         self.assertIn(kit.sid("resumed"), led["sessions"])
         self.assertIn(kit.sid("gone"), led["sessions"])
         kinds = sorted((c["kind"], c["chain"]) for c in led["chains"])
-        self.assertEqual(kinds, [("restart", "alpha-orchestrator"), ("stop", "gamma")])
+        self.assertEqual(kinds, [("restart", "alpha-orchestrator")] * 2 + [("stop", "gamma")])
+
+    def test_a_chain_line_keeps_the_launchers_counts(self):
+        led = sources.ledger(self.session_root)
+        cap = [c for c in led["chains"] if c["kind"] == "restart" and c["to_session"] == kit.sid("stuck-respawn-stall")]
+        self.assertEqual(len(cap), 1)
+        self.assertEqual((cap[0]["restarts_24h"], cap[0]["cap"], cap[0]["start_model"], cap[0]["repo"]),
+                         (12, 12, "fable", "alpha"))
+        stop = [c for c in led["chains"] if c["kind"] == "stop"][0]
+        self.assertEqual((stop["restarts_24h"], stop["cap"], stop["start_model"]), (None, None, None))
 
     def test_stop_files_by_chain(self):
         stops = sources.stop_files(self.session_root)

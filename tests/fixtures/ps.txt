@@ -26,7 +26,8 @@
  5341  5340       45:00 /opt/tools/bin/claude --session-id 15f05168-6b7b-46f7-bb6a-6a20372f9f4a --model sonnet /loop Continue from the Next act of the newest history/sittings/*-docs.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-docs.md by section: How this runs, The boundary, and the act named.
  5450   906       32:10 claude
  5560   907    02:10:00 claude --session-id 62a565e4-0a56-4ee4-9904-3a84b3f542c1 --model opus
- 5670   908    02:40:00 claude --session-id e4e589d6-312b-4615-95cd-84baaa4805de --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
+ 5669   908    02:40:10 /opt/tools/agentik-session/.venv/bin/python -P -m claude_session run --chain alpha-orchestrator -- --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
+ 5670  5669    02:40:00 claude --session-id e4e589d6-312b-4615-95cd-84baaa4805de --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
  5780   909    01:20:00 claude --resume fca18e93-89b0-44f5-8ad0-528e6494b9be
  5890   911    02:00:00 claude --session-id 460de640-55a3-46b0-9eef-10308ff8ed5f --model fable
  5891   912    02:30:00 claude --session-id fd599371-3791-4889-85da-effe270fc354 --model sonnet

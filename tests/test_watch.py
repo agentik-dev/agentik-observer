@@ -1,4 +1,4 @@
-"""watch: status on a loop, the record its log (observer-r1 sections 3.6 and 3.7; slice 2 ruling 8).
+"""watch: the live screen, the record its log (observer-r1 sections 3.6 and 3.7; slice 2 ruling 8; slice 3).
 
 Each test runs the verb in process with `--ticks` and `watch.sleep` patched; a
 mutation between two reads happens in the patched sleep, on the fixture copy.
@@ -7,16 +7,30 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import unittest
 from unittest import mock
 
-from observer import cli, verdict, watch
+from observer import cli, record, verdict, watch
 from tests import kit
 
 
 class Terminal(io.StringIO):
     def isatty(self):
         return True
+
+
+def screens(out):
+    """The reads a pipe printed, each screen's lines; a screen opens on its header."""
+    return [("" if n == 0 else "Observer ") + part for n, part in enumerate(out.split("\n\nObserver "))]
+
+
+def block(screen, title):
+    """The lines of one block of a screen, its title excluded."""
+    lines = screen.splitlines()
+    start = lines.index(title) + 1
+    end = lines.index("", start) if "" in lines[start:] else len(lines)
+    return lines[start:end]
 
 
 class TestWatch(kit.FixtureCase):
@@ -51,9 +65,11 @@ class TestWatch(kit.FixtureCase):
         code, out, err, calls = self.watch("--every", "60", ticks=3)
         self.assertEqual(code, 0, err)
         self.assertEqual(calls, [60, 60])
-        for n in range(3):
-            self.assertIn("watch: every 60 s; read %d at %s;" % (n + 1, verdict.hhmm(kit.NOW + 60 * n)), out)
-        self.assertEqual(out.count("status: 13 live of 15 known"), 3)
+        reads = screens(out)
+        self.assertEqual(len(reads), 3)
+        for n, screen in enumerate(reads):
+            self.assertTrue(screen.startswith("Observer %s  13 sessions" % verdict.hhmm(kit.NOW + 60 * n)), screen)
+            self.assertIn("read %d \u00b7 every 60 s \u00b7 Ctrl-C stops" % (n + 1), screen.splitlines()[0])
 
     def test_the_first_read_is_the_baseline(self):
         code, out, err, calls = self.watch(ticks=1)
@@ -61,25 +77,29 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(calls, [])
         sessions, tools = self.baseline()
         self.assertEqual((len(sessions), len(tools)), (13, 1))
-        self.assertIn("read 1 at 12:00; 14 changes recorded; Ctrl-C stops", out)
+        self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
         self.assertFalse(os.path.exists(os.path.join(self.observer_state, "last-look.json")))
 
     def test_a_second_read_with_nothing_changed_appends_nothing(self):
         code, out, err, _calls = self.watch()
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.lines()), 14)
-        self.assertIn("watch: every 300 s; read 2 at 12:05; 0 changes recorded", out)
+        second = screens(out)[1]
+        self.assertTrue(second.startswith("Observer 12:01  13 sessions"), second)
+        self.assertIn("read 2 \u00b7 every 60 s", second)
+        self.assertEqual(block(second, "CHANGES"), [" baseline at 12:00: 13 sessions"])
 
     def test_a_verdict_change_appends_that_sessions_line_only(self):
         def limit():
             with open(os.path.join(self.session_dir("busy"), "limited.json"), "w", encoding="utf-8") as fh:
                 json.dump({"at": kit.NOW + 60, "error": "rate_limit"}, fh)
 
-        code, out, err, _calls = self.watch(between=limit)
+        code, out, err, _calls = self.watch("--every", "300", between=limit)
         self.assertEqual(code, 0, err)
         added = self.lines()[14:]
         self.assertEqual([(a["session"]["sid"], a["verdict"]) for a in added], [(kit.sid("busy"), "limited")])
-        self.assertIn("read 2 at 12:05; 1 change recorded", out)
+        self.assertEqual([" ".join(line.split()) for line in block(screens(out)[1], "CHANGES")],
+                         ["12:05 alpha/7f58567f busy \u2192 limited: rate_limit", "baseline at 12:00: 13 sessions"])
 
     def test_a_busy_session_whose_newest_stamp_moves_appends_nothing(self):
         def stamp(name, value):
@@ -93,23 +113,28 @@ class TestWatch(kit.FixtureCase):
                                                      stamp("activity.json", {"event": "PreToolUse", "tool": "Bash",
                                                                              "at": kit.NOW + 200})], ticks=3)
         self.assertEqual(code, 0, err)
-        rows = [line.split()[4] for line in out.splitlines() if line.startswith(kit.sid("busy")[:8])]
-        self.assertEqual(rows, ["busy", "busy", "busy"])
-        self.assertIn("turn-ended.json: turn-ended at 12:01", out)
+        reads = screens(out)
+        rows = [[line for line in block(screen, "SESSIONS") if line.startswith(" alpha/7f58567f ")][0]
+                for screen in reads]
+        self.assertEqual([row.split()[1] for row in rows], ["busy", "busy", "busy"])
+        self.assertIn("turn-ended 0 min", rows[1])
         self.assertEqual([(a["session"]["sid"][:8], a["why"]) for a in self.lines()[14:]], [])
-        self.assertIn("read 3 at 12:04; 0 changes recorded", out)
+        self.assertIn("read 3 \u00b7 every 120 s", reads[2])
+        self.assertEqual(block(reads[2], "CHANGES"), [" baseline at 12:00: 13 sessions"])
 
     def test_a_session_that_leaves_gets_a_gone_line(self):
         def drop():
             with open(self.ps_path, "w", encoding="utf-8") as fh:
                 fh.write("".join(line for line in self.ps_text.splitlines(True) if " 5892 " not in line))
 
-        code, out, err, _calls = self.watch(between=drop)
+        code, out, err, _calls = self.watch("--every", "300", between=drop)
         self.assertEqual(code, 0, err)
         added = self.lines()[14:]
         self.assertEqual([(a["kind"], a["session"]["sid"], a["verdict"]) for a in added],
                          [("session", kit.sid("stuck-nowake"), "gone")])
-        self.assertIn("status: 12 live of 15 known at 12:05", out)
+        second = screens(out)[1]
+        self.assertTrue(second.startswith("Observer 12:05  12 sessions"), second)
+        self.assertEqual(" ".join(block(second, "CHANGES")[0].split()), "12:05 alpha/7c140b88 stuck (d) \u2192 gone")
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
@@ -146,6 +171,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(err, "")
 
     def test_a_tty_clears_and_a_pipe_does_not(self):
+        os.environ.pop("NO_COLOR", None)
         screen = Terminal()
         with mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(screen):
             code = cli.main(["watch", "--ticks", "2"] + self.hooks())
@@ -155,9 +181,9 @@ class TestWatch(kit.FixtureCase):
         code, out, err, _calls = self.watch()
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
-        first, second = out.split("\n\n")
-        self.assertIn("read 1 at", first)
-        self.assertIn("read 2 at", second)
+        first, second = screens(out)
+        self.assertIn("read 1 \u00b7", first.splitlines()[0])
+        self.assertIn("read 2 \u00b7", second.splitlines()[0])
 
     def test_a_failed_read_mid_run_continues(self):
         away = self.session_root + ".away"
@@ -171,8 +197,10 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(err.splitlines(), ["watch: read 2 failed: the session state root is not readable: %s; "
                                             "next in 60 s" % self.session_root])
-        self.assertNotIn("read 2 at", out)
-        self.assertIn("read 3 at 12:02; 0 changes recorded", out)
+        self.assertNotIn("read 2 \u00b7", out)
+        self.assertEqual(len(screens(out)), 2)
+        self.assertIn("read 3 \u00b7 every 60 s", screens(out)[1].splitlines()[0])
+        self.assertEqual(block(screens(out)[1], "CHANGES"), [" baseline at 12:00: 13 sessions"])
         self.assertEqual(len(self.lines()), 14)
 
     def test_an_out_of_range_stamp_mid_run_is_a_sighting_not_a_crash(self):
@@ -185,7 +213,8 @@ class TestWatch(kit.FixtureCase):
         code, out, err, calls = self.watch(between=millis, ticks=3)
         self.assertEqual(code, 0, err)
         self.assertEqual(len(calls), 2)
-        self.assertIn("read 3 at 12:10", out)
+        self.assertTrue(screens(out)[-1].startswith("Observer 12:02 "), out[-300:])
+        self.assertIn("read 3 \u00b7", screens(out)[-1].splitlines()[0])
         self.assertNotIn("Traceback", out + err)
         tools = [line for line in self.lines()[14:] if line["kind"] == "tool"]
         self.assertEqual([(t["what"], t["evidence"][0]["path"]) for t in tools],
@@ -206,7 +235,8 @@ class TestWatch(kit.FixtureCase):
             code, out, err = self.cli("watch", "--every", "60", "--ticks", "3", *self.hooks())
         self.assertEqual(code, 0, err)
         self.assertEqual(err.splitlines(), ["watch: read 2 failed: ValueError: year must be in 1..9999; next in 60 s"])
-        self.assertIn("read 3 at 12:02", out)
+        self.assertTrue(screens(out)[-1].startswith("Observer 12:02 "), out[-300:])
+        self.assertIn("read 3 \u00b7", screens(out)[-1].splitlines()[0])
 
     def test_a_first_read_that_fails_exits_2(self):
         os.rename(self.session_root, self.session_root + ".away")
@@ -214,6 +244,124 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual((code, out, calls), (2, "", []))
         self.assertIn("observer: the session state root is not readable", err)
         self.assertEqual(self.lines(), [])
+
+
+    # ---- slice 3: the live screen ----------------------------------------------
+
+    def test_the_five_blocks_render_from_the_fixtures_on_a_pipe(self):
+        code, out, err, _calls = self.watch(ticks=1)
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("Observer 12:00  13 sessions \u00b7 4 stuck \u00b7 1 limited"), lines[0])
+        self.assertTrue(lines[0].endswith("read 1 \u00b7 every 60 s \u00b7 Ctrl-C stops"), lines[0])
+        self.assertEqual([line for line in lines if line in watch.BLOCKS], list(watch.BLOCKS))
+        rows = block(out, "SESSIONS")
+        self.assertEqual(len(rows), 13)
+        self.assertEqual([row.split()[1] for row in rows[:4]], ["stuck"] * 4)
+        self.assertEqual(rows[4].split()[1], "limited")
+        self.assertEqual(rows[-1].split()[1], "busy")
+        self.assertTrue(any("next: " in row for row in rows), rows)
+        self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
+        self.assertEqual(len(block(out, "TOOLS")), 1)
+        self.assertIn("stalled at RESPAWN", block(out, "TOOLS")[0])
+        self.assertTrue(all(len(line) <= watch.WIDTH for line in rows), rows)
+
+    def test_a_paste_line_is_whole_where_the_you_line_is_cut(self):
+        code, out, err, _calls = self.watch(ticks=1)
+        self.assertEqual(code, 0, err)
+        you = block(out, "YOU")
+        at = [n for n, line in enumerate(you) if "stalled at RESPAWN" in line][0]
+        self.assertEqual(len(you[at]), watch.WIDTH)
+        self.assertTrue(you[at].endswith("\u2026"), you[at])
+        paste = you[at + 1].strip()
+        self.assertTrue(paste.startswith("cd ") and " && agentik session run --chain alpha-orchestrator -- " in paste)
+        self.assertTrue(shlex.split(paste)[-1].startswith("/loop ") and paste.endswith("and the act named.'"), paste)
+        self.assertGreater(len(you[at + 1]), watch.WIDTH)
+        self.assertIn(verdict.ASK, [line.strip() for line in you])
+
+    def test_a_narrow_width_cuts_next_and_never_the_paste_line(self):
+        for width in (72, 240):
+            with mock.patch.object(watch, "width", return_value=width):
+                code, out, err, _calls = self.watch(ticks=1)
+            self.assertEqual(code, 0, err)
+            rows = block(out, "SESSIONS")
+            self.assertTrue(all(len(row) <= width for row in rows), (width, rows))
+            pastes = [line.strip() for line in block(out, "YOU") if line.startswith(" " * 4)]
+            self.assertTrue(any(p.startswith("/loop ") and p.endswith("and the act named.") for p in pastes), pastes)
+            self.assertTrue(any(len(p) > width or width > 200 for p in pastes))
+            if width > 200:
+                self.assertTrue(any("next: Act 3, the importer's dry run" in row for row in rows), rows)
+            else:
+                self.assertFalse(any("next: Act 3, the importer's dry run" in row for row in rows), rows)
+
+    def test_changes_holds_this_runs_lines_newest_first_the_baseline_first(self):
+        def limit():
+            with open(os.path.join(self.session_dir("busy"), "limited.json"), "w", encoding="utf-8") as fh:
+                json.dump({"at": kit.NOW + 60, "error": "rate_limit"}, fh)
+
+        os.makedirs(self.observer_state)
+        with open(os.path.join(self.observer_state, "record.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": "2026-10-16T11:00:00+00:00", "kind": "tool", "tool": "earlier",
+                                 "what": "a line of an earlier run", "evidence": []}) + "\n")
+        with mock.patch.object(record, "read", side_effect=AssertionError("watch read the record")):
+            code, out, err, _calls = self.watch("--every", "300", between=[limit, lambda: None], ticks=3)
+        self.assertEqual(code, 0, err)
+        reads = [[" ".join(line.split()) for line in block(screen, "CHANGES")] for screen in screens(out)]
+        self.assertEqual(reads[0], ["baseline at 12:00: 13 sessions"])
+        self.assertEqual(reads[1], ["12:05 alpha/7f58567f busy \u2192 limited: rate_limit", "baseline at 12:00: 13 sessions"])
+        self.assertEqual(reads[2], reads[1])
+        self.assertNotIn("a line of an earlier run", out)
+
+    def test_no_color_strips_the_escapes(self):
+        def run(env):
+            screen = Terminal()
+            with mock.patch.dict(os.environ, env), mock.patch.object(watch, "sleep"), \
+                    contextlib.redirect_stdout(screen):
+                code = cli.main(["watch", "--ticks", "2"] + self.hooks())
+            self.assertEqual(code, 0)
+            return screen.getvalue()
+
+        os.environ.pop("NO_COLOR", None)
+        painted = run({})
+        self.assertTrue(painted.startswith(watch.CLEAR), painted[:20])
+        self.assertIn(watch.BOLD + "YOU" + watch.RESET, painted)
+        self.assertIn(watch.RED + "stuck (a)" + watch.RESET, painted)
+        self.assertIn(watch.YELLOW + "waiting on you" + watch.RESET, painted)
+        plain = run({"NO_COLOR": "1"})
+        self.assertNotIn("\x1b", plain)
+        self.assertEqual(plain.count("\nYOU\n"), 2)
+        self.assertTrue(plain.startswith("Observer "), plain[:20])
+        self.assertEqual(plain.count("\n\nObserver "), 1)
+
+    def test_every_defaults_to_60(self):
+        self.assertEqual(cli.build_parser().parse_args(["watch"]).every, 60)
+        _code, out, _err = self.cli("watch", "--help")
+        self.assertIn("(default 60)", out)
+
+
+class TestScreen(unittest.TestCase):
+    def test_the_screen_is_pure_and_names_nothing_when_quiet(self):
+        sessions = [{"sid": "%08d-0000-4000-8000-000000000000" % n, "repo_name": name,
+                     "charter": {"next_act": "Act %d, the next step" % n}, "helpers": []}
+                    for n, name in ((1, "gamma"), (2, "delta"))]
+        verdicts = {sessions[0]["sid"]: verdict.Verdict("busy", "activity 1 min", "", [], []),
+                    sessions[1]["sid"]: verdict.Verdict("busy", "activity 2 min", "", [], ["past 80%"])}
+        meta = {"reads": 1, "every": 60, "tools": [], "earlier": []}
+        out = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, False)
+        self.assertEqual(out, watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, False))
+        at = verdict.hhmm(kit.NOW)
+        self.assertTrue(out[0].startswith("Observer %s  2 sessions \u00b7 2 busy \u00b7 nothing stuck" % at), out[0])
+        self.assertEqual(len(out[0]), 100)
+        self.assertEqual(out[2:5], ["YOU", " nothing", ""])
+        self.assertEqual([" ".join(line.split()) for line in out[6:8]],
+                         ["delta busy 80% activity 2 min next: Act 2, the next step",
+                          "gamma busy activity 1 min next: Act 1, the next step"])
+        self.assertEqual(out[-5:], ["CHANGES", " baseline at %s: 2 sessions" % at, "", "TOOLS", " none"])
+
+    def test_an_empty_live_set_keeps_the_headers_dot(self):
+        head = watch.screen([], {}, [], [], None, kit.NOW, {"reads": 1, "every": 60}, 100, False)[0]
+        self.assertIn("0 sessions \u00b7 nothing stuck", head)
+        self.assertTrue(head.startswith("Observer %s  0 sessions \u00b7 nothing stuck " % verdict.hhmm(kit.NOW)), head)
 
 
 class TestChanges(unittest.TestCase):

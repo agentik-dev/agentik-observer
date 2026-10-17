@@ -81,15 +81,16 @@ def build_parser():
     report.add_argument("--json", action="store_true", help="the same facts as one JSON object")
     _hooks(report)
 
-    watch = sub.add_parser("watch", help="redraw status every N seconds; record a verdict's change",
-                           description="A foreground process in your own terminal: redraws status "
-                                       "every N seconds and appends to the record whenever a verdict "
+    watch = sub.add_parser("watch", help="redraw the live screen every N seconds; record a verdict's change",
+                           description="A foreground process in your own terminal: redraws the live "
+                                       "screen (the headline, YOU with each line to paste, SESSIONS, "
+                                       "CHANGES, TOOLS) every N seconds and appends to the record whenever a verdict "
                                        "changes, a session leaves or a new tool sighting appears; "
                                        "never moves the cursor. Ctrl-C stops it. With --now the clock "
                                        "starts there and moves N seconds per read; --ps is re-read "
                                        "at every read.")
-    watch.add_argument("--every", metavar="N", type=_every, default=300,
-                       help="seconds between redraws (default 300)")
+    watch.add_argument("--every", metavar="N", type=_every, default=60,
+                       help="seconds between redraws (default 60)")
     watch.add_argument("--ticks", metavar="N", type=_ticks,
                        help="test hook: stop after N reads instead of running until Ctrl-C")
     _hooks(watch)
@@ -327,7 +328,8 @@ def status(args):
     shown = sessions if args.all else live
     if args.json:
         out = {"now": sources.iso(now), "sessions": [report.session_json(s, verdicts[s["sid"]], now) for s in shown],
-               "moves": sorted(_moves(live, verdicts), key=lambda m: m["rank"]),
+               "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
+                         for m in sorted(_moves(live, verdicts), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
                "known": len(sessions), "anonymous_claudes": meta["anonymous"], "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))

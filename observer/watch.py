@@ -1,12 +1,18 @@
-"""agentik-observer watch: `status` on a loop, the record its log (observer-r1 section 3.7).
+"""agentik-observer watch: the live screen, the record its log (observer-r1 section 3.7; slice 3).
 
     agentik-observer watch [--every N] [--ticks N] [--ps FILE] [--now ISO]
 
 A foreground process in the owner's own terminal or tmux window, not a command
-of the plugin: every N seconds (300 by default) it makes the read `status`
-makes, prints its table and footer, and one watch line. No model and no tokens.
-On a TTY the screen is cleared before each table; otherwise a blank line
-separates the reads. Ctrl-C ends it with one line and exit 0.
+of the plugin: every N seconds (60 by default) it makes the read `status` makes
+and draws one screen (`screen`, pure): the header (the report's counts, then
+`read N · every S s · Ctrl-C stops`), YOU (each owner's move, the line to paste
+printed whole on its own line under it), SESSIONS (one line per live session,
+the stuck first, `next:` cut to the width), CHANGES (the record lines this run
+appended, newest first, at most 8) and TOOLS (one line per sighting). No model
+and no tokens. On a TTY the screen is cleared before each draw, the block names
+bold, `stuck` red and `waiting on you` yellow; none of it under `NO_COLOR` or on
+a pipe, where a blank line separates the reads and the width is 100. Ctrl-C
+ends it with one line and exit 0.
 
 The record is the log (section 3.6). The first read appends the baseline, a
 session line per live session and a tool line per sighting, as `report` does.
@@ -17,14 +23,16 @@ read did not hold, so one session's sighting never hides another's. A `busy`, `i
 alone, since its why names the newest stamp, a row or a count that moves while
 the session works; any other verdict by its name and its why, and a sighting by
 its what, each with its ages (`40 min`, `3 h`) masked, since they move with the
-clock alone. `watch` never writes the cursor.
+clock alone. `watch` never writes the cursor and never reads the record.
 
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
 test hooks. A first read that fails exits 2 as `status` does; a later one,
 whatever it raised, prints one stderr line and the loop goes on.
 """
+import os
 import re
+import shutil
 import sys
 import time
 
@@ -35,6 +43,17 @@ CLEAR = "\x1b[H\x1b[2J"
 AGE = re.compile(r"\b\d+ (?:min|h)\b")
 NAME_ONLY = ("busy", "idle", "waiting on a helper")
 VANISHED = "no process and no state directory carry the sid"
+BLOCKS = ("YOU", "SESSIONS", "CHANGES", "TOOLS")
+BOLD, RED, YELLOW, RESET = "\x1b[1m", "\x1b[31m", "\x1b[33m", "\x1b[0m"
+HUE = {"stuck": RED, "waiting on you": YELLOW}
+WIDTH = 100
+CHANGES_MAX = 8
+WHY_SHORT = 40
+ORDER = ("stuck", "limited", "waiting on you", "idle", "waiting on a helper", "busy", "unknown")
+ARROW = "\u2192"
+DOT = " \u00b7 "
+LETTER = re.compile(r"^\(([a-z])\) ")
+AGE_PAREN = re.compile(r" \(\d+ (?:min|h)\)")
 
 
 class ReadFailed(Exception):
@@ -82,20 +101,162 @@ def _sighting(line):
     return line["tool"], _same(line["what"]), tuple(e.get("path") for e in line.get("evidence") or [])
 
 
+def named(name, why):
+    """The verdict with its rule's letter (`stuck (a)`) and the why without it."""
+    why = why or ""
+    match = LETTER.match(why)
+    if match:
+        return "%s (%s)" % (name, match.group(1)), why[match.end():]
+    return name, why
+
+
+def _paint(text, hue, color):
+    return hue + text + RESET if color and hue else text
+
+
+def _cut_painted(prefix, word, rest, width, color):
+    """`prefix + word + rest` cut to the width, `word` painted by its verdict when it survives the cut."""
+    plain = verdict.cut(prefix + word + rest, width)
+    hue = HUE.get(word.split(" (")[0].strip())
+    if not color or not hue or len(plain) < len(prefix) + len(word.rstrip()):
+        return plain
+    bare = word.rstrip()
+    return plain[:len(prefix)] + _paint(bare, hue, color) + plain[len(prefix) + len(bare):]
+
+
+def change_lines(appended, previous, names, now, live_count):
+    """This read's CHANGES lines, in the record's order (ruling 4); pure.
+
+    The first read (no `previous`) prints one line, the baseline; a later one a
+    line per record line it appended: `HH:MM  <name>  <old> → <new>: <why>`,
+    `<old> → gone` for a session that left, `tool <tool>: <what>` for a sighting.
+    """
+    at = verdict.hhmm(now)
+    if previous is None:
+        return ["baseline at %s: %d session%s" % (at, live_count, "" if live_count == 1 else "s")]
+    before = previous[0]
+    pad = max([len(n) for n in names.values()] + [0])
+    out = []
+    for line in appended:
+        if line.get("kind") == "tool":
+            out.append("%s  tool %s: %s" % (at, line.get("tool"), line.get("what")))
+            continue
+        sid = (line.get("session") or {}).get("sid") or ""
+        repo = (line.get("session") or {}).get("repo")
+        name = names.get(sid) or ("%s/%s" % (repo, sid[:8]) if repo else sid[:8])
+        old = before.get(sid)
+        old_text = named(old["verdict"], old.get("why"))[0] if old else "new"
+        new_text, why = named(line["verdict"], line.get("why"))
+        tail = "" if line["verdict"] in NAME_ONLY + ("gone",) or not why else ": %s" % why
+        out.append("%s  %s  %s %s %s%s" % (at, name.ljust(pad), old_text, ARROW, new_text, tail))
+    return out
+
+
+def _helper_text(session):
+    helpers = session.get("helpers") or []
+    if not helpers:
+        return ""
+    first = helpers[0]
+    text = "helper: %s, %s turns" % (first.get("what") or first.get("id") or "?", first.get("turns", "?"))
+    return text + (" +%d" % (len(helpers) - 1) if len(helpers) > 1 else "")
+
+
+def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width, color):
+    """The live screen as lines; pure (slice 3 rulings 1, 4 and 5).
+
+    `sessions` are the live ones, `moves` their owner's moves (each with
+    `paste`), `appended` the record lines this read appended, `previous` the
+    previous read's `(verdicts_by_sid, sightings)` or None, `meta` holds
+    `reads`, `every`, `tools` (the sightings) and `earlier` (the CHANGES lines
+    of this run's earlier reads, newest first).
+    """
+    names = report.names(sessions)
+    pad = max([len(n) for n in names.values()] + [0])
+
+    def block(title):
+        return _paint(title, BOLD, color)
+
+    left = "Observer %s  %d session%s%s%s" % (verdict.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s",
+                                              DOT, DOT.join(report.phrases(sessions, verdict_by_sid)))
+    right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
+    gap = width - len(left) - len(right)
+    out = [left + " " * (gap if gap >= 2 else 3) + right, "", block("YOU")]
+
+    ordered = sorted(moves, key=lambda m: m["rank"])
+    if not ordered:
+        out.append(" nothing")
+    for m in ordered:
+        name = names.get(m.get("sid")) or m.get("repo") or "?"
+        text = m["text"]
+        if text.startswith(name):
+            text = text[len(name):].lstrip(":").lstrip()
+        out.append(verdict.cut(" %s  %s" % (name.ljust(pad), text), width))
+        if m.get("paste"):
+            out.append(" " * (pad + 3) + m["paste"])
+
+    out += ["", block("SESSIONS")]
+    rows = []
+    for s in sorted(sessions, key=lambda s: (ORDER.index(verdict_by_sid[s["sid"]].name)
+                                             if verdict_by_sid[s["sid"]].name in ORDER else len(ORDER),
+                                             names[s["sid"]])):
+        v = verdict_by_sid[s["sid"]]
+        word, why = named(v.name, v.why)
+        why = AGE_PAREN.sub("", why)
+        helper = _helper_text(s)
+        if helper:
+            why = "%s \u00b7 %s" % (why, helper) if why else helper
+        rows.append((s, word, "80%" if "past 80%" in v.attributes else "", verdict.cut(why, WHY_SHORT)))
+    vpad = max([len(r[1]) for r in rows] + [0])
+    wpad = max([len(r[3]) for r in rows] + [0])
+    pct_col = any(r[2] for r in rows)
+    for s, word, pct, why in rows:
+        next_act = (s.get("charter") or {}).get("next_act")
+        rest = ("  %-3s" % pct if pct_col else "") + "  " + why.ljust(wpad)
+        if next_act:
+            rest += "  next: %s" % next_act
+        out.append(_cut_painted(" %s  " % names[s["sid"]].ljust(pad), word.ljust(vpad), rest.rstrip(), width, color))
+    if not rows:
+        out.append(" none")
+
+    out += ["", block("CHANGES")]
+    feed = list(reversed(change_lines(appended, previous, names, now, len(sessions)))) + list(meta.get("earlier") or [])
+    out += [verdict.cut(" " + line, width) for line in feed[:CHANGES_MAX]] or [" none"]
+
+    out += ["", block("TOOLS")]
+    tools = meta.get("tools") or []
+    out += [verdict.cut(" " + t["what"], width) for t in tools] or [" none"]
+    return out
+
+
+def width():
+    """The terminal's columns on a TTY; 100 on a pipe."""
+    return shutil.get_terminal_size((WIDTH, 24)).columns if sys.stdout.isatty() else WIDTH
+
+
+def color():
+    """Escapes on a TTY only, and never under NO_COLOR."""
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
 def _lead(previous):
-    if sys.stdout.isatty():
+    """A read's lead: the screen cleared where `color()` holds, else a blank line between reads."""
+    if color():
         sys.stdout.write(CLEAR)
     elif previous is not None:
         print()
 
 
-def tick(args, now, previous):
-    """One read: the table, the footer and the record's new lines.
+def tick(args, now, previous, run=None):
+    """One read: the screen and the record's new lines.
 
-    Returns `(verdicts_by_sid, sightings, appended)`, `appended` being the lines
-    added to the record; raises ReadFailed, `cli.UsageError`, `guard.GuardError`
-    or OSError when the read or the append fails.
+    `run` holds the run's state the screen shows: `reads` (this read's number),
+    `every` and `earlier` (the CHANGES lines of the earlier reads, newest first;
+    this read's are put in front). Returns `(verdicts_by_sid, sightings,
+    appended)`, `appended` being the lines added to the record; raises
+    ReadFailed, `cli.UsageError`, `guard.GuardError` or OSError when the read or
+    the append fails.
     """
+    run = run if run is not None else {"reads": 1, "every": getattr(args, "every", 60), "earlier": []}
     root = roots.session_root()
     if not cli._readable(root):
         raise ReadFailed("the session state root is not readable: %s" % root)
@@ -104,14 +265,17 @@ def tick(args, now, previous):
         raise ReadFailed("the session state root is not readable: %s" % root)
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
-    _lead(previous)
-    for line in report.table(live, verdicts, now, meta["agents"]):
-        print(line)
-    print(cli.footer(live, sessions, now, meta))
     lines_by_sid = {s["sid"]: record.session_line(s, verdicts[s["sid"]], now) for s in sessions}
     sightings = record.sightings(live, verdicts, now)
     appended = changes(previous, (lines_by_sid, sightings), sessions, now)
     record.append(appended)
+    shown = dict(run, tools=sightings)
+    _lead(previous)
+    for line in screen(live, verdicts, cli._moves(live, verdicts), appended, previous, now, shown, width(), color()):
+        print(line)
+    names = report.names(live)
+    run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(live))))
+                      + list(run.get("earlier") or []))[:CHANGES_MAX]
     return lines_by_sid, sightings, appended
 
 
@@ -123,11 +287,13 @@ def run(args):
         print("observer: %s" % exc, file=sys.stderr)
         return 2
     previous, reads, now = None, 0, start
+    run = {"reads": 1, "every": args.every, "earlier": []}
     try:
         while True:
             now = start + reads * args.every if start is not None else time.time()
+            run["reads"] = reads + 1
             try:
-                lines_by_sid, sightings, appended = tick(args, now, previous)
+                lines_by_sid, sightings, appended = tick(args, now, previous, run)
             except (ReadFailed, cli.UsageError, guard.GuardError, OSError) as exc:
                 reads += 1
                 if reads == 1:
@@ -143,8 +309,6 @@ def run(args):
             else:
                 reads += 1
                 previous = (lines_by_sid, sightings)
-                print("watch: every %d s; read %d at %s; %d change%s recorded; Ctrl-C stops" % (
-                    args.every, reads, verdict.hhmm(now), len(appended), "" if len(appended) == 1 else "s"))
             sys.stdout.flush()
             if args.ticks is not None and reads >= args.ticks:
                 return 0
