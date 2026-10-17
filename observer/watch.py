@@ -239,7 +239,8 @@ def color():
 
 
 def _lead(previous):
-    if sys.stdout.isatty():
+    """A read's lead: the screen cleared where `color()` holds, else a blank line between reads."""
+    if color():
         sys.stdout.write(CLEAR)
     elif previous is not None:
         print()

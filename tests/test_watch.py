@@ -171,6 +171,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(err, "")
 
     def test_a_tty_clears_and_a_pipe_does_not(self):
+        os.environ.pop("NO_COLOR", None)
         screen = Terminal()
         with mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(screen):
             code = cli.main(["watch", "--ticks", "2"] + self.hooks())
@@ -316,18 +317,21 @@ class TestWatch(kit.FixtureCase):
             screen = Terminal()
             with mock.patch.dict(os.environ, env), mock.patch.object(watch, "sleep"), \
                     contextlib.redirect_stdout(screen):
-                code = cli.main(["watch", "--ticks", "1"] + self.hooks())
+                code = cli.main(["watch", "--ticks", "2"] + self.hooks())
             self.assertEqual(code, 0)
-            return screen.getvalue().replace(watch.CLEAR, "")
+            return screen.getvalue()
 
         os.environ.pop("NO_COLOR", None)
         painted = run({})
+        self.assertTrue(painted.startswith(watch.CLEAR), painted[:20])
         self.assertIn(watch.BOLD + "YOU" + watch.RESET, painted)
         self.assertIn(watch.RED + "stuck (a)" + watch.RESET, painted)
         self.assertIn(watch.YELLOW + "waiting on you" + watch.RESET, painted)
         plain = run({"NO_COLOR": "1"})
         self.assertNotIn("\x1b", plain)
-        self.assertIn("\nYOU\n", plain)
+        self.assertEqual(plain.count("\nYOU\n"), 2)
+        self.assertTrue(plain.startswith("Observer "), plain[:20])
+        self.assertEqual(plain.count("\n\nObserver "), 1)
 
     def test_every_defaults_to_60(self):
         self.assertEqual(cli.build_parser().parse_args(["watch"]).every, 60)
