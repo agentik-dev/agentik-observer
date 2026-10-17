@@ -64,7 +64,7 @@ watch: stopped at 12:07 after 2 reads
 ```
 
 Its first read records the baseline, as `report` does; each later read records only what changed: a verdict, a session gone, a new tool sighting.
-A verdict's why is compared with its ages masked, so the clock alone records nothing.
+A `busy`, `idle` or `waiting on a helper` session is recorded when its verdict's name changes; any other when its name or its why does, the ages masked, so the clock alone records nothing.
 It costs no tokens and never moves `report`'s cursor.
 `doctor` on a machine with the session plugin's state:
 
@@ -154,7 +154,7 @@ Stdlib `unittest`, from `tests/`, with no network and no live state:
 | `tests/test_report.py` | at most twelve lines with the You line second, the cursor moved and left by `--peek`, the folding of busy sessions and of moves, the loop line cut at 120 |
 | `tests/test_cursor.py` | the first look, the next look's commits and Done-ness, `--since` |
 | `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings`, an append that never truncates, two writers of 200 lines that lose none |
-| `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run and a failed first read |
+| `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a busy session's moving stamp, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run, an out-of-range stamp, and a failed first read |
 
 The tests copy `tests/fixtures/` to a temporary folder per test (`tests/kit.py`), make its two repos git repositories at test time, set the clock to the fixtures' NOW and fake `agentik-agents` on a PATH of their own.
 

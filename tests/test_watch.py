@@ -21,13 +21,15 @@ class Terminal(io.StringIO):
 
 class TestWatch(kit.FixtureCase):
     def watch(self, *argv, between=None, ticks=2):
-        """Run `watch --ticks N` with the fixture hooks; `between` runs at the first sleep."""
+        """Run `watch --ticks N` with the fixture hooks; `between`, one step or a list, runs at the sleeps."""
         calls = []
+
+        steps = between if isinstance(between, (list, tuple)) else [between] if between else []
 
         def fake_sleep(seconds):
             calls.append(seconds)
-            if between and len(calls) == 1:
-                between()
+            if len(calls) <= len(steps):
+                steps[len(calls) - 1]()
 
         with mock.patch.object(watch, "sleep", side_effect=fake_sleep):
             code, out, err = self.cli("watch", "--ticks", str(ticks), *(list(argv) + self.hooks()))
@@ -78,6 +80,24 @@ class TestWatch(kit.FixtureCase):
         added = self.lines()[14:]
         self.assertEqual([(a["session"]["sid"], a["verdict"]) for a in added], [(kit.sid("busy"), "limited")])
         self.assertIn("read 2 at 12:05; 1 change recorded", out)
+
+    def test_a_busy_session_whose_newest_stamp_moves_appends_nothing(self):
+        def stamp(name, value):
+            def step():
+                with open(os.path.join(self.session_dir("busy"), name), "w", encoding="utf-8") as fh:
+                    json.dump(value, fh)
+            return step
+
+        code, out, err, _calls = self.watch("--every", "120",
+                                            between=[stamp("turn-ended.json", {"at": kit.NOW + 100}),
+                                                     stamp("activity.json", {"event": "PreToolUse", "tool": "Bash",
+                                                                             "at": kit.NOW + 200})], ticks=3)
+        self.assertEqual(code, 0, err)
+        rows = [line.split()[4] for line in out.splitlines() if line.startswith(kit.sid("busy")[:8])]
+        self.assertEqual(rows, ["busy", "busy", "busy"])
+        self.assertIn("turn-ended.json: turn-ended at 12:01", out)
+        self.assertEqual([(a["session"]["sid"][:8], a["why"]) for a in self.lines()[14:]], [])
+        self.assertIn("read 3 at 12:04; 0 changes recorded", out)
 
     def test_a_session_that_leaves_gets_a_gone_line(self):
         def drop():
@@ -183,6 +203,22 @@ class TestWatch(kit.FixtureCase):
 
 
 class TestChanges(unittest.TestCase):
+    def test_a_count_a_rule_letter_and_a_chain_are_recorded_and_busy_by_its_name(self):
+        pairs = {"w": ("waiting on you", "WAITING 2: the served plan", "WAITING 3: the served plan"),
+                 "r": ("stuck", "(a) RESPAWN written 11:20 (40 min), no restart of chain alpha",
+                       "(b) a Bash call open since 11:10 (49 min)"),
+                 "c": ("stuck", "(a) RESPAWN written 11:20 (40 min), no restart of chain alpha",
+                       "(a) RESPAWN written 11:20 (45 min), no restart of chain beacon"),
+                 "a": ("stuck", "(a) RESPAWN written 11:20 (40 min), no restart of chain alpha",
+                       "(a) RESPAWN written 11:20 (45 min), no restart of chain alpha"),
+                 "b": ("busy", "turn-ended 1 min", "night 7 running row 4"),
+                 "h": ("waiting on a helper", "2 open calls", "3 open calls"),
+                 "i": ("idle", "asleep since 11:20, wake due by 12:00", "asleep since 11:50, wake due by 12:30")}
+        before = {sid: self.line(sid, name, old) for sid, (name, old, _new) in pairs.items()}
+        after = {sid: self.line(sid, name, new) for sid, (name, _old, new) in pairs.items()}
+        out = watch.changes((before, []), (after, []), [{"sid": sid} for sid in sorted(pairs)], kit.NOW)
+        self.assertEqual([o["session"]["sid"] for o in out], ["c", "r", "w"])
+
     def line(self, sid, name, why):
         return {"ts": "t0", "kind": "session", "session": {"sid": sid, "chain": "c", "repo": "r"},
                 "verdict": name, "why": why, "level": "", "evidence": []}

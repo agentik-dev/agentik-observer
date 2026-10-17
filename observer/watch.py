@@ -13,8 +13,11 @@ session line per live session and a tool line per sighting, as `report` does.
 Each later read appends a session line for each live session whose verdict's
 name or why changed, a `gone` line for each session that left the live set, and
 a tool line for each sighting whose `(tool, what)` the previous read did not
-hold. A why or a what is compared with its ages (`40 min`, `3 h`) masked, since
-they move with the clock alone. `watch` never writes the cursor.
+hold. A `busy`, `idle` or `waiting on a helper` verdict is compared by its name
+alone, since its why names the newest stamp, a row or a count that moves while
+the session works; any other verdict by its name and its why, and a sighting by
+its what, each with its ages (`40 min`, `3 h`) masked, since they move with the
+clock alone. `watch` never writes the cursor.
 
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
@@ -30,6 +33,7 @@ from observer import cli, guard, record, report, roots, sources, verdict
 sleep = time.sleep
 CLEAR = "\x1b[H\x1b[2J"
 AGE = re.compile(r"\b\d+ (?:min|h)\b")
+NAME_ONLY = ("busy", "idle", "waiting on a helper")
 VANISHED = "no process and no state directory carry the sid"
 
 
@@ -43,7 +47,9 @@ def _same(text):
 
 
 def _verdict_changed(old, new):
-    return old is None or old["verdict"] != new["verdict"] or _same(old["why"]) != _same(new["why"])
+    if old is None or old["verdict"] != new["verdict"]:
+        return True
+    return new["verdict"] not in NAME_ONLY and _same(old["why"]) != _same(new["why"])
 
 
 def changes(previous, current, sessions, now):
