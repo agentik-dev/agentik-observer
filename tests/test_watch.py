@@ -519,6 +519,21 @@ class TestWatchHeadline(kit.FixtureCase):
             self.assertEqual(len(fh.readlines()), 14, "the baseline once; no record line repeats")
         self.assertEqual(json.loads(self.headline())["at"], kit.NOW + 60)
 
+    def test_on_a_tty_the_headline_error_line_follows_the_screen(self):
+        """slice-5 review F1: the clear never wipes it; stdout and stderr share one terminal, as on a pty."""
+        os.environ.pop("NO_COLOR", None)
+        term = Terminal()
+        with mock.patch.object(watch, "sleep"), \
+                mock.patch.object(watch.headline, "write", side_effect=OSError("disk full")), \
+                contextlib.redirect_stdout(term), contextlib.redirect_stderr(term):
+            code = cli.main(["watch", "--every", "60", "--ticks", "2"] + self.hooks())
+        self.assertEqual(code, 0)
+        shown = term.getvalue().split(watch.CLEAR)
+        self.assertEqual(len(shown), 3, "two cleared screens")
+        for screen in shown[1:]:
+            self.assertTrue(screen.startswith("Observer "), "each clear opens a screen")
+            self.assertEqual(screen.splitlines()[-1], "watch: headline.json was not written: disk full")
+
 
 if __name__ == "__main__":
     unittest.main()
