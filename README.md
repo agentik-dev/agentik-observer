@@ -15,17 +15,18 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.1.0` `status`, `report`, `findings` and `doctor` work; `watch` exists with its option and says it is not in this slice.
+In version `0.2.0` all five work.
 
 | verb | what it does | writes |
 |---|---|---|
 | `status [--json] [--all]` | one read: a row per live session, its verdict and evidence, helpers under their seat | nothing |
 | `report [--peek] [--since T] [--json]` | the twelve-line read, your moves first; moves the last-look cursor unless `--peek` | the cursor; the record |
-| `watch [--every N]` | redraws `status` every N seconds (default 300) and appends to the record when a verdict changes | the record |
+| `watch [--every N]` | redraws `status` every N seconds (default 300) in your own terminal and appends to the record when a verdict changes, a session leaves or a new tool sighting appears; never moves the cursor | the record |
 | `findings [--json] [--since T]` | the record's tool lines: each sighting of a tool it reads misbehaving, for agentik-hq | nothing |
 | `doctor [--json]` | the state roots it can read, the tools it finds, the config path | nothing |
 
-`status` and `report` also take two test hooks: `--ps FILE` reads a saved `ps -axo pid,ppid,etime,command` listing instead of running `ps`, and `--now ISO` sets the clock.
+`status`, `report` and `watch` also take two test hooks: `--ps FILE` reads a saved `ps -axo pid,ppid,etime,command` listing instead of running `ps`, and `--now ISO` sets the clock.
+`watch` reads the `--ps` file again at every read, starts its clock at `--now` and moves it `--every` seconds per read, and takes a third hook, `--ticks N`, which stops it after N reads.
 
 Each session gets one verdict, the first rule that fires winning, in this order: `gone`, `limited: <error>`, `stuck: <why>` (rules a to f), `waiting on you: <what>`, `idle`, `waiting on a helper`, `busy`, `unknown: <evidence>`.
 Each verdict carries its evidence: the file or field, and its age.
@@ -33,7 +34,7 @@ A sitting past 80% that still acts and a dirty tree are attributes on its line; 
 
 ## Does it work?
 
-The first slice does: the sources, the verdicts, `status`, `report`, the cursor, the record and `findings`, over a synthesized fixture state root with one session per verdict, with 127 unittest cases.
+The first two slices do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over a synthesized fixture state root with one session per verdict, with 148 unittest cases.
 `report --peek` over those fixtures, abridged:
 
 ```
@@ -47,12 +48,29 @@ alpha/62a565e4: stuck: (b) a Bash call open since 11:10 (49 min); last commit: a
 Tools: 1 sighting: chain alpha-orchestrator stalled at RESPAWN: RESPAWN written 11:20 (39 min), no restart of chain alpha-orchestrator
 ```
 
-`watch` is the next slice.
+`watch` over the same fixtures, abridged:
+
+```
+$ agentik observer watch
+sid       repo    model       zone       verdict                       evidence
+7f58567f  alpha   fable-5-1   clear      busy                          activity.json: PreToolUse Bash at 11:58 (1 min)
+...
+status: 13 live of 15 known at 12:00; 2 claude processes without a sid
+watch: every 300 s; read 1 at 12:00; 14 changes recorded; Ctrl-C stops
+...
+status: 13 live of 15 known at 12:05; 2 claude processes without a sid
+watch: every 300 s; read 2 at 12:05; 0 changes recorded; Ctrl-C stops
+watch: stopped at 12:07 after 2 reads
+```
+
+Its first read records the baseline, as `report` does; each later read records only what changed: a verdict, a session gone, a new tool sighting.
+A verdict's why is compared with its ages masked, so the clock alone records nothing.
+It costs no tokens and never moves `report`'s cursor.
 `doctor` on a machine with the session plugin's state:
 
 ```
 $ agentik observer doctor
-agentik-observer 0.1.0
+agentik-observer 0.2.0
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -127,15 +145,16 @@ Stdlib `unittest`, from `tests/`, with no network and no live state:
 
 | file | what it pins |
 |---|---|
-| `tests/test_guard.py` | the source grep and the syntax-tree walk, the refusals with nothing started, each argv the sources build admitted, `ps` and `git status` run for real, the write's root and symlink refusals and its atomic move, the 64 KiB tail by a counting opener |
+| `tests/test_guard.py` | the source grep and the syntax-tree walk, the refusals with nothing started, each argv the sources build admitted, `ps` and `git status` run for real, the write's root and symlink refusals and its atomic move, the append's refusals and its write at the end alone, the 64 KiB tail by a counting opener |
 | `tests/test_roots.py` | per root: the agentik name over the old one, the old name alone, the override over both, nothing created |
-| `tests/test_cli.py` | `--version`, each verb's `--help` and options, the stub's exit 2, `doctor`'s exits and JSON, and that `doctor` writes nothing |
+| `tests/test_cli.py` | `--version`, each verb's `--help` and options, no stub left, `doctor`'s exits and JSON, and that `doctor` writes nothing |
 | `tests/test_sources.py` | the `ps` parse, the stamps, the ledger, the STOP files, the nights joined by root, the charter, the open questions, the transcript tail under 64 KiB, the agents provider present and absent, the git reads, the live count |
 | `tests/test_verdict.py` | one test per verdict and per stuck rule, and the proofs of the design's section 7: the order, the quiet window's edge, a STOP older than the sitting, `owner-kill`, a night stopped before the sitting, a spent `limited.json` |
 | `tests/test_status.py` | `status --json` over the fixtures: the busy session's facts, the live count, `--all`, the table, and that it writes nothing |
 | `tests/test_report.py` | at most twelve lines with the You line second, the cursor moved and left by `--peek`, the folding of busy sessions and of moves, the loop line cut at 120 |
 | `tests/test_cursor.py` | the first look, the next look's commits and Done-ness, `--since` |
-| `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings` |
+| `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings`, an append that never truncates, two writers of 200 lines that lose none |
+| `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run and a failed first read |
 
 The tests copy `tests/fixtures/` to a temporary folder per test (`tests/kit.py`), make its two repos git repositories at test time, set the clock to the fixtures' NOW and fake `agentik-agents` on a PATH of their own.
 
@@ -167,7 +186,8 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 - `doctor` exits 2: the session state root is absent or unreadable. Set `AGENTIK_SESSION_STATE`, or install agentik-session.
 - `status` or `report` exits 2: the session state root is unreadable, or `--now`, `--since` or `--ps` could not be read; the message names it.
-- `watch` exits 2 with `not in this slice`: it is the next slice.
+- `watch` holds its terminal until Ctrl-C, which ends it with `watch: stopped at <time> after <n> reads` and exit 0; the test hook `--ticks N` stops it after N reads, and `--ps` and `--now` stand in for `ps` and the clock.
+- `watch` exits 2 at once: its first read failed, as `status` would. A later read that fails prints `watch: read N failed: <why>; next in 300 s` on stderr and the loop goes on; the change it missed is recorded at the next read.
 - A session reads `waiting on you: no loop armed` while it seems to work: a model stall leaves no sign in the stamp files, and the owner typing looks the same; look in its terminal.
 - `make check` stops with `validate: unrun, no claude on PATH`: a machine without `claude` cannot validate the plugin, and the check reads unrun, not green.
 - `make check` stops with `bounded: stop: lock`, `load` or `wall`: another check holds the tree, the machine is busy, or the wall passed; rerun later.
@@ -176,17 +196,17 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.1.0`, slice 1: `status`, `report` and `findings` work over the fixtures; `watch` and the live proof on a real machine are next.
+Status: version `0.2.0`, slice 2: `status`, `report`, `findings` and `watch` work over the fixtures, and the record is append-only.
 
 | surface | state |
 |---|---|
 | The command line: five verbs, `--help`, `--version` | Working |
 | `doctor` and the state-root resolver | Working |
-| The guard: children, writes, the transcript tail | Working |
+| The guard: children, writes, appends, the transcript tail | Working |
 | The sources and the verdicts | Working over the fixtures |
 | `status`, `report`, `findings`: the cursor and the record | Working over the fixtures |
-| The plugin: four commands and one skill | Working; the skill's prose beyond its verdict list predates slice 1 |
-| `watch` | Next slice |
+| The plugin: four commands and one skill | Working |
+| `watch`: the table, the record's changes | Working over the fixtures |
 
 ## Layout
 
@@ -195,7 +215,7 @@ Status: version `0.1.0`, slice 1: `status`, `report` and `findings` work over th
 CLAUDE.md              how a session in this repo works
 DECISIONS.md           the decisions in force
 Makefile               make check, make test, make doctor, make install, make readme
-observer/              the package: cli, roots, guard, sources, verdict, report, cursor, record
+observer/              the package: cli, roots, guard, sources, verdict, report, cursor, record, watch
 plugin/                the plugin, self-contained: what an install copies
 plugin/commands/       status, report, findings, doctor
 plugin/skills/observer the skill: the verdicts, the report, the rule
