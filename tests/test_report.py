@@ -276,5 +276,41 @@ class TestFolding(unittest.TestCase):
         self.assertEqual(you, ["You: rank 0", "You: rank 1", "You: rank 2", "You: rank 3"])
 
 
+
+class TestReportHeadline(kit.FixtureCase):
+    """band-r1 §2 and §6 line 3; F1: report writes headline.json on every run, and keeps a fresh watch's fresh_s."""
+
+    def path(self):
+        return os.path.join(self.observer_state, "headline.json")
+
+    def put(self, **facts):
+        os.makedirs(self.observer_state, exist_ok=True)
+        with open(self.path(), "w", encoding="utf-8") as fh:
+            json.dump(dict({"v": 1, "line": "x", "waits": False}, **facts), fh)
+
+    def fresh_s(self, *extra):
+        code, _out, err = self.cli("report", *(list(extra) + self.hooks()))
+        self.assertEqual(code, 0, err)
+        with open(self.path(), encoding="utf-8") as fh:
+            got = json.load(fh)
+        self.assertEqual(got["writer"], "report")
+        return got["fresh_s"]
+
+    def test_report_json_writes_it_too(self):
+        self.assertEqual(self.fresh_s("--json"), 300)
+
+    def test_a_fresh_watch_file_keeps_its_fresh_s(self):
+        self.put(at=kit.NOW - 10, fresh_s=1800, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 1800)
+
+    def test_a_stale_watch_file_or_a_reports_own_gives_300(self):
+        self.put(at=kit.NOW - 1800, fresh_s=900, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 300)
+        self.put(at=kit.NOW - 10, fresh_s=900, writer="report")
+        self.assertEqual(self.fresh_s("--peek"), 300)
+        self.put(at=kit.NOW - 10, fresh_s=120, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 300)
+
+
 if __name__ == "__main__":
     unittest.main()

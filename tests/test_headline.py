@@ -98,11 +98,35 @@ class TestHeadlineFixture(kit.FixtureCase):
         got = json.loads(self.file())
         self.assertEqual((got["at"], got["writer"], got["waits"]), (kit.NOW + 60, "watch", False))
 
+    def test_watch_writes_exactly_six_keys(self):
+        with mock.patch("observer.watch.sleep"):
+            code, _out, err = self.cli("watch", "--ticks", "1", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(self.file()), {"v": 1, "at": 1792152000, "fresh_s": 180, "writer": "watch",
+                                                   "line": LINE_1, "waits": True})
+
+    def test_watch_every_300_gives_fresh_s_900(self):
+        with mock.patch("observer.watch.sleep"):
+            code, _out, err = self.cli("watch", "--ticks", "1", "--every", "300", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(self.file())["fresh_s"], 900)
+
+    def test_report_peek_writes_the_report_kind(self):
+        code, _out, err = self.cli("report", "--peek", *self.hooks())
+        self.assertEqual(code, 0, err)
+        got = json.loads(self.file())
+        self.assertEqual((got["writer"], got["fresh_s"], got["line"]), ("report", 300, LINE_1))
+
     def test_status_writes_no_file(self):
         for argv in (("status",), ("status", "--json")):
             code, _out, err = self.cli(*(argv + tuple(self.hooks())))
             self.assertEqual(code, 0, err)
             self.assertFalse(os.path.exists(os.path.join(self.observer_state, "headline.json")), argv)
+
+    def test_the_file_is_under_1024_bytes(self):
+        code, _out, err = self.cli("report", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertLess(len(self.file().encode("utf-8")), 1024)
 
 
 class TestPath(unittest.TestCase):
