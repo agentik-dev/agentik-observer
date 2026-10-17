@@ -63,6 +63,23 @@ class TestSessionDir(kit.FixtureCase):
         self.assertIsNone(files["turn_ended"])
         self.assertEqual([e["path"] for e in files["errors"]], [path])
 
+    def test_an_out_of_range_epoch_is_misshapen(self):
+        activity = os.path.join(self.session_dir("busy"), "activity.json")
+        turn_ended = os.path.join(self.session_dir("busy"), "turn-ended.json")
+        with open(activity, "w", encoding="utf-8") as fh:
+            json.dump({"event": "PreToolUse", "tool": "Bash", "at": kit.NOW * 1000 + 60000}, fh)
+        with open(turn_ended, "w", encoding="utf-8") as fh:
+            fh.write('{"at": 1e300}')
+        files = sources.session_dir(self.session_root, kit.sid("busy"))
+        self.assertIsNone(files["activity"])
+        self.assertIsNone(files["turn_ended"])
+        self.assertEqual(sorted((e["path"], e["what"]) for e in files["errors"]),
+                         [(activity, "misshapen: no epoch at"), (turn_ended, "misshapen: no epoch at")])
+        for value in (kit.NOW * 1000, 1e300, 10 ** 400, -1, float("nan"), True):
+            self.assertIsNone(sources.epoch(value), value)
+            self.assertIsNone(sources.iso(value), value)
+        self.assertEqual(sources.iso(sources.EPOCH_MAX), "9999-12-31T23:59:59Z")
+
     def test_an_absent_directory(self):
         files = sources.session_dir(self.session_root, "00000000-0000-4000-8000-000000000000")
         self.assertFalse(files["exists"])

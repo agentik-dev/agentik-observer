@@ -141,6 +141,39 @@ class TestWatch(kit.FixtureCase):
         self.assertIn("read 3 at 12:02; 0 changes recorded", out)
         self.assertEqual(len(self.lines()), 14)
 
+    def test_an_out_of_range_stamp_mid_run_is_a_sighting_not_a_crash(self):
+        activity = os.path.join(self.session_dir("busy"), "activity.json")
+
+        def millis():
+            with open(activity, "w", encoding="utf-8") as fh:
+                json.dump({"event": "PreToolUse", "tool": "Bash", "at": kit.NOW * 1000 + 60000}, fh)
+
+        code, out, err, calls = self.watch(between=millis, ticks=3)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("read 3 at 12:10", out)
+        self.assertNotIn("Traceback", out + err)
+        tools = [line for line in self.lines()[14:] if line["kind"] == "tool"]
+        self.assertEqual([(t["what"], t["evidence"][0]["path"]) for t in tools],
+                         [("activity.json misshapen: no epoch at", activity)])
+
+    def test_a_later_read_that_raises_anything_continues(self):
+        real = watch.record.sightings
+        raised = []
+
+        def once(*args):
+            if len(raised) == 0 and watch.sleep.call_count == 1:
+                raised.append(1)
+                raise ValueError("year must be in 1..9999")
+            return real(*args)
+
+        with mock.patch.object(watch, "sleep") as _sleep, \
+                mock.patch.object(watch.record, "sightings", side_effect=once):
+            code, out, err = self.cli("watch", "--every", "60", "--ticks", "3", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.splitlines(), ["watch: read 2 failed: ValueError: year must be in 1..9999; next in 60 s"])
+        self.assertIn("read 3 at 12:02", out)
+
     def test_a_first_read_that_fails_exits_2(self):
         os.rename(self.session_root, self.session_root + ".away")
         code, out, err, calls = self.watch()

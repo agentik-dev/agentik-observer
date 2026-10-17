@@ -37,6 +37,26 @@ GLOB_WORD = re.compile(r"\S*\*\S*")
 
 # ---- time ------------------------------------------------------------------
 
+EPOCH_MAX = 253402300799  # 9999-12-31T23:59:59Z, the last second `iso` can write
+
+
+def epoch(value):
+    """A finite number within 0 to EPOCH_MAX as an epoch float; None otherwise.
+
+    An `at` or `ts` outside that range (a millisecond epoch, `1e300`) is
+    misshapen: read as absent, it can never reach `iso` or `hhmm`.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    if value != value or not 0 <= value <= EPOCH_MAX:
+        return None
+    return value
+
+
 def parse_iso(text):
     """An ISO 8601 time as an epoch float; None when it is not one. A time
     without a zone is read as UTC."""
@@ -48,14 +68,15 @@ def parse_iso(text):
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=datetime.timezone.utc)
-    return when.timestamp()
+    return epoch(when.timestamp())
 
 
-def iso(epoch):
-    """An epoch as `YYYY-MM-DDTHH:MM:SSZ`, UTC."""
-    if epoch is None:
+def iso(at):
+    """An epoch as `YYYY-MM-DDTHH:MM:SSZ`, UTC; None for None or an epoch out of range."""
+    at = epoch(at)
+    if at is None:
         return None
-    when = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+    when = datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -118,7 +139,7 @@ def _stamp(path, errors, keys=("at",)):
     value = read_json(path, errors)
     if value is None:
         return None
-    if not isinstance(value, dict) or not all(isinstance(value.get(k), (int, float)) for k in keys):
+    if not isinstance(value, dict) or not all(epoch(value.get(k)) is not None for k in keys):
         errors.append({"path": path, "what": "misshapen: no epoch %s" % "/".join(keys)})
         return None
     return value
@@ -286,7 +307,7 @@ def session_dir(root, sid):
             call_path = os.path.join(calls_dir, name)
             value = read_json(call_path, errors)
             at = value.get("at") if isinstance(value, dict) else None
-            if not isinstance(at, (int, float)):
+            if epoch(at) is None:
                 at = _mtime(call_path)
             out["calls"].append({"path": call_path, "at": at})
     return out

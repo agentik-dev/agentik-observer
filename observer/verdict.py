@@ -57,7 +57,13 @@ def cut(text, n=LOOP_CUT):
 
 
 def hhmm(epoch):
-    return time.strftime("%H:%M", time.localtime(epoch)) if epoch is not None else "?"
+    """The local `HH:MM` of an epoch; `?` without one or for one the clock cannot place."""
+    if epoch is None:
+        return "?"
+    try:
+        return time.strftime("%H:%M", time.localtime(epoch))
+    except (ValueError, OverflowError, OSError):
+        return "?"
 
 
 def age(now, epoch):

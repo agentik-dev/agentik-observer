@@ -18,8 +18,8 @@ they move with the clock alone. `watch` never writes the cursor.
 
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
-test hooks. A first read that fails exits 2 as `status` does; a later one prints
-one stderr line and the loop goes on.
+test hooks. A first read that fails exits 2 as `status` does; a later one,
+whatever it raised, prints one stderr line and the loop goes on.
 """
 import re
 import sys
@@ -123,6 +123,12 @@ def run(args):
                     print("observer: %s" % exc, file=sys.stderr)
                     return 2
                 print("watch: read %d failed: %s; next in %d s" % (reads, exc, args.every), file=sys.stderr)
+            except Exception as exc:  # a later read never ends the loop (ruling 4)
+                reads += 1
+                if reads == 1:
+                    raise
+                print("watch: read %d failed: %s: %s; next in %d s" % (reads, type(exc).__name__, exc, args.every),
+                      file=sys.stderr)
             else:
                 reads += 1
                 previous = (lines_by_sid, sightings)
