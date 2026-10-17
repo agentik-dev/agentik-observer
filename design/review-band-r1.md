@@ -1,4 +1,4 @@
-# Refuter round: design/band-r1.md (agentik-observer, main at d5e9bfedb19c691e43a349518327fb74f7f56e72)
+# Refuter round: design/band-r1.md (agentik-observer, main at d5e9bfe)
 
 Counts: 0 BLOCKING, 9 NON-BLOCKING. There is no contradiction with DECISIONS.md entries 1, 2, 4, 5 or 6, and every claim the design rests on held when checked.
 
@@ -92,7 +92,6 @@ F9 NON-BLOCKING (§6 lines 4 and 14).
 
 ## Observations (unfinished or not reproduced)
 
-- Unfinished: `make validate` (`claude plugin validate plugin/`) and `claude plugin test` were not run, to keep claude and any network out of the probe.
-  - That `session.start` and `ui.render` raise no `gating hook` line is taken from the d.ts ("Observe"; a render result is a tree, not a refusal) and from agentik-session's live module. A validate run did not confirm it.
-- Not reproduced: band-r1 §2 (a) says "a slow `ps` stalls the hooks worker all Mods share". `$.process.run` is async through the host (d.ts 3570-3590), so this may overstate it. It only argues for the rejected option, and the pick (b) stands on cost alone.
-- Not checked: whether desktop's `Text` takes `dimColor`. §6 line 7's desktop run would catch it if not.
+- Unfinished: `make validate` and `claude plugin test` were not run (no claude in the probe); no `gating hook` line for `session.start` and `ui.render` rests on the d.ts and agentik-session's module.
+- Not reproduced: §2 (a)'s "a slow `ps` stalls the hooks worker all Mods share"; `$.process.run` is async through the host (d.ts 3570). It argues only for the rejected (a).
+- Not checked: desktop's `Text` and `dimColor`; §6 line 7 would catch it.
