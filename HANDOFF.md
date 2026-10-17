@@ -6,4 +6,4 @@
 3. The takeover (Act 3): the live proof is done and the tool is installed (0.3.0 on 2026-10-17). Open: the owner runs `agentik observer watch` in a terminal or tmux window of their own for a day; when its reports match what they see, they retire the hand-run observer. The marketplace entry `observer@agentik` is agentik-hq's to place.
 
 ## After the takeover
-`NICE_TO_HAVE.md`, by level; the owner's open question 4 in `OPEN-QUESTIONS.md`.
+`NICE_TO_HAVE.md`, by level, on the owner's word. No decision is open in `OPEN-QUESTIONS.md`.
