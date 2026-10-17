@@ -7,7 +7,8 @@ question), at most four; the fifth and later fold into one line. Session lines
 fold from the least urgent: the busy ones into one line, then the idle ones, then
 those waiting on a helper; a session that is stuck, limited or waiting on you
 keeps its own line, and when those alone pass the cap the last session line ends
-`+N more in status`.
+`+N more in status`. Under each You line whose move has a paste, one more line
+holds it whole: two spaces and the line to feed in; the cap counts the pair as one.
 
 Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
@@ -17,6 +18,7 @@ from observer import sources, verdict as verdicts
 
 CAP = 12
 YOU_MAX = 4
+PASTE_INDENT = "  "
 SUBJECT_CUT = 80
 FOLD = ("busy", "idle", "waiting on a helper")
 URGENCY = ("stuck", "limited", "waiting on you", "unknown", "waiting on a helper", "idle", "busy", "gone")
@@ -59,11 +61,17 @@ def headline(sessions, verdict_by_sid, now):
     return text
 
 
-def you_lines(moves):
+def you_lines(moves, paste=False):
+    """The You lines, the most urgent first; with `paste`, under each You line whose move has one,
+    its paste line: two spaces and the line to feed in, whole, never cut (slice 3 ruling 2)."""
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:
         return ["You: nothing"]
-    out = ["You: %s" % m["text"] for m in ordered[:YOU_MAX]]
+    out = []
+    for m in ordered[:YOU_MAX]:
+        out.append("You: %s" % m["text"])
+        if paste and m.get("paste"):
+            out.append(PASTE_INDENT + m["paste"])
     if len(ordered) > YOU_MAX:
         out.append("You: and %d more; status --json has them" % (len(ordered) - YOU_MAX))
     return out
@@ -143,9 +151,12 @@ def session_lines(sessions, verdict_by_sid, now, budget):
 
 
 def lines(sessions, verdict_by_sid, moves, since, now, tools=()):
-    """The report, at most twelve lines. `sessions` are the live ones; `since` the look's start."""
-    you = you_lines(moves)
-    budget = CAP - 2 - len(you)
+    """The report, at most twelve lines, a You line and its paste line counted as one.
+
+    `sessions` are the live ones; `since` the look's start.
+    """
+    you = you_lines(moves, paste=True)
+    budget = CAP - 2 - len(you_lines(moves))  # a You line and its paste line count as one
     return ([headline(sessions, verdict_by_sid, now)] + you
             + session_lines(sessions, verdict_by_sid, now, budget) + [tools_line(tools)])
 

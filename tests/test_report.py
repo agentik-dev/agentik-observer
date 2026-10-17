@@ -26,7 +26,7 @@ class TestReportCLI(kit.FixtureCase):
 
     def test_at_most_twelve_lines_the_you_line_second(self):
         lines = self.report("--peek")
-        self.assertLessEqual(len(lines), 12)
+        self.assertLessEqual(len([line for line in lines if not line.startswith(report.PASTE_INDENT)]), 12)
         self.assertTrue(lines[0].startswith("Observer 12:00: 13 sessions;"), lines[0])
         self.assertTrue(lines[1].startswith("You: "), lines[1])
         self.assertTrue(lines[-1].startswith("Tools: 1 sighting"), lines[-1])
@@ -57,6 +57,30 @@ class TestReportCLI(kit.FixtureCase):
         self.assertEqual(len(facts["sessions"]), 13)
         self.assertEqual(facts["you"][0]["rank"], 0)
         self.assertTrue(any(verdict.ASK in move["text"] for move in facts["you"]))
+
+    def test_report_prints_the_paste_line_under_its_you_line(self):
+        lines = self.report("--peek")
+        at = [n for n, line in enumerate(lines) if line.startswith("You: ") and "stalled at RESPAWN" in line]
+        self.assertEqual(len(at), 1, lines)
+        paste = lines[at[0] + 1]
+        self.assertTrue(paste.startswith("  cd ") and " && agentik session run --chain alpha-orchestrator -- " in paste,
+                        paste)
+        self.assertGreater(len(paste), verdict.LOOP_CUT)
+        self.assertTrue(paste.endswith("and the act named."), paste)
+        self.assertNotIn("\u2026", paste)
+
+    def test_report_json_moves_carry_paste(self):
+        code, out, err = self.cli("report", "--peek", "--json", *self.hooks())
+        self.assertEqual(code, 0, err)
+        moves = json.loads(out)["you"]
+        self.assertTrue(all("paste" in move for move in moves), moves)
+        pastes = [m["paste"] for m in moves if m["paste"]]
+        self.assertIn(verdict.ASK, pastes)
+        self.assertTrue(any(p.startswith("cd ") for p in pastes), pastes)
+        self.assertTrue(any(p.startswith("/loop ") and len(p) > verdict.LOOP_CUT for p in pastes), pastes)
+        code, out, err = self.cli("status", "--json", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertTrue(all("paste" not in move for move in json.loads(out)["moves"]))
 
 
 class TestFolding(unittest.TestCase):
@@ -102,6 +126,26 @@ class TestFolding(unittest.TestCase):
         loop = moves[0]["text"].split("terminal: ", 1)[1]
         self.assertEqual(len(loop), 120)
         self.assertTrue(loop.endswith("…"))
+
+    def test_a_paste_line_is_whole_where_the_you_line_is_cut(self):
+        session, v = fake(0, "waiting on you", "no loop armed since 11:00")
+        session["process"] = {"loop": "/loop " + "x" * 300}
+        session["turn_ended"] = {"at": NOW - 3600}
+        moves = verdict.moves(session, v)
+        you = report.you_lines(moves, paste=True)
+        self.assertEqual(len(you), 2)
+        self.assertTrue(you[0].startswith("You: ") and you[0].endswith("\u2026"), you[0])
+        self.assertEqual(you[1], "  /loop " + "x" * 300)
+        self.assertEqual(report.you_lines(moves), you[:1])
+
+    def test_the_cap_counts_a_you_line_and_its_paste_as_one(self):
+        pairs = [fake(n, "stuck", "(b) a call") for n in range(14)]
+        moves = [{"rank": 0, "sid": None, "repo": None, "text": "move %d" % n, "paste": "line %d" % n} for n in range(4)]
+        lines = self.build(pairs, moves)
+        self.assertEqual(len(lines), 16)
+        self.assertEqual(len([line for line in lines if not line.startswith("  ")]), 12)
+        self.assertEqual(lines[1:3], ["You: move 0", "  line 0"])
+        self.assertTrue(lines[-2].endswith("more in status"), lines[-2])
 
     def test_the_moves_order_stuck_limited_waiting_question(self):
         moves = [{"rank": r, "sid": None, "repo": None, "text": "rank %d" % r} for r in (3, 2, 1, 0)]
