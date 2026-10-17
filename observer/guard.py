@@ -13,7 +13,9 @@ found on PATH. Of git it allows the verbs `log`, `status` (with
 `--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program; and
 every git child runs with `core.fsmonitor` set false in its environment
 (`GIT_ENV`), so a watched repo's config cannot start its fsmonitor program. Of
-`agentik-agents` it allows `status` alone. A child gets no stdin and a timeout;
+`agentik-agents` and `ps` it allows exactly the argv forms `sources` runs, the
+table `ALLOWED_ARGV`: an extra, missing or reordered argument is refused, and
+`MINUTES` stands for a count of minutes. A child gets no stdin and a timeout;
 on the timeout `subprocess` ends that child, the one signal this package ever
 causes, and only to a child it started.
 
@@ -45,7 +47,13 @@ STATUS_OPTIONS = ("--porcelain", "-z", "--branch", "-b", "--untracked-files", "-
                   "-uno", "-unormal", "-uall", "--ignore-submodules", "--no-renames",
                   "--ahead-behind", "--no-ahead-behind")
 WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
-AGENTS_VERBS = ("status",)
+# The exact argv forms of the programs whose every run `sources` names (slice 4 ruling 5);
+# `MINUTES` stands for one argument of digits alone.
+MINUTES = "<minutes>"
+ALLOWED_ARGV = {
+    "ps": [["ps", "-axo", "pid,ppid,etime,command"]],
+    "agentik-agents": [["agentik-agents", "status", "--json", "--since", MINUTES]],
+}
 # a git child's config from the environment, over every config file: no fsmonitor program, no
 # signature display (which would start the gpg program a repo's config names), and a gpg
 # program that only fails, should any verb reach for it.
@@ -78,11 +86,18 @@ def check(argv):
         raise GuardError("refused: %r is not one of %s" % (program, ", ".join(PROGRAMS)))
     if program == "git":
         _check_git(argv[1:])
-    elif program == "agentik-agents":
-        if len(argv) < 2 or argv[1] not in AGENTS_VERBS:
-            first = argv[1] if len(argv) > 1 else "(none)"
-            raise GuardError("refused: agentik-agents %s; only status" % first)
+    elif not any(_fits(argv, form) for form in ALLOWED_ARGV[program]):
+        raise GuardError("refused: %r; %s runs only as %s" % (
+            " ".join(argv), program, " or ".join(repr(" ".join(f)) for f in ALLOWED_ARGV[program])))
     return argv
+
+
+def _fits(argv, form):
+    """Whether the argv is the form word for word, `MINUTES` one argument of digits."""
+    if len(argv) != len(form):
+        return False
+    return all((arg.isdigit() and arg.isascii()) if want == MINUTES else arg == want
+               for arg, want in zip(argv, form))
 
 
 def _check_git(args):
