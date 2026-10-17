@@ -77,3 +77,5 @@ Fixture runs: the kit (`TZ=UTC`, a fresh `AGENTIK_OBSERVER_STATE`, the fixture `
 Owed: an installed plugin loads a hooks module beside commands and a skill, and `$.fs.read` outside the session's directory asks no permission. agentik-session's plugin does both; line 14 proves it.
 
 The fork, user experience so the owner's: the band while no watch runs. (a) `stale; is watch running?` for 24 h, then nothing; recommended: it says why, and stops once the owner stopped watching. (b) Nothing once stale. (c) The last counts with their age. The packet builds (a) unless the owner says otherwise.
+
+Settled, 2026-10-17: the owner chose (a) through the selector, the recommended answer. The refuter round found nothing blocking and nine non-blocking findings (`design/review-band-r1.md`); the packet folds them in where cheap, F1 first (a `report` run never makes a running watch's band read stale).
