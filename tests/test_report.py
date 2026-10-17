@@ -188,6 +188,19 @@ class TestFolding(unittest.TestCase):
         self.assertTrue(all(line.startswith("repo") for line in lines[2:-2]), lines)
         self.assertEqual(sum(1 for line in lines if "more in status" in line), 1)
 
+    def test_tools_say_the_chain_and_respawn_once_one_line_per_distinct_sighting(self):
+        stall = {"kind": "tool", "tool": "agentik-session", "what": "chain alpha-orchestrator stalled at RESPAWN: "
+                 "RESPAWN written 11:20 (39 min), no restart of chain alpha-orchestrator"}
+        night = {"kind": "tool", "tool": "agentik-relay", "what": "night 2026-10-15-9 stopped on lock-moved"}
+        texts = report.tool_texts([stall, dict(stall), night])
+        self.assertEqual(texts, ["chain alpha-orchestrator stalled at RESPAWN: written 11:20 (39 min), no restart",
+                                 "night 2026-10-15-9 stopped on lock-moved"])
+        for text in texts:
+            self.assertLessEqual(text.count("RESPAWN"), 1)
+            self.assertLessEqual(text.count("alpha-orchestrator"), 1)
+        line = report.tools_line([stall, dict(stall)])
+        self.assertEqual(line, "Tools: 1 sighting: " + texts[0])
+
     def test_the_moves_order_stuck_limited_waiting_question(self):
         moves = [{"rank": r, "sid": None, "repo": None, "text": "rank %d" % r} for r in (3, 2, 1, 0)]
         you = report.you_lines(moves)

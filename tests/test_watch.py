@@ -264,6 +264,8 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
         self.assertEqual(len(block(out, "TOOLS")), 1)
         self.assertIn("stalled at RESPAWN", block(out, "TOOLS")[0])
+        self.assertEqual(block(out, "TOOLS")[0].count("RESPAWN"), 1, block(out, "TOOLS"))
+        self.assertEqual(block(out, "TOOLS")[0].count("alpha-orchestrator"), 1, block(out, "TOOLS"))
         self.assertTrue(all(len(line) <= watch.WIDTH for line in rows), rows)
 
     def test_a_paste_line_is_whole_where_the_you_line_is_cut(self):
@@ -357,6 +359,13 @@ class TestScreen(unittest.TestCase):
                          ["delta busy 80% activity 2 min next: Act 2, the next step",
                           "gamma busy activity 1 min next: Act 1, the next step"])
         self.assertEqual(out[-5:], ["CHANGES", " baseline at %s: 2 sessions" % at, "", "TOOLS", " none"])
+
+    def test_tools_prints_one_line_per_distinct_tool_and_what(self):
+        stall = {"kind": "tool", "tool": "agentik-session", "what": "chain gamma stalled at RESPAWN: "
+                 "RESPAWN written 11:20 (39 min), no restart of chain gamma"}
+        meta = {"reads": 1, "every": 60, "tools": [stall, dict(stall)], "earlier": []}
+        out = watch.screen([], {}, [], [], None, kit.NOW, meta, 100, False)
+        self.assertEqual(out[out.index("TOOLS") + 1:], [" chain gamma stalled at RESPAWN: written 11:20 (39 min), no restart"])
 
     def test_an_empty_live_set_keeps_the_headers_dot(self):
         head = watch.screen([], {}, [], [], None, kit.NOW, {"reads": 1, "every": 60}, 100, False)[0]

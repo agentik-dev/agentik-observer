@@ -16,6 +16,7 @@ Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
 `verdict.decide`.
 """
+import re
 import time
 
 from observer import sources, verdict as verdicts
@@ -115,11 +116,38 @@ def you_lines(moves, paste=False, cap=CAP):
     return out
 
 
+SAID = re.compile(r"chain \S+|RESPAWN")
+
+
+def tool_text(what):
+    """A sighting's what as TOOLS prints it: what its head (before the first `: `) says, `chain X` or
+    `RESPAWN`, is not said again after it (slice 4 ruling 2d); the record keeps the what whole."""
+    head, sep, tail = (what or "").partition(": ")
+    if not sep:
+        return what or ""
+    for said in sorted(set(SAID.findall(head))):
+        tail = re.sub(r"(?:\s+of)?\s*\b%s\b" % re.escape(said), "", tail)
+    tail = re.sub(r"\s+,", ",", tail).strip(" ,;")
+    return "%s: %s" % (head, tail) if tail else head
+
+
+def tool_texts(tools):
+    """One text per distinct tool and what, in the sightings' order."""
+    out, seen = [], set()
+    for t in tools or []:
+        text = tool_text(t.get("what"))
+        if (t.get("tool"), text) not in seen:
+            seen.add((t.get("tool"), text))
+            out.append(text)
+    return out
+
+
 def tools_line(tools):
-    if not tools:
+    texts = tool_texts(tools)
+    if not texts:
         return "Tools: none"
-    more = "; findings has them" if len(tools) > 1 else ""
-    return "Tools: %d sighting%s: %s%s" % (len(tools), "" if len(tools) == 1 else "s", tools[0]["what"], more)
+    more = "; findings has them" if len(texts) > 1 else ""
+    return "Tools: %d sighting%s: %s%s" % (len(texts), "" if len(texts) == 1 else "s", texts[0], more)
 
 
 def night_text(night):

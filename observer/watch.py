@@ -8,7 +8,7 @@ and draws one screen (`screen`, pure): the header (the report's counts, then
 `read N · every S s · Ctrl-C stops`), YOU (each owner's move, the line to paste
 printed whole on its own line under it), SESSIONS (one line per live session,
 the stuck first, `next:` cut to the width), CHANGES (the record lines this run
-appended, newest first, at most 8) and TOOLS (one line per sighting). No model
+appended, newest first, at most 8) and TOOLS (one line per distinct sighting). No model
 and no tokens. On a TTY the screen is cleared before each draw, the block names
 bold, `stuck` red and `waiting on you` yellow; none of it under `NO_COLOR` or on
 a pipe, where a blank line separates the reads and the width is 100. Ctrl-C
@@ -224,7 +224,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
 
     out += ["", block("TOOLS")]
     tools = meta.get("tools") or []
-    out += [verdict.cut(" " + t["what"], width) for t in tools] or [" none"]
+    out += [verdict.cut(" " + text, width) for text in report.tool_texts(tools)] or [" none"]
     return out
 
 
