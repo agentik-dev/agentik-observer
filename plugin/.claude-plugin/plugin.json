@@ -6,5 +6,6 @@
   "homepage": "https://github.com/agentik-dev/agentik-observer",
   "repository": "https://github.com/agentik-dev/agentik-observer",
   "license": "MIT",
+  "types": "./types/index.d.ts",
   "keywords": ["observer", "sessions", "progress", "watch", "agentik"]
 }
