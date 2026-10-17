@@ -323,5 +323,25 @@ class TestReportHeadline(kit.FixtureCase):
         self.assertEqual(self.fresh_s("--peek"), 300)
 
 
+    def put_raw(self, text):
+        os.makedirs(self.observer_state, exist_ok=True)
+        with open(self.path(), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_a_non_finite_or_non_numeric_at_or_fresh_s_is_absent(self):
+        """slice-5 review F3: valid JSON never crashes report; such a value counts as absent, so 300."""
+        cases = {"1e400": "1e400", "null": "null", "a string": '"soon"', "true": "true", "10**400": "1" + "0" * 400}
+        for key in ("at", "fresh_s"):
+            for name, value in cases.items():
+                with self.subTest(key=key, value=name):
+                    facts = {"at": str(kit.NOW - 10), "fresh_s": "1800"}
+                    facts[key] = value
+                    self.put_raw('{"v": 1, "at": %(at)s, "fresh_s": %(fresh_s)s, "writer": "watch", '
+                                 '"line": "x", "waits": false}' % facts)
+                    self.assertEqual(self.fresh_s("--peek"), 300)
+        self.put_raw("[" * 10 ** 6 + "]" * 10 ** 6)  # valid JSON past the parser's recursion limit
+        self.assertEqual(self.fresh_s("--peek"), 300)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ stuck, limited, waiting on you or question). The one write goes through the
 guard's write, which moves a temporary file over the old one: no half file.
 """
 import json
+import math
 import os
 
 from observer import guard, report, roots, verdict as verdicts
@@ -53,9 +54,20 @@ def read():
     try:
         with open(path(), encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: valid JSON nested past the parser
         return None
     return data if isinstance(data, dict) else None
+
+
+def _finite(value):
+    """`value` as a float when it is a finite JSON number, else None: `1e400`, `null`, a string, a bool (F3)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
 
 
 def report_fresh_s(now):
@@ -64,8 +76,8 @@ def report_fresh_s(now):
     band-r1 F1; slice-5 review F2: a report keeps a report's kept fresh_s too.
     """
     on_disk = read() or {}
-    at, fresh = on_disk.get("at"), on_disk.get("fresh_s")
-    if isinstance(at, (int, float)) and isinstance(fresh, (int, float)):
+    at, fresh = _finite(on_disk.get("at")), _finite(on_disk.get("fresh_s"))
+    if at is not None and fresh is not None:
         age = now - at
         if -FUTURE_S <= age < fresh:
             return max(REPORT_FRESH_S, int(fresh))
