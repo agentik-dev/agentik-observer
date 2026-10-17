@@ -34,7 +34,7 @@ A sitting past 80% that still acts and a dirty tree are attributes on its line; 
 
 ## Does it work?
 
-The first two slices do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over a synthesized fixture state root with one session per verdict, with 148 unittest cases.
+The first two slices do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over a synthesized fixture state root with one session per verdict, with 155 unittest cases.
 `report --peek` over those fixtures, abridged:
 
 ```
