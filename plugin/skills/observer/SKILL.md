@@ -8,11 +8,13 @@ allowed-tools: Bash(agentik-observer *)
 
 `agentik-observer` reads the state the session plugin, the agents tool and the
 relay already write, and gives each open session one verdict with its evidence.
-It reads; it never acts on a watched session. In version 0.2.0 its five verbs
+It reads; it never acts on a watched session. In version 0.3.0 its five verbs
 work. Run four of them through the commands: `/observer:status`,
 `/observer:report`, `/observer:findings`, `/observer:doctor`. The fifth,
 `watch`, is the owner's own process in a terminal of theirs, not a command of
-the plugin: a session never starts it.
+the plugin: a session never starts it. It draws a live screen every 60 seconds:
+the headline, YOU (each move with its paste line, the exact line to feed in),
+SESSIONS with the stuck first, CHANGES (this run's verdict changes) and TOOLS.
 
 ## The verdicts
 
@@ -45,18 +47,23 @@ At most twelve lines, the owner's moves first:
 ```
 Observer 14:05: 3 sessions; 2 busy, 1 waits on you; nothing stuck
 You: beacon stopped at its third WAITING (13:57); re-enter its loop in its terminal: /loop ...
+  /loop Continue from the Next act of the newest history/sittings/*-beacon.md charter.
 alpha: busy; 4 commits since 11:00 (newest: act 5, the drain handle); night running
 beacon: waiting on you; 2 commits since 11:00; Next act WAITING 3: the served plan
 Tools: none
 ```
 
 1. The headline: the time, the count, the verdicts in brief.
-2. The You line: the session and the exact move, or "nothing".
+2. The You line: the session and the exact move, or "nothing". Under it, when the
+   move has one, the paste line: two spaces and the exact line to feed in, whole,
+   never cut (the restart line for a chain stalled at RESPAWN, the `/loop` line, a
+   STOP file's path, the relay's resume line, the ask command for an open
+   question). The cap counts the pair as one line.
 3. One line per session: its verdict, the commits since the last look, its night.
 4. The Tools line: the defects seen in the tools it reads.
 
 `report` moves the last-look cursor; `report --peek` leaves it. `report --json`
-gives the same facts as one object.
+gives the same facts as one object, each move with its `paste` (or null).
 
 ## The rule
 

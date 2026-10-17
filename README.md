@@ -15,13 +15,13 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.2.0` all five work.
+In version `0.3.0` all five work.
 
 | verb | what it does | writes |
 |---|---|---|
 | `status [--json] [--all]` | one read: a row per live session, its verdict and evidence, helpers under their seat | nothing |
-| `report [--peek] [--since T] [--json]` | the twelve-line read, your moves first; moves the last-look cursor unless `--peek` | the cursor; the record |
-| `watch [--every N]` | redraws `status` every N seconds (default 300) in your own terminal and appends to the record when a verdict changes, a session leaves or a new tool sighting appears; never moves the cursor | the record |
+| `report [--peek] [--since T] [--json]` | the twelve-line read, your moves first, each with its paste line (the exact line to feed in, whole) under it; moves the last-look cursor unless `--peek` | the cursor; the record |
+| `watch [--every N]` | draws the live screen every N seconds (default 60) in your own terminal: the headline, YOU with each move's paste line, SESSIONS, CHANGES and TOOLS; appends to the record when a verdict changes, a session leaves or a new tool sighting appears; never moves the cursor | the record |
 | `findings [--json] [--since T]` | the record's tool lines: each sighting of a tool it reads misbehaving, for agentik-hq | nothing |
 | `doctor [--json]` | the state roots it can read, the tools it finds, the config path | nothing |
 
@@ -34,7 +34,7 @@ A sitting past 80% that still acts and a dirty tree are attributes on its line; 
 
 ## Does it work?
 
-The first two slices do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over a synthesized fixture state root with one session per verdict, with 155 unittest cases.
+The first three slices do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over a synthesized fixture state root with one session per verdict, with 176 unittest cases.
 `report --peek` over those fixtures, abridged:
 
 ```
@@ -52,25 +52,39 @@ Tools: 1 sighting: chain alpha-orchestrator stalled at RESPAWN: RESPAWN written 
 
 ```
 $ agentik observer watch
-sid       repo    model       zone       verdict                       evidence
-7f58567f  alpha   fable-5-1   clear      busy                          activity.json: PreToolUse Bash at 11:58 (1 min)
+Observer 12:00  13 sessions · 4 stuck · 1 limited · 3 wait on you · 1 waits on a helper · 1 idle · 3 busy   read 1 · every 60 s · Ctrl-C stops
+
+YOU
+ alpha/62a565e4   has a Bash call open since 11:10; answer its prompt or end the command in its ter…
+ alpha/e4e589d6   stalled at RESPAWN since 11:20: its launcher reached its cap of 12 restarts in 24…
+                  cd /opt/work/alpha && agentik session run --chain alpha-orchestrator -- --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. ...
+ beacon           has open question 2. Where the served plan lives; /decisions:ask in beacon
+                  /decisions:ask
 ...
-status: 13 live of 15 known at 12:00; 2 claude processes without a sid
-watch: every 300 s; read 1 at 12:00; 14 changes recorded; Ctrl-C stops
+
+SESSIONS
+ alpha/62a565e4   stuck (b)            a Bash call open since 11:10              next: Act 3, the i…
+ alpha/e4e589d6   stuck (a)            RESPAWN written 11:20, no restart of ch…  next: Act 3, the i…
 ...
-status: 13 live of 15 known at 12:05; 2 claude processes without a sid
-watch: every 300 s; read 2 at 12:05; 0 changes recorded; Ctrl-C stops
-watch: stopped at 12:07 after 2 reads
+ beacon/4b132fb9  busy                 turn-ended 8 min
+
+CHANGES
+ baseline at 12:00: 13 sessions
+
+TOOLS
+ chain alpha-orchestrator stalled at RESPAWN: RESPAWN written 11:20 (39 min), no restart of chain a…
 ```
 
-Its first read records the baseline, as `report` does; each later read records only what changed: a verdict, a session gone, a new tool sighting.
+On a TTY the screen is cleared and redrawn, the block names bold, `stuck` red and `waiting on you` yellow; under `NO_COLOR`, or on a pipe, there are no escapes and a blank line parts the reads.
+Every line under a YOU move is its paste line: the exact line to feed in, printed whole and never cut; the `next:` text is cut to the terminal's width (100 on a pipe).
+Its first read records the baseline, as `report` does; each later read records only what changed: a verdict, a session gone, a new tool sighting. CHANGES shows this run's lines, newest first, at most eight; `watch` never reads the record.
 A `busy`, `idle` or `waiting on a helper` session is recorded when its verdict's name changes; any other when its name or its why does, the ages masked, so the clock alone records nothing.
 It costs no tokens and never moves `report`'s cursor.
 `doctor` on a machine with the session plugin's state:
 
 ```
 $ agentik observer doctor
-agentik-observer 0.2.0
+agentik-observer 0.3.0
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -148,13 +162,13 @@ Stdlib `unittest`, from `tests/`, with no network and no live state:
 | `tests/test_guard.py` | the source grep and the syntax-tree walk, the refusals with nothing started, each argv the sources build admitted, `ps` and `git status` run for real, the write's root and symlink refusals and its atomic move, the append's refusals and its write at the end alone, the 64 KiB tail by a counting opener |
 | `tests/test_roots.py` | per root: the agentik name over the old one, the old name alone, the override over both, nothing created |
 | `tests/test_cli.py` | `--version`, each verb's `--help` and options, no stub left, `doctor`'s exits and JSON, and that `doctor` writes nothing |
-| `tests/test_sources.py` | the `ps` parse, the stamps, the ledger, the STOP files, the nights joined by root, the charter, the open questions, the transcript tail under 64 KiB, the agents provider present and absent, the git reads, the live count |
-| `tests/test_verdict.py` | one test per verdict and per stuck rule, and the proofs of the design's section 7: the order, the quiet window's edge, a STOP older than the sitting, `owner-kill`, a night stopped before the sitting, a spent `limited.json` |
+| `tests/test_sources.py` | the `ps` parse and the launcher's text after its `--`, the stamps, the ledger, the STOP files, the nights joined by root, the charter, the open questions, the transcript tail under 64 KiB, the agents provider present and absent, the git reads, the live count |
+| `tests/test_verdict.py` | one test per verdict and per stuck rule, each move's `paste`, the restart line from its three sources and the launcher's cap in the text, and the proofs of the design's section 7: the order, the quiet window's edge, a STOP older than the sitting, `owner-kill`, a night stopped before the sitting, a spent `limited.json` |
 | `tests/test_status.py` | `status --json` over the fixtures: the busy session's facts, the live count, `--all`, the table, and that it writes nothing |
-| `tests/test_report.py` | at most twelve lines with the You line second, the cursor moved and left by `--peek`, the folding of busy sessions and of moves, the loop line cut at 120 |
+| `tests/test_report.py` | at most twelve lines with the You line second, the cursor moved and left by `--peek`, the folding of busy sessions and of moves, the loop line cut at 120, the paste line whole under its You line and counted with it, `report --json` moves with `paste` |
 | `tests/test_cursor.py` | the first look, the next look's commits and Done-ness, `--since` |
 | `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings`, an append that never truncates, two writers of 200 lines that lose none |
-| `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a busy session's moving stamp, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run, an out-of-range stamp, and a failed first read |
+| `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a busy session's moving stamp, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run, an out-of-range stamp, a failed first read, the five blocks on a pipe, a paste line whole where the You line is cut, a narrow width, CHANGES from this run alone, `NO_COLOR`, the default of 60, and `screen` pure |
 
 The tests copy `tests/fixtures/` to a temporary folder per test (`tests/kit.py`), make its two repos git repositories at test time, set the clock to the fixtures' NOW and fake `agentik-agents` on a PATH of their own.
 
@@ -187,7 +201,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 - `doctor` exits 2: the session state root is absent or unreadable. Set `AGENTIK_SESSION_STATE`, or install agentik-session.
 - `status` or `report` exits 2: the session state root is unreadable, or `--now`, `--since` or `--ps` could not be read; the message names it.
 - `watch` holds its terminal until Ctrl-C, which ends it with `watch: stopped at <time> after <n> reads` and exit 0; the test hook `--ticks N` stops it after N reads, and `--ps` and `--now` stand in for `ps` and the clock.
-- `watch` exits 2 at once: its first read failed, as `status` would. A later read that fails prints `watch: read N failed: <why>; next in 300 s` on stderr and the loop goes on; the change it missed is recorded at the next read.
+- `watch` exits 2 at once: its first read failed, as `status` would. A later read that fails prints `watch: read N failed: <why>; next in 60 s` on stderr and the loop goes on; the change it missed is recorded at the next read.
 - A session reads `waiting on you: no loop armed` while it seems to work: a model stall leaves no sign in the stamp files, and the owner typing looks the same; look in its terminal.
 - `make check` stops with `validate: unrun, no claude on PATH`: a machine without `claude` cannot validate the plugin, and the check reads unrun, not green.
 - `make check` stops with `bounded: stop: lock`, `load` or `wall`: another check holds the tree, the machine is busy, or the wall passed; rerun later.
@@ -196,7 +210,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.2.0`, slice 2: `status`, `report`, `findings` and `watch` work over the fixtures, and the record is append-only.
+Status: version `0.3.0`, slice 3: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line.
 
 | surface | state |
 |---|---|
@@ -206,7 +220,7 @@ Status: version `0.2.0`, slice 2: `status`, `report`, `findings` and `watch` wor
 | The sources and the verdicts | Working over the fixtures |
 | `status`, `report`, `findings`: the cursor and the record | Working over the fixtures |
 | The plugin: four commands and one skill | Working |
-| `watch`: the table, the record's changes | Working over the fixtures |
+| `watch`: the live screen, the paste lines, the record's changes | Working over the fixtures |
 
 ## Layout
 

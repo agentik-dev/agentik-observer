@@ -275,7 +275,7 @@ class TestWatch(kit.FixtureCase):
         self.assertTrue(paste.startswith("cd ") and " && agentik session run --chain alpha-orchestrator -- " in paste)
         self.assertTrue(paste.endswith("and the act named."), paste)
         self.assertGreater(len(you[at + 1]), watch.WIDTH)
-        self.assertIn("/decisions:ask", [line.strip() for line in you])
+        self.assertIn(verdict.ASK, [line.strip() for line in you])
 
     def test_a_narrow_width_cuts_next_and_never_the_paste_line(self):
         for width in (72, 240):
