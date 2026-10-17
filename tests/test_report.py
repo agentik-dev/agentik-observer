@@ -123,11 +123,27 @@ class TestFolding(unittest.TestCase):
         self.assertLessEqual(len(lines), 12)
 
     def test_the_fifth_move_folds(self):
-        moves = [{"rank": 2, "sid": None, "repo": None, "text": "move %d" % n} for n in range(6)]
+        moves = [{"rank": 3, "sid": None, "repo": None, "text": "move %d" % n} for n in range(6)]
         lines = self.build([fake(0, "busy")], moves)
         you = [line for line in lines if line.startswith("You: ")]
         self.assertEqual(len(you), 5)
         self.assertEqual(you[-1], "You: and 2 more; status --json has them")
+
+    def test_a_waiting_move_never_folds_while_a_lower_one_can(self):
+        moves = ([{"rank": 0, "sid": None, "repo": None, "text": "stuck %d" % n} for n in range(4)]
+                 + [{"rank": 2, "sid": None, "repo": None, "text": "waiting %d" % n} for n in range(2)]
+                 + [{"rank": 3, "sid": None, "repo": None, "text": "question 0"}])
+        you = report.you_lines(moves)
+        self.assertEqual(you[4:], ["You: waiting 0", "You: waiting 1", "You: and 1 more; status --json has them"])
+        # past the cap the fold takes from the bottom of the rank, the stuck kept first
+        many = moves[:4] + [{"rank": 2, "sid": None, "repo": None, "text": "waiting %d" % n} for n in range(10)]
+        lines = self.build([fake(0, "busy")], many)
+        you = [line for line in lines if line.startswith("You: ")]
+        self.assertEqual(len(you), report.CAP - 3)
+        self.assertEqual(you[:4], ["You: stuck %d" % n for n in range(4)])
+        self.assertEqual(you[-1], "You: and %d more; status --json has them" % (14 - (report.CAP - 4)))
+        self.assertEqual(len(lines), 12)
+        self.assertTrue(lines[-1].startswith("Tools: "), lines[-1])
 
     def test_the_urgent_alone_past_the_cap_end_with_more(self):
         pairs = [fake(n, "stuck", "(b) a call") for n in range(14)]

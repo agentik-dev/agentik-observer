@@ -3,7 +3,8 @@
 `lines` gives the hand-run shape, at most twelve lines: the headline, the
 owner's moves (the You lines), one line per session, and the Tools line. One move
 per You line, the most urgent first (stuck, limited, waiting on you, an open
-question), at most four; the fifth and later fold into one line. Session lines
+question), at most four, or every move that is stuck, limited or waiting on you
+when those are more; the rest fold into one line, from the bottom of the rank. Session lines
 fold from the least urgent: the busy ones into one line, then the idle ones, then
 those waiting on a helper; a session that is stuck, limited or waiting on you
 keeps its own line, and when those alone pass the cap the last session line ends
@@ -82,19 +83,34 @@ def headline(sessions, verdict_by_sid, now):
     return text
 
 
-def you_lines(moves, paste=False):
+def _shown(ordered, cap):
+    """How many of the ranked moves keep their own You line: four, or every move that is stuck,
+    limited or waiting on you when they are more, so none of those folds while a lower-ranked move
+    can; at most `cap` lines with the fold line. The fold takes from the bottom of the rank
+    (slice 4 ruling 2b)."""
+    urgent = sum(1 for m in ordered if m["rank"] <= verdicts.RANK["waiting on you"])
+    shown = max(YOU_MAX, urgent)
+    if shown >= len(ordered) and len(ordered) <= cap:
+        return len(ordered)
+    return max(1, min(shown, cap - 1))
+
+
+def you_lines(moves, paste=False, cap=CAP):
     """The You lines, the most urgent first; with `paste`, under each You line whose move has one,
-    its paste line: two spaces and the line to feed in, whole, never cut (slice 3 ruling 2)."""
+    its paste line: two spaces and the line to feed in, whole, never cut (slice 3 ruling 2).
+
+    `cap` is the most You lines, the fold line among them; a paste line is not counted."""
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:
         return ["You: nothing"]
+    shown = _shown(ordered, cap)
     out = []
-    for m in ordered[:YOU_MAX]:
+    for m in ordered[:shown]:
         out.append("You: %s" % m["text"])
         if paste and m.get("paste"):
             out.append(PASTE_INDENT + m["paste"])
-    if len(ordered) > YOU_MAX:
-        out.append("You: and %d more; status --json has them" % (len(ordered) - YOU_MAX))
+    if len(ordered) > shown:
+        out.append("You: and %d more; status --json has them" % (len(ordered) - shown))
     return out
 
 
@@ -176,8 +192,9 @@ def lines(sessions, verdict_by_sid, moves, since, now, tools=()):
 
     `sessions` are the live ones; `since` the look's start.
     """
-    you = you_lines(moves, paste=True)
-    budget = CAP - 2 - len(you_lines(moves))  # a You line and its paste line count as one
+    cap = CAP - 3  # the headline, one session line and the Tools line keep their place
+    you = you_lines(moves, paste=True, cap=cap)
+    budget = CAP - 2 - len(you_lines(moves, cap=cap))  # a You line and its paste line count as one
     return ([headline(sessions, verdict_by_sid, now)] + you
             + session_lines(sessions, verdict_by_sid, now, budget) + [tools_line(tools)])
 
