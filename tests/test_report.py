@@ -57,6 +57,20 @@ class TestReportCLI(kit.FixtureCase):
         self.assertEqual(len(facts["you"]), 6)
         self.assertTrue(all(m["paste"] == verdict.ASK for m in facts["you"]))
 
+    def test_seven_moves_keep_their_line_as_the_docs_say(self):
+        # the refuter's F4: past four urgent moves, seven keep their You line beside the fold line when the
+        # sessions pass one line, and the docs say so
+        you = [line for line in self.report("--peek") if line.startswith("You: ")]
+        self.assertEqual(len(you), 8, you)
+        self.assertEqual(you[-1], "You: and 2 more; report --json has them")
+        clause = "seven beside the fold line when the sessions pass one line"
+        docs = [os.path.join(kit.ROOT, rel) for rel in ("design/readme/source.md", "README.md",
+                                                         "plugin/skills/observer/SKILL.md")]
+        for path in docs:
+            with open(path, encoding="utf-8") as fh:
+                self.assertIn(clause, " ".join(fh.read().split()), path)
+        self.assertIn(clause, " ".join(report.__doc__.split()))
+
     def test_the_whole_you_line_is_cut_at_120_the_paste_whole(self):
         sessions, _meta = self.gather()
         session = sessions[kit.sid("stuck-respawn-stall")]

@@ -50,7 +50,7 @@ Tools: 1 sighting: chain alpha-orchestrator stalled at RESPAWN: written 11:20 (3
 ```
 
 The headline's time carries its zone once (`Observer 12:00 UTC`), as `watch`'s header and `status`'s last line do; every other time is local.
-Four moves keep their own You line, or every move that is stuck, limited or waiting on you when those are more; the rest fold into the fold line `You: and N more; report --json has them`, from the bottom of the rank, since `report --json` holds each move with its paste.
+Four moves keep their own You line, or every move that is stuck, limited or waiting on you when those are more, as many as the twelve lines leave room for (seven beside the fold line when the sessions pass one line); the rest fold into the fold line `You: and N more; report --json has them`, from the bottom of the rank, since `report --json` holds each move with its paste.
 Each You line is cut at 120 characters with `…`; its paste line stays whole, and `+N more in status` is a line of its own.
 
 `watch` over the same fixtures, abridged:

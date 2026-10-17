@@ -62,8 +62,10 @@ Tools: none
    STOP file's path, the relay's resume line, the ask command for an open
    question). The cap counts the pair as one line. A question in the selector
    says to answer it in its terminal, with no paste line. Four moves keep their
-   own line, or every stuck, limited or waiting move when those are more; the
-   rest fold into the fold line `You: and N more; report --json has them`.
+   own line, or every stuck, limited or waiting move when those are more, as many
+   as the twelve lines leave room for (seven beside the fold line when the
+   sessions pass one line); the rest fold from the bottom of the rank into the
+   fold line `You: and N more; report --json has them`.
 3. One line per session: its verdict, the commits since the last look, its night.
 4. The Tools line: the defects seen in the tools it reads.
 

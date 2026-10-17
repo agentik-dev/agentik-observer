@@ -4,13 +4,14 @@
 owner's moves (the You lines), one line per session, and the Tools line. One move
 per You line, the most urgent first (stuck, limited, waiting on you, an open
 question), at most four, or every move that is stuck, limited or waiting on you
-when those are more; the rest fold into one line, from the bottom of the rank. Session lines
-fold from the least urgent: the busy ones into one line, then the idle ones, then
-those waiting on a helper; a session that is stuck, limited or waiting on you
-keeps its own line, and when those alone pass the cap the block's last line is
-`+N more in status`, a line of its own. Under each You line whose move has a
-paste, one more line holds it whole: two spaces and the line to feed in; the cap
-counts the pair as one.
+when those are more, as many as the twelve lines leave room for (seven beside the
+fold line when the sessions pass one line); the rest fold into one line, from the
+bottom of the rank. Session lines fold from the least urgent: the busy ones into
+one line, then the idle ones, then those waiting on a helper; a session that is
+stuck, limited or waiting on you keeps its own line, and when those alone pass
+the cap the block's last line is `+N more in status`, a line of its own. Under
+each You line whose move has a paste, one more line holds it whole: two spaces
+and the line to feed in; the cap counts the pair as one.
 
 Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
