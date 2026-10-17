@@ -212,6 +212,18 @@ class TestFolding(unittest.TestCase):
         self.assertTrue(all(line.startswith("repo") for line in lines[2:-2]), lines)
         self.assertEqual(sum(1 for line in lines if "more in status" in line), 1)
 
+    def test_one_session_line_keeps_its_place_above_more_when_the_you_lines_fill_the_cap(self):
+        pairs = [fake(n, "stuck", "(b) a call") for n in range(14)]
+        moves = [{"rank": 0, "sid": None, "repo": None, "text": "stuck %d" % n} for n in range(14)]
+        lines = self.build(pairs, moves)
+        self.assertEqual(len(lines), 12)
+        you = [line for line in lines if line.startswith("You: ")]
+        self.assertEqual(len(you), report.CAP - 4)
+        self.assertEqual(you[-1], "You: and %d more; report --json has them" % (14 - (report.CAP - 5)))
+        self.assertTrue(lines[-3].startswith("repo"), lines)
+        self.assertEqual(lines[-2], "+13 more in status")
+        self.assertTrue(lines[-1].startswith("Tools: "), lines[-1])
+
     def test_tools_say_the_chain_and_respawn_once_one_line_per_distinct_sighting(self):
         stall = {"kind": "tool", "tool": "agentik-session", "what": "chain alpha-orchestrator stalled at RESPAWN: "
                  "RESPAWN written 11:20 (39 min), no restart of chain alpha-orchestrator"}

@@ -224,6 +224,8 @@ def lines(sessions, verdict_by_sid, moves, since, now, tools=()):
     `sessions` are the live ones; `since` the look's start.
     """
     cap = CAP - 3  # the headline, one session line and the Tools line keep their place
+    if len(session_lines(sessions, verdict_by_sid, now, 2)) > 1:
+        cap -= 1  # the sessions pass one line: `+N more in status` keeps its own under the first (ruling 2c)
     you = you_lines(moves, paste=True, cap=cap)
     budget = CAP - 2 - len(you_lines(moves, cap=cap))  # a You line and its paste line count as one
     return ([headline(sessions, verdict_by_sid, now)] + you
