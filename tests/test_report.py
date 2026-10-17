@@ -278,7 +278,7 @@ class TestFolding(unittest.TestCase):
 
 
 class TestReportHeadline(kit.FixtureCase):
-    """band-r1 §2 and §6 line 3; F1: report writes headline.json on every run, and keeps a fresh watch's fresh_s."""
+    """band-r1 §2 and §6 line 3; F1: report writes headline.json on every run, and keeps a fresh file's fresh_s."""
 
     def path(self):
         return os.path.join(self.observer_state, "headline.json")
@@ -288,8 +288,11 @@ class TestReportHeadline(kit.FixtureCase):
         with open(self.path(), "w", encoding="utf-8") as fh:
             json.dump(dict({"v": 1, "line": "x", "waits": False}, **facts), fh)
 
-    def fresh_s(self, *extra):
-        code, _out, err = self.cli("report", *(list(extra) + self.hooks()))
+    def fresh_s(self, *extra, at=None):
+        hooks = self.hooks()
+        if at is not None:
+            hooks[hooks.index("--now") + 1] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+        code, _out, err = self.cli("report", *(list(extra) + hooks))
         self.assertEqual(code, 0, err)
         with open(self.path(), encoding="utf-8") as fh:
             got = json.load(fh)
@@ -303,10 +306,18 @@ class TestReportHeadline(kit.FixtureCase):
         self.put(at=kit.NOW - 10, fresh_s=1800, writer="watch")
         self.assertEqual(self.fresh_s("--peek"), 1800)
 
-    def test_a_stale_watch_file_or_a_reports_own_gives_300(self):
+    def test_two_reports_20_s_apart_keep_a_fresh_watchs_fresh_s(self):
+        """slice-5 review F2: a fresh file keeps its fresh_s whoever wrote it, so a report never makes a watch stale."""
+        self.put(at=kit.NOW - 10, fresh_s=1800, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 1800)
+        self.assertEqual(self.fresh_s("--peek", at=kit.NOW + 20), 1800)
+        self.put(at=kit.NOW - 10, fresh_s=900, writer="report")
+        self.assertEqual(self.fresh_s("--peek"), 900)
+
+    def test_a_stale_file_or_a_short_fresh_s_gives_300(self):
         self.put(at=kit.NOW - 1800, fresh_s=900, writer="watch")
         self.assertEqual(self.fresh_s("--peek"), 300)
-        self.put(at=kit.NOW - 10, fresh_s=900, writer="report")
+        self.put(at=kit.NOW - 1800, fresh_s=900, writer="report")
         self.assertEqual(self.fresh_s("--peek"), 300)
         self.put(at=kit.NOW - 10, fresh_s=120, writer="watch")
         self.assertEqual(self.fresh_s("--peek"), 300)

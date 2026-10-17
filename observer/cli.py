@@ -372,7 +372,7 @@ def report_verb(args):
         for line in report.lines(live, verdicts, moves, since, now, tools):
             print(line)
     code = 0
-    try:  # every run, --peek included; a watch's fresh file keeps its fresh_s (slice 5 ruling 1b, F1)
+    try:  # every run, --peek included; a fresh file keeps its fresh_s, whoever wrote it (ruling 1b; review F2)
         headline.write(headline.facts(live, verdicts, moves, now, "report", headline.report_fresh_s(now)))
     except (guard.GuardError, OSError, ValueError) as exc:
         print("observer: headline.json was not written: %s" % exc, file=sys.stderr)

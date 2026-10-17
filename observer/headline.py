@@ -5,9 +5,9 @@
 plugin, reads only this file, so it runs nothing and takes no model turn.
 
 The file holds six keys: `v` (1), `at` (the read's time, epoch seconds),
-`fresh_s` (`watch`: max(180, 3 x its every); `report`: 300, or the watch's own
-while the watch's file on disk is still fresh, so a report never makes a running
-watch look stale), `writer` (`watch` or `report`), `line` (`report.band_line`,
+`fresh_s` (`watch`: max(180, 3 x its every); `report`: 300, or max(300, the
+fresh_s on disk) while the file on disk is still fresh, whoever wrote it, so a
+report never makes a running watch look stale), `writer` (`watch` or `report`), `line` (`report.band_line`,
 the text after `Observer: `, cut at 160) and `waits` (true when a move ranks
 stuck, limited, waiting on you or question). The one write goes through the
 guard's write, which moves a temporary file over the old one: no half file.
@@ -59,10 +59,13 @@ def read():
 
 
 def report_fresh_s(now):
-    """`report`'s freshness: 300, or max(300, the watch's) while a watch-written file is fresh (F1)."""
+    """`report`'s freshness: 300, or max(300, the fresh_s on disk) while that file is fresh, whoever wrote it.
+
+    band-r1 F1; slice-5 review F2: a report keeps a report's kept fresh_s too.
+    """
     on_disk = read() or {}
     at, fresh = on_disk.get("at"), on_disk.get("fresh_s")
-    if on_disk.get("writer") == "watch" and isinstance(at, (int, float)) and isinstance(fresh, (int, float)):
+    if isinstance(at, (int, float)) and isinstance(fresh, (int, float)):
         age = now - at
         if -FUTURE_S <= age < fresh:
             return max(REPORT_FRESH_S, int(fresh))
