@@ -503,13 +503,17 @@ def cap_reached(session, now):
 
 
 def _own_args(process):
-    """The session's own claude line after its program word, its sid options dropped; None when none remain."""
+    """The session's own claude line after its program word, its sid options dropped; None when none remain.
+
+    The word after `--resume`, `-r` or `--session-id` goes with it only when it has the
+    sid's shape; any other word stays (slice 4 ruling 1e).
+    """
     words = (process.get("command") or "").split()[1:]
     out, i = [], 0
     while i < len(words):
         word = words[i]
-        if word in SID_OPTIONS and i + 1 < len(words):
-            i += 2
+        if word in SID_OPTIONS:
+            i += 2 if i + 1 < len(words) and SID.match(words[i + 1]) else 1
             continue
         if word.split("=", 1)[0] in SID_OPTIONS and "=" in word:
             i += 1

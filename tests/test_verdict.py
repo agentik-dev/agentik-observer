@@ -229,6 +229,16 @@ class TestMoves(kit.FixtureCase):
         self.assertNotIn("--session-id", move["paste"])
         self.assertNotIn(verdict.NOT_ON_DISK, move["text"])
 
+    def test_own_args_drop_only_a_sid_shaped_word_after_a_sid_option(self):
+        sid_ = kit.sid("stuck-respawn-stall")
+        own = verdict._own_args
+        self.assertEqual(own({"command": "claude --resume --session-id %s --model fable /loop go" % sid_}),
+                         "--model fable /loop go")
+        self.assertEqual(own({"command": "claude -r %s --model fable go" % sid_}), "--model fable go")
+        self.assertEqual(own({"command": "claude --resume --model fable go"}), "--model fable go")
+        self.assertEqual(own({"command": "claude --session-id=%s go" % sid_}), "go")
+        self.assertIsNone(own({"command": "claude --resume"}))
+
     def test_the_restart_line_falls_to_the_chains_start_model(self):
         ps_text = replace_line(without(self.ps_text, 5669), 5670, "claude --session-id %s" % kit.sid("stuck-respawn-stall"))
         session, move = self.move("stuck-respawn-stall", ps_text=ps_text)
