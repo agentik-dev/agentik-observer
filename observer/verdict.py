@@ -365,8 +365,11 @@ def rule_waiting_on_helper(s, now, cfg):
     helper = _at(s.get("helper_activity"))
     ev = [_ev(c["path"], "an open call since %s (%s)" % (hhmm(c["at"]), age(now, c["at"]))) for c in calls]
     if helper is not None:
+        stamp = s.get("helper_activity") or {}
+        # A batch event (`PostToolBatch`) writes `"tool": null`: the event names it then.
         ev.append(_stamp_ev(s, ("helper-activity.json", helper), now,
-                            "helper %s" % (s.get("helper_activity") or {}).get("tool", "?")))
+                            "helper %s" % (stamp.get("tool") or stamp.get("event") or "?")))
+
     n = len(s.get("calls") or [])
     why = "%d open call%s" % (n, "" if n == 1 else "s") if n else "helper activity %s" % age(now, helper)
     return Verdict("waiting on a helper", why, "", ev, [])

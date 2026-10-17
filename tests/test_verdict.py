@@ -38,7 +38,16 @@ class TestVerdicts(kit.FixtureCase):
     def test_waiting_on_a_helper(self):
         self.assertVerdict("waiting-helper", "waiting on a helper", "1 open call")
 
+    def test_a_null_helper_tool_prints_the_event(self):
+        def batch(s):
+            s["helper_activity"] = dict(s["helper_activity"], event="PostToolBatch", tool=None)
+        v = self.assertVerdict("waiting-helper", "waiting on a helper", mutate=batch)
+        lines = [e["line"] for e in v.evidence if e["path"].endswith("helper-activity.json")]
+        self.assertTrue(lines and lines[0].startswith("helper PostToolBatch at "), lines)
+        self.assertNotIn("None", " ".join(e["line"] for e in v.evidence))
+
     def test_waiting_on_you_waiting3(self):
+
         v = self.assertVerdict("waiting-you-waiting3", "waiting on you", "WAITING 3")
         self.assertEqual(v.level, "S2")
 
