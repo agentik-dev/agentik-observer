@@ -1,4 +1,5 @@
 """The verdicts (observer-r1 sections 3.3 and 7; criterion 2): one fixture and one test each."""
+import json
 import os
 import shlex
 import unittest
@@ -37,6 +38,68 @@ class TestVerdicts(kit.FixtureCase):
 
     def test_waiting_on_a_helper(self):
         self.assertVerdict("waiting-helper", "waiting on a helper", "1 open call")
+
+    def test_a_null_helper_tool_prints_the_event(self):
+        def batch(s):
+            s["helper_activity"] = dict(s["helper_activity"], event="PostToolBatch", tool=None)
+        v = self.assertVerdict("waiting-helper", "waiting on a helper", mutate=batch)
+        lines = [e["line"] for e in v.evidence if e["path"].endswith("helper-activity.json")]
+        self.assertTrue(lines and lines[0].startswith("helper PostToolBatch at "), lines)
+        self.assertNotIn("None", " ".join(e["line"] for e in v.evidence))
+
+    def test_a_question_in_the_selector_waits_on_you_at_once(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+        v = self.assertVerdict("busy", "waiting on you", "a question in the selector (", mutate=ask)
+        self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (1 min)")
+        self.assertIn("PreToolUse AskUserQuestion at ", v.evidence[0]["line"])
+        # past the quiet window it still waits on you, never stuck (b)
+        v = self.assertVerdict("stuck-open-call", "waiting on you", "a question in the selector (49 min)", mutate=ask)
+
+    def test_a_question_in_the_selector_wins_over_the_checkpoint_zones(self):
+        # the refuter's F1: past the quiet window at notice or wind-down, the selector reading, never stuck (c)
+        for zone, pct in (("notice", 85.0), ("wind-down", 92.0)):
+            def ask(s, zone=zone, pct=pct):
+                s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+                s["meter"] = dict(s["meter"], zone=zone, pct_context=pct)
+            v = self.assertVerdict("stuck-open-call", "waiting on you", mutate=ask)
+            self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (49 min)", zone)
+
+    def test_a_later_helper_stamp_does_not_hide_the_question(self):
+        # the refuter's F2: a helper's activity after the open call leaves the question in the selector
+        for minutes in (1, 20, 35):
+            def ask(s, minutes=minutes):
+                s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+                s["helper_activity"] = {"at": NOW - minutes * 60, "event": "PostToolUse", "tool": "Bash"}
+            v = self.assertVerdict("stuck-open-call", "waiting on you", mutate=ask)
+            self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (49 min)", minutes)
+
+    def test_a_question_answered_reads_by_the_other_rules(self):
+        def answered(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+            s["turn_ended"] = {"at": s["activity"]["at"] + 1}
+        v = self.decide("busy", mutate=answered)
+        self.assertNotIn(verdict.SELECTOR, v.why)
+
+    def test_a_helper_is_named_by_its_call_never_its_call_id(self):
+        v = self.assertVerdict("waiting-helper", "waiting on a helper")
+        self.assertTrue(v.evidence[0]["line"].startswith("a helper: an open call since "), v.evidence)
+        calls = os.path.join(self.session_dir("waiting-helper"), "calls")
+        name = os.listdir(calls)[0]
+        with open(os.path.join(calls, name), "w", encoding="utf-8") as fh:
+            json.dump({"at": NOW - 120, "tool_input": {"subagent_type": "general-purpose",
+                                                       "description": "build the parser slice"}}, fh)
+        session = self.gather()[0][kit.sid("waiting-helper")]
+        self.assertEqual((session["calls"][0]["agent"], session["calls"][0]["description"]),
+                         ("general-purpose", "build the parser slice"))
+        v = verdict.decide(session, NOW)
+        self.assertTrue(v.evidence[0]["line"].startswith("general-purpose: an open call since "), v.evidence)
+        session["calls"][0]["agent"] = None
+        self.assertEqual(verdict.helper_name(session["calls"][0]), "build the parser slice")
+        code, out, err = self.cli("status", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("toolu_", out)
+        self.assertIn("general-purpose: an open call since", out)
 
     def test_waiting_on_you_waiting3(self):
         v = self.assertVerdict("waiting-you-waiting3", "waiting on you", "WAITING 3")
@@ -179,7 +242,7 @@ class TestMoves(kit.FixtureCase):
         if mutate:
             mutate(session)
         v = verdict.decide(session, NOW)
-        moves = verdict.moves(session, v)
+        moves = verdict.moves(session, v, now=NOW)
         self.assertEqual(len(moves), 1, (label, v))
         return session, moves[0]
 
@@ -205,11 +268,42 @@ class TestMoves(kit.FixtureCase):
         self.assertNotIn("--session-id", move["paste"])
         self.assertNotIn(verdict.NOT_ON_DISK, move["text"])
 
+    def test_own_args_drop_only_a_sid_shaped_word_after_a_sid_option(self):
+        sid_ = kit.sid("stuck-respawn-stall")
+        own = verdict._own_args
+        self.assertEqual(own({"command": "claude --resume --session-id %s --model fable /loop go" % sid_}),
+                         "--model fable /loop go")
+        self.assertEqual(own({"command": "claude -r %s --model fable go" % sid_}), "--model fable go")
+        self.assertEqual(own({"command": "claude --resume --model fable go"}), "--model fable go")
+        self.assertEqual(own({"command": "claude --session-id=%s go" % sid_}), "go")
+        self.assertIsNone(own({"command": "claude --resume"}))
+
     def test_the_restart_line_falls_to_the_chains_start_model(self):
         ps_text = replace_line(without(self.ps_text, 5669), 5670, "claude --session-id %s" % kit.sid("stuck-respawn-stall"))
         session, move = self.move("stuck-respawn-stall", ps_text=ps_text)
         self.assertEqual(shlex.split(move["paste"]), self.words(session, "--model", "fable"))
         self.assertTrue(move["text"].endswith("; " + verdict.NOT_ON_DISK), move["text"])
+
+    def test_the_restart_line_never_cds_to_the_ledgers_repo_name(self):
+        def nameless(s):
+            s["repo"], s["cwd"] = None, None
+        session, move = self.move("stuck-respawn-stall", mutate=nameless)
+        self.assertEqual(verdict.last_restart(session)["repo"], "alpha")
+        self.assertIsNone(move["paste"])
+        self.assertIsNone(verdict.restart_line(session))
+        self.assertTrue(move["text"].endswith("; its repo path is unknown"), move["text"])
+
+        def named(s):
+            s["repo"], s["cwd"] = "alpha", None
+        session, move = self.move("stuck-respawn-stall", mutate=named)
+        self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("; " + verdict.NO_PATH), move["text"])
+
+        def cwd_only(s):
+            s["repo"], s["cwd"] = None, "/opt/elsewhere/alpha"
+        session, move = self.move("stuck-respawn-stall", mutate=cwd_only)
+        self.assertTrue(move["paste"].startswith("cd /opt/elsewhere/alpha && "), move["paste"])
+        self.assertNotIn(verdict.NO_PATH, move["text"])
 
     def test_the_restart_line_quotes_a_path_with_a_space(self):
         session, _move = self.move("stuck-respawn-stall")
@@ -228,7 +322,7 @@ class TestMoves(kit.FixtureCase):
 
     def test_the_cap_names_the_cause(self):
         session, move = self.move("stuck-respawn-stall")
-        self.assertEqual(verdict.cap_reached(session), (12, 12))
+        self.assertEqual(verdict.cap_reached(session, NOW), (12, 12))
         self.assertIn("its launcher reached its cap of 12 restarts in 24 h", move["text"])
         self.assertNotIn("no restart of chain", move["text"])
 
@@ -236,8 +330,56 @@ class TestMoves(kit.FixtureCase):
             for line in s["chain_lines"]:
                 line["restarts_24h"] = 3
         session, move = self.move("stuck-respawn-stall", mutate=under)
-        self.assertIsNone(verdict.cap_reached(session))
+        self.assertIsNone(verdict.cap_reached(session, NOW))
         self.assertIn("no restart of chain alpha-orchestrator; look at its launcher's terminal", move["text"])
+
+    def test_the_cap_counts_only_this_sessions_row_under_24_h(self):
+        session, _move = self.move("stuck-respawn-stall")
+        row = verdict.last_restart(session)
+        self.assertEqual(verdict.cap_reached(session, row["at"] + 24 * 3600 - 1), (12, 12))
+        self.assertIsNone(verdict.cap_reached(session, row["at"] + 24 * 3600))
+
+        def stale(s):
+            for line in s["chain_lines"]:
+                line["at"] -= 24 * 3600
+        session, move = self.move("stuck-respawn-stall", mutate=stale)
+        self.assertIsNone(verdict.cap_reached(session, NOW))
+        self.assertIn("no restart of chain alpha-orchestrator; look at its launcher's terminal", move["text"])
+
+        def other(s):
+            for line in s["chain_lines"]:
+                line["to_session"] = kit.sid("busy")
+        session, move = self.move("stuck-respawn-stall", mutate=other)
+        self.assertIsNone(verdict.cap_reached(session, NOW))
+        self.assertNotIn("reached its cap", move["text"])
+
+    def test_a_question_in_the_selector_is_a_you_line_without_paste(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+        session, move = self.move("stuck-open-call", mutate=ask)
+        self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
+        self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
+                        move["text"])
+
+    def test_a_question_in_the_selector_at_notice_is_its_you_line(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+            s["meter"] = dict(s["meter"], zone="notice", pct_context=85.0)
+        _session, move = self.move("stuck-open-call", mutate=ask)
+        self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
+        self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
+                        move["text"])
+
+    def test_a_question_under_a_later_helper_stamp_is_its_you_line(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+            s["helper_activity"] = {"at": NOW - 60, "event": "PostToolUse", "tool": "Bash"}
+        _session, move = self.move("stuck-open-call", mutate=ask)
+        self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
+        self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
+                        move["text"])
 
     def test_every_move_carries_paste(self):
         _s, waiting = self.move("waiting-you-waiting3")

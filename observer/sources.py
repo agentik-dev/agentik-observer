@@ -255,7 +255,7 @@ def session_dir(root, sid):
     """One session's state directory, every stamp as an epoch float or None.
 
     Keys: `dir`, `exists`, `readable`, `errors`, `activity`, `helper_activity`,
-    `turn_ended`, `calls` (one `{path, at}` per open helper call), `limited`,
+    `turn_ended`, `calls` (one `{path, at, agent, description}` per open helper call), `limited`,
     `respawn`, `charter_path`, `meter` (with `ts_at` and `started_at`),
     `request`, `respawn_config` (`resolved.json`'s `session.respawn`).
     """
@@ -311,8 +311,25 @@ def session_dir(root, sid):
             at = value.get("at") if isinstance(value, dict) else None
             if epoch(at) is None:
                 at = _mtime(call_path)
-            out["calls"].append({"path": call_path, "at": at})
+            agent, description = _call_names(value)
+            out["calls"].append({"path": call_path, "at": at, "agent": agent, "description": description})
     return out
+
+
+def _call_names(value):
+    """`(agent type, description)` a helper call's file carries, at its top level or under `tool_input`;
+    None for each it does not (slice 4 ruling 2f)."""
+    agent = description = None
+    top = value if isinstance(value, dict) else {}
+    for where in (top, top.get("tool_input")):
+        if not isinstance(where, dict):
+            continue
+        for key in ("subagent_type", "agent_type"):
+            if agent is None and isinstance(where.get(key), str) and where[key].strip():
+                agent = where[key].strip()
+        if description is None and isinstance(where.get("description"), str) and where["description"].strip():
+            description = where["description"].strip()
+    return agent, description
 
 
 def session_ids(root):

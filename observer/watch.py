@@ -8,7 +8,7 @@ and draws one screen (`screen`, pure): the header (the report's counts, then
 `read N · every S s · Ctrl-C stops`), YOU (each owner's move, the line to paste
 printed whole on its own line under it), SESSIONS (one line per live session,
 the stuck first, `next:` cut to the width), CHANGES (the record lines this run
-appended, newest first, at most 8) and TOOLS (one line per sighting). No model
+appended, newest first, at most 8) and TOOLS (one line per distinct sighting). No model
 and no tokens. On a TTY the screen is cleared before each draw, the block names
 bold, `stuck` red and `waiting on you` yellow; none of it under `NO_COLOR` or on
 a pipe, where a blank line separates the reads and the width is 100. Ctrl-C
@@ -40,7 +40,6 @@ from observer import cli, guard, record, report, roots, sources, verdict
 
 sleep = time.sleep
 CLEAR = "\x1b[H\x1b[2J"
-AGE = re.compile(r"\b\d+ (?:min|h)\b")
 NAME_ONLY = ("busy", "idle", "waiting on a helper")
 VANISHED = "no process and no state directory carry the sid"
 BLOCKS = ("YOU", "SESSIONS", "CHANGES", "TOOLS")
@@ -53,7 +52,6 @@ ORDER = ("stuck", "limited", "waiting on you", "idle", "waiting on a helper", "b
 ARROW = "\u2192"
 DOT = " \u00b7 "
 LETTER = re.compile(r"^\(([a-z])\) ")
-AGE_PAREN = re.compile(r" \(\d+ (?:min|h)\)")
 
 
 class ReadFailed(Exception):
@@ -61,8 +59,14 @@ class ReadFailed(Exception):
 
 
 def _same(text):
-    """A why or a what with its ages masked."""
-    return AGE.sub("N", text or "")
+    """A why or a what with the ages `verdict.age` wrote masked (`verdict.AGE_RE`), its other text kept."""
+    return verdict.AGE_RE.sub("N", text or "")
+
+
+def _unaged(why):
+    """The why without its parenthesised ages, for SESSIONS' short column; a bare age stays."""
+    return verdict.AGE_RE.sub(lambda m: "\0" if m.group(0).startswith("(") else m.group(0), why).replace(
+        " \0", "").replace("\0", "")
 
 
 def _verdict_changed(old, new):
@@ -96,9 +100,15 @@ def changes(previous, current, sessions, now):
     return out
 
 
+# `record.sightings`' meter-lag what, whose minute count grows each read while the meter stays behind:
+# one sighting however far behind (the refuter's F3).
+METER_LAG = re.compile(r"^(meter\.json )\d+( min behind activity\.json while busy)$")
+
+
 def _sighting(line):
-    """A tool line's key: its tool, its what with the ages masked, and its evidence paths."""
-    return line["tool"], _same(line["what"]), tuple(e.get("path") for e in line.get("evidence") or [])
+    """A tool line's key: its tool, its what with the ages and the meter's lag masked, and its evidence paths."""
+    what = METER_LAG.sub(r"\1N\2", line["what"] or "")
+    return line["tool"], _same(what), tuple(e.get("path") for e in line.get("evidence") or [])
 
 
 def named(name, why):
@@ -176,11 +186,15 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     def block(title):
         return _paint(title, BOLD, color)
 
-    left = "Observer %s  %d session%s%s%s" % (verdict.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s",
+    left = "Observer %s  %d session%s%s%s" % (report.clock(now), len(sessions), "" if len(sessions) == 1 else "s",
                                               DOT, DOT.join(report.phrases(sessions, verdict_by_sid)))
     right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
     gap = width - len(left) - len(right)
-    out = [left + " " * (gap if gap >= 2 else 3) + right, "", block("YOU")]
+    if gap >= 2:
+        out = [left + " " * gap + right]
+    else:  # the two sides pass the width: the right goes on the next line, right-aligned (slice 4 ruling 4b)
+        out = [left, right.rjust(width)]
+    out += ["", block("YOU")]
 
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:
@@ -201,7 +215,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                                              names[s["sid"]])):
         v = verdict_by_sid[s["sid"]]
         word, why = named(v.name, v.why)
-        why = AGE_PAREN.sub("", why)
+        why = _unaged(why)
         helper = _helper_text(s)
         if helper:
             why = "%s \u00b7 %s" % (why, helper) if why else helper
@@ -224,7 +238,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
 
     out += ["", block("TOOLS")]
     tools = meta.get("tools") or []
-    out += [verdict.cut(" " + t["what"], width) for t in tools] or [" none"]
+    out += [verdict.cut(" " + text, width) for text in report.tool_texts(tools)] or [" none"]
     return out
 
 
@@ -271,7 +285,7 @@ def tick(args, now, previous, run=None):
     record.append(appended)
     shown = dict(run, tools=sightings)
     _lead(previous)
-    for line in screen(live, verdicts, cli._moves(live, verdicts), appended, previous, now, shown, width(), color()):
+    for line in screen(live, verdicts, cli._moves(live, verdicts, now), appended, previous, now, shown, width(), color()):
         print(line)
     names = report.names(live)
     run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(live))))

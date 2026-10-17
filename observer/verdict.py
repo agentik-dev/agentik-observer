@@ -28,6 +28,9 @@ NIGHT_DONE = ("queue-empty", "count-reached", "until-reached", "owner-kill")
 NIGHT_LIMIT = "usage-limit"
 WAKE_TOOL = "ScheduleWakeup"
 HELPER_TOOLS = ("Agent", "Task")
+# The call that opens the selector for the owner: waiting on you at once (slice 4 ruling 1b).
+ASK_TOOL = "AskUserQuestion"
+SELECTOR = "a question in the selector"
 S2 = "S2"
 # The ledger tool's command the You line names for an open question (section 3.5).
 ASK = "/decisions:ask"
@@ -78,6 +81,12 @@ def age(now, epoch):
     if minutes < 120:
         return "%d min" % minutes
     return "%d h" % (minutes // 60)
+
+
+# Exactly the ages `age` writes into a why (0 to 119 min, 2 h and on): in parentheses after a time,
+# or bare after rule (c)'s `quiet`; a charter's own `5 min` is none of them (slice 4 ruling 4a).
+_AGE_MIN, _AGE_H = r"(?:1[01]\d|[1-9]?\d) min", r"(?:[2-9]|[1-9]\d+) h"
+AGE_RE = re.compile(r"\((?:%s|%s)\)|(?<=quiet )(?:%s|%s)\b" % (_AGE_MIN, _AGE_H, _AGE_MIN, _AGE_H))
 
 
 def article(word):
@@ -257,6 +266,8 @@ def rule_stuck_b(s, now, cfg):
     ended = _at(s.get("turn_ended"))
     if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
         tool = activity.get("tool", "?")
+        if tool == ASK_TOOL and selector_open(s) is not None:
+            return None
         if tool in HELPER_TOOLS:
             calls, fresh = helper_signs(s, now, cfg)
             if calls or fresh:
@@ -314,6 +325,29 @@ def rule_stuck_f(s, now, cfg):
 WAITING = re.compile(r"^WAITING (\d+)")
 
 
+def selector_open(s):
+    """The open `AskUserQuestion` call's time when it is the main session's newest stamp and no turn end
+    follows it; else None. A helper's later activity does not hide it: the question still waits on you."""
+    activity = s.get("activity") or {}
+    top = newest(main_stamps(s))
+    if activity.get("event") != "PreToolUse" or activity.get("tool") != ASK_TOOL or top is None:
+        return None
+    at, ended = activity.get("at"), _at(s.get("turn_ended"))
+    if top != ("activity.json", at) or (ended is not None and ended >= at):
+        return None
+    return at
+
+
+def rule_selector(s, now, cfg):
+    """An open `AskUserQuestion` call waits on you at once, ahead of the stuck rules: a question is in
+    the selector whatever the quiet window, the meter's zone or the RESPAWN mark say (slice 4 ruling 1b)."""
+    asked = selector_open(s)
+    if asked is None:
+        return None
+    return Verdict("waiting on you", "%s (%s)" % (SELECTOR, age(now, asked)), S2,
+                   [_stamp_ev(s, ("activity.json", asked), now)], [])
+
+
 def rule_waiting_on_you(s, now, cfg):
     charter = s.get("charter") or {}
     next_act = charter.get("next_act") or ""
@@ -358,15 +392,24 @@ def rule_idle(s, now, cfg):
                    [_stamp_ev(s, ("activity.json", _at(s["activity"])), now)], [])
 
 
+def helper_name(call):
+    """A helper by its agent type or the description from its call, else `a helper`; never the call's
+    `toolu_` file name (slice 4 ruling 2f)."""
+    return call.get("agent") or call.get("description") or "a helper"
+
+
 def rule_waiting_on_helper(s, now, cfg):
     calls, fresh_helper = helper_signs(s, now, cfg)
     if not calls and not fresh_helper:
         return None
     helper = _at(s.get("helper_activity"))
-    ev = [_ev(c["path"], "an open call since %s (%s)" % (hhmm(c["at"]), age(now, c["at"]))) for c in calls]
+    ev = [_ev(c["path"], "%s: an open call since %s (%s)" % (helper_name(c), hhmm(c["at"]), age(now, c["at"])))
+          for c in calls]
     if helper is not None:
+        stamp = s.get("helper_activity") or {}
+        # A batch event (`PostToolBatch`) writes `"tool": null`: the event names it then.
         ev.append(_stamp_ev(s, ("helper-activity.json", helper), now,
-                            "helper %s" % (s.get("helper_activity") or {}).get("tool", "?")))
+                            "helper %s" % (stamp.get("tool") or stamp.get("event") or "?")))
     n = len(s.get("calls") or [])
     why = "%d open call%s" % (n, "" if n == 1 else "s") if n else "helper activity %s" % age(now, helper)
     return Verdict("waiting on a helper", why, "", ev, [])
@@ -397,9 +440,9 @@ def rule_unknown(s, now, cfg):
     return Verdict("unknown", "no rule fired", "", ev, [])
 
 
-RULES = (rule_gone, rule_limited, rule_stuck_a, rule_stuck_b, rule_stuck_c, rule_stuck_d,
-         rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle, rule_waiting_on_helper,
-         rule_busy)
+RULES = (rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
+         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle,
+         rule_waiting_on_helper, rule_busy)
 
 
 def attributes(s, now, cfg):
@@ -449,6 +492,7 @@ def _reenter(session):
 
 
 NOT_ON_DISK = "its start line is not on disk: add the /loop line"
+NO_PATH = "its repo path is unknown"
 SID_OPTIONS = ("--session-id", "--resume", "-r")
 
 
@@ -458,9 +502,20 @@ def last_restart(session):
     return max(lines, key=lambda c: (c["at"] or 0, c["line"])) if lines else None
 
 
-def cap_reached(session):
-    """`(restarts_24h, cap)` when the chain's newest `restart` line has reached its cap, else None."""
+CAP_WINDOW = 24 * 3600
+
+
+def cap_reached(session, now):
+    """`(restarts_24h, cap)` when the chain's newest `restart` line has reached its cap, else None.
+
+    The line counts only when its `to_session` is this session and it is under 24 h old
+    at `now` (slice 4 ruling 1c): an older line, or one that started another session,
+    says nothing of this stall.
+    """
     row = last_restart(session) or {}
+    at = row.get("at")
+    if row.get("to_session") != session.get("sid") or not isinstance(at, (int, float)) or now - at >= CAP_WINDOW:
+        return None
     n, cap = row.get("restarts_24h"), row.get("cap")
     if isinstance(n, int) and isinstance(cap, int) and not isinstance(n, bool) and n >= cap:
         return n, cap
@@ -468,13 +523,17 @@ def cap_reached(session):
 
 
 def _own_args(process):
-    """The session's own claude line after its program word, its sid options dropped; None when none remain."""
+    """The session's own claude line after its program word, its sid options dropped; None when none remain.
+
+    The word after `--resume`, `-r` or `--session-id` goes with it only when it has the
+    sid's shape; any other word stays (slice 4 ruling 1e).
+    """
     words = (process.get("command") or "").split()[1:]
     out, i = [], 0
     while i < len(words):
         word = words[i]
-        if word in SID_OPTIONS and i + 1 < len(words):
-            i += 2
+        if word in SID_OPTIONS:
+            i += 2 if i + 1 < len(words) and SID.match(words[i + 1]) else 1
             continue
         if word.split("=", 1)[0] in SID_OPTIONS and "=" in word:
             i += 1
@@ -484,11 +543,26 @@ def _own_args(process):
     return " ".join(out) or None
 
 
+def repo_path(session):
+    """The path the restart line's `cd` takes: the session's repo, else its process cwd, each only when
+    path-shaped (starts with `/`); None else. The ledger's `repo` is a name, never a path (slice 4 ruling 1d)."""
+    for path in (session.get("repo"), session.get("cwd")):
+        if isinstance(path, str) and path.startswith("/"):
+            return path
+    return None
+
+
+def _no_path(session):
+    """`; its repo path is unknown` for a chain whose restart line has no path to `cd` to, else empty."""
+    return "; %s" % NO_PATH if session.get("chain") and repo_path(session) is None else ""
+
+
 def _restart(session):
-    """`(line, source)` for a chain stalled at RESPAWN (ruling 3), source 1 to 3; `(None, None)` without a chain."""
+    """`(line, source)` for a chain stalled at RESPAWN (ruling 3), source 1 to 3; `(None, None)` without a chain
+    or without a repo path."""
     chain = session.get("chain")
     row = last_restart(session) or {}
-    repo = session.get("repo") or session.get("cwd") or row.get("repo")
+    repo = repo_path(session)
     if not chain or not repo:
         return None, None
     process = session.get("process") or {}
@@ -529,11 +603,13 @@ def _move(rank, sid, repo, text, paste=None):
     return {"rank": rank, "sid": sid, "repo": repo, "text": text, "paste": paste}
 
 
-def moves(session, verdict, name=None):
+def moves(session, verdict, name=None, now=None):
     """The owner's moves for one session: `[{rank, sid, repo, text, paste}]`; empty when none is the owner's.
 
-    `paste` is the exact line to feed in, whole, or None (slice 3 ruling 2).
+    `paste` is the exact line to feed in, whole, or None (slice 3 ruling 2). `now` is the
+    look's time, which the cap's 24 h window reads (slice 4 ruling 1c); the clock without it.
     """
+    now = time.time() if now is None else now
     name = name or session.get("repo_name") or session["sid"][:8]
     v, why = verdict.name, verdict.why
     text, paste = None, None
@@ -542,7 +618,7 @@ def moves(session, verdict, name=None):
         if letter == "a":
             written = (session.get("respawn") or {}).get("written")
             paste, source = _restart(session)
-            capped = cap_reached(session)
+            capped = cap_reached(session, now)
             if capped:
                 text = "%s stalled at RESPAWN since %s: its launcher reached its cap of %d restarts in 24 h; " \
                        "restart it in its terminal" % (name, hhmm(written), capped[1])
@@ -551,6 +627,7 @@ def moves(session, verdict, name=None):
                     name, hhmm(written), session.get("chain"))
             if source == 3:
                 text += "; %s" % NOT_ON_DISK
+            text += _no_path(session)
         elif letter == "b":
             activity = session.get("activity") or {}
             tool = activity.get("tool", "?")
@@ -574,7 +651,9 @@ def moves(session, verdict, name=None):
         reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
         text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
     elif v == "waiting on you":
-        if why.startswith("WAITING"):
+        if why.startswith(SELECTOR):
+            text = "%s: %s; answer it in its terminal" % (name, why)
+        elif why.startswith("WAITING"):
             ended = _at(session.get("turn_ended"))
             text = "%s stopped at its %s (%s); %s" % (name, why.split(":")[0], hhmm(ended), _reenter(session))
             paste = loop_line(session)
@@ -583,7 +662,8 @@ def moves(session, verdict, name=None):
             text = "%s holds at RESPAWN under the STOP file %s" % (name, stop.get("path"))
             paste = stop.get("path")
         elif why.startswith("RESPAWN"):
-            text = "%s at RESPAWN and its chain stopped; restart its launcher in its terminal" % name
+            text = "%s at RESPAWN and its chain stopped; restart its launcher in its terminal%s" % (
+                name, _no_path(session))
             paste = restart_line(session)
         elif why.startswith("STOPPED"):
             text = "%s says %s" % (name, cut(why, 80))

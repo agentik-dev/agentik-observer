@@ -3,21 +3,28 @@
 `lines` gives the hand-run shape, at most twelve lines: the headline, the
 owner's moves (the You lines), one line per session, and the Tools line. One move
 per You line, the most urgent first (stuck, limited, waiting on you, an open
-question), at most four; the fifth and later fold into one line. Session lines
-fold from the least urgent: the busy ones into one line, then the idle ones, then
-those waiting on a helper; a session that is stuck, limited or waiting on you
-keeps its own line, and when those alone pass the cap the last session line ends
-`+N more in status`. Under each You line whose move has a paste, one more line
-holds it whole: two spaces and the line to feed in; the cap counts the pair as one.
+question), at most four, or every move that is stuck, limited or waiting on you
+when those are more, as many as the twelve lines leave room for (seven beside the
+fold line when the sessions pass one line); the rest fold into one line, from the
+bottom of the rank. Session lines fold from the least urgent: the busy ones into
+one line, then the idle ones, then those waiting on a helper; a session that is
+stuck, limited or waiting on you keeps its own line, and when those alone pass
+the cap the block's last line is `+N more in status`, a line of its own. Under
+each You line whose move has a paste, one more line holds it whole: two spaces
+and the line to feed in; the cap counts the pair as one.
 
 Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
 `verdict.decide`.
 """
+import re
+import time
+
 from observer import sources, verdict as verdicts
 
 CAP = 12
 YOU_MAX = 4
+YOU_CUT = 120  # the whole You line, `You: ` in it (slice 4 ruling 2h)
 PASTE_INDENT = "  "
 NOTHING_STUCK = "nothing stuck"
 SUBJECT_CUT = 80
@@ -59,10 +66,20 @@ def phrases(sessions, verdict_by_sid):
     return parts + ([] if counts.get("stuck") else [NOTHING_STUCK])
 
 
+def clock(now):
+    """`HH:MM ZONE`, the local time of `now` with its zone's mark (`06:08 PDT`), the headline's one zoned time
+    (slice 4 ruling 2a); the bare `HH:MM` when the zone has no name."""
+    try:
+        zone = time.strftime("%Z", time.localtime(now))
+    except (ValueError, OverflowError, OSError):
+        zone = ""
+    return "%s %s" % (verdicts.hhmm(now), zone) if zone else verdicts.hhmm(now)
+
+
 def headline(sessions, verdict_by_sid, now):
     parts = phrases(sessions, verdict_by_sid)
     counted = [p for p in parts if p != NOTHING_STUCK]
-    text = "Observer %s: %d session%s" % (verdicts.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s")
+    text = "Observer %s: %d session%s" % (clock(now), len(sessions), "" if len(sessions) == 1 else "s")
     if counted:
         text += "; " + ", ".join(counted)
     if NOTHING_STUCK in parts:
@@ -70,27 +87,70 @@ def headline(sessions, verdict_by_sid, now):
     return text
 
 
-def you_lines(moves, paste=False):
+def _shown(ordered, cap):
+    """How many of the ranked moves keep their own You line: four, or every move that is stuck,
+    limited or waiting on you when they are more, so none of those folds while a lower-ranked move
+    can; at most `cap` lines with the fold line. The fold takes from the bottom of the rank
+    (slice 4 ruling 2b)."""
+    urgent = sum(1 for m in ordered if m["rank"] <= verdicts.RANK["waiting on you"])
+    shown = max(YOU_MAX, urgent)
+    if shown >= len(ordered) and len(ordered) <= cap:
+        return len(ordered)
+    return max(1, min(shown, cap - 1))
+
+
+def you_lines(moves, paste=False, cap=CAP):
     """The You lines, the most urgent first; with `paste`, under each You line whose move has one,
-    its paste line: two spaces and the line to feed in, whole, never cut (slice 3 ruling 2)."""
+    its paste line: two spaces and the line to feed in, whole, never cut (slice 3 ruling 2).
+
+    `cap` is the most You lines, the fold line among them; a paste line is not counted.
+    Each You line is cut at 120 characters with `…`; its paste line stays whole."""
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:
         return ["You: nothing"]
+    shown = _shown(ordered, cap)
     out = []
-    for m in ordered[:YOU_MAX]:
-        out.append("You: %s" % m["text"])
+    for m in ordered[:shown]:
+        out.append(verdicts.cut("You: %s" % m["text"], YOU_CUT))
         if paste and m.get("paste"):
             out.append(PASTE_INDENT + m["paste"])
-    if len(ordered) > YOU_MAX:
-        out.append("You: and %d more; status --json has them" % (len(ordered) - YOU_MAX))
+    if len(ordered) > shown:
+        out.append("You: and %d more; report --json has them" % (len(ordered) - shown))  # slice 4 ruling 2g
+    return out
+
+
+SAID = re.compile(r"chain \S+|RESPAWN")
+
+
+def tool_text(what):
+    """A sighting's what as TOOLS prints it: what its head (before the first `: `) says, `chain X` or
+    `RESPAWN`, is not said again after it (slice 4 ruling 2d); the record keeps the what whole."""
+    head, sep, tail = (what or "").partition(": ")
+    if not sep:
+        return what or ""
+    for said in sorted(set(SAID.findall(head))):
+        tail = re.sub(r"(?:\s+of)?\s*\b%s\b" % re.escape(said), "", tail)
+    tail = re.sub(r"\s+,", ",", tail).strip(" ,;")
+    return "%s: %s" % (head, tail) if tail else head
+
+
+def tool_texts(tools):
+    """One text per distinct tool and what, in the sightings' order."""
+    out, seen = [], set()
+    for t in tools or []:
+        text = tool_text(t.get("what"))
+        if (t.get("tool"), text) not in seen:
+            seen.add((t.get("tool"), text))
+            out.append(text)
     return out
 
 
 def tools_line(tools):
-    if not tools:
+    texts = tool_texts(tools)
+    if not texts:
         return "Tools: none"
-    more = "; findings has them" if len(tools) > 1 else ""
-    return "Tools: %d sighting%s: %s%s" % (len(tools), "" if len(tools) == 1 else "s", tools[0]["what"], more)
+    more = "; findings has them" if len(texts) > 1 else ""
+    return "Tools: %d sighting%s: %s%s" % (len(texts), "" if len(texts) == 1 else "s", texts[0], more)
 
 
 def night_text(night):
@@ -152,10 +212,10 @@ def session_lines(sessions, verdict_by_sid, now, budget):
         folded.insert(0, ("%s: %s" % (group, ", ".join(label[s["sid"]] for s in members)), len(members)))
     out = [(session_text(s, verdict_by_sid[s["sid"]], now, label[s["sid"]]), 1) for s in own] + folded
     if len(out) > budget:
-        hidden = sum(n for _text, n in out[budget:])
-        kept = out[:budget]
-        kept[-1] = ("%s +%d more in status" % (kept[-1][0], hidden), kept[-1][1])
-        out = kept
+        # `+N more in status` takes the block's last line of its own (slice 4 ruling 2c)
+        keep = max(budget - 1, 0)
+        hidden = sum(n for _text, n in out[keep:])
+        out = out[:keep] + [("+%d more in status" % hidden, hidden)]
     return [text for text, _n in out]
 
 
@@ -164,8 +224,11 @@ def lines(sessions, verdict_by_sid, moves, since, now, tools=()):
 
     `sessions` are the live ones; `since` the look's start.
     """
-    you = you_lines(moves, paste=True)
-    budget = CAP - 2 - len(you_lines(moves))  # a You line and its paste line count as one
+    cap = CAP - 3  # the headline, one session line and the Tools line keep their place
+    if len(session_lines(sessions, verdict_by_sid, now, 2)) > 1:
+        cap -= 1  # the sessions pass one line: `+N more in status` keeps its own under the first (ruling 2c)
+    you = you_lines(moves, paste=True, cap=cap)
+    budget = CAP - 2 - len(you_lines(moves, cap=cap))  # a You line and its paste line count as one
     return ([headline(sessions, verdict_by_sid, now)] + you
             + session_lines(sessions, verdict_by_sid, now, budget) + [tools_line(tools)])
 
@@ -212,23 +275,34 @@ def model_short(model):
     return model[len("claude-"):] if model.startswith("claude-") else model
 
 
+# A whole sid inside a text; the table prints its first 8, as its sid column does (slice 4 ruling 2e).
+WHOLE_SID = re.compile(r"\b([0-9a-fA-F]{8})-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+
+
 def _evidence_text(v):
     if not v.evidence:
         return ""
     first = v.evidence[0]
-    base = (first.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
-    return "%s: %s" % (base, first["line"]) if base else first["line"]
+    parts = (first.get("path") or "").rstrip("/").rsplit("/", 2)
+    # a helper's call file is named by its call id; its line names the helper (slice 4 ruling 2f)
+    base = "" if len(parts) > 1 and parts[-2] == "calls" else parts[-1]
+    text = "%s: %s" % (base, first["line"]) if base else first["line"]
+    return WHOLE_SID.sub(r"\1", text)
 
 
 def table(sessions, verdict_by_sid, now, agents_present):
-    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers under their seat."""
+    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers under their seat.
+
+    The evidence column is cut at the verdict's width (`verdict.WHY_CUT`) with `…`, as the verdict
+    column is; `status --json` keeps the whole text."""
     rows = [("sid", "repo", "model", "zone", "verdict", "evidence")]
     extra = {}
     for s in sessions:
         v = verdict_by_sid[s["sid"]]
         head = verdicts.label(v) + (" (%s)" % ", ".join(v.attributes) if v.attributes else "")
         rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
-                     (s.get("meter") or {}).get("zone") or "-", head, _evidence_text(v)))
+                     (s.get("meter") or {}).get("zone") or "-", head,
+                     verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
         helpers = []
         for h in s.get("helpers") or []:
             at = sources.parse_iso(h.get("last_tool_at"))

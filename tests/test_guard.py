@@ -184,6 +184,14 @@ class TestRun(unittest.TestCase):
         ["git"],
         ["agentik-agents", "fanout"],
         ["agentik-agents"],
+        ["agentik-agents", "status"],
+        ["agentik-agents", "status", "--json", "--since", "30m"],
+        ["agentik-agents", "status", "--json", "--since", "30", "--all"],
+        ["agentik-agents", "status", "--since", "30", "--json"],
+        ["ps"],
+        ["ps", "-axo", "pid,command"],
+        ["ps", "-axo", "pid,ppid,etime,command", "-p", "1"],
+        ["ps", "pid,ppid,etime,command", "-axo"],
         ["tmux", "ls"],
         ["kill", "-9", "1"],
         ["/bin/ps"],
@@ -204,11 +212,23 @@ class TestRun(unittest.TestCase):
                      ["git", "-C", "repo", "worktree", "list", "--porcelain"],
                      ["git", "-C", "repo", "rev-parse", "--show-toplevel"],
                      ["git", "log", "-n", "5", "-3", "main"],
-                     ["agentik-agents", "status", "--json", "--since", "30m"]):
+                     ["agentik-agents", "status", "--json", "--since", "30"]):
             self.assertEqual(guard.check(argv), argv)
 
+    def test_the_table_holds_exactly_the_forms_sources_runs(self):
+        self.assertEqual(sorted(guard.ALLOWED_ARGV), ["agentik-agents", "ps"])
+        self.assertEqual(guard.ALLOWED_ARGV["ps"], [readers.PS_ARGV])
+        agents = [readers.AGENTS, "status", "--json", "--since", guard.MINUTES]
+        self.assertEqual(guard.ALLOWED_ARGV["agentik-agents"], [agents])
+        for minutes in ("0", "30", "1440"):
+            argv = [readers.AGENTS, "status", "--json", "--since", minutes]
+            self.assertEqual(guard.check(argv), argv)
+        for bad in ("", "-5", "3.5", "\u0663"):
+            with self.assertRaises(guard.GuardError, msg=repr(bad)):
+                guard.check([readers.AGENTS, "status", "--json", "--since", bad])
+
     def test_runs_ps_for_real(self):
-        result = guard.run(["ps", "-axo", "pid,command"])
+        result = guard.run(["ps", "-axo", "pid,ppid,etime,command"])
         self.assertEqual(result.code, 0, result.err)
         self.assertIn("PID", result.out.splitlines()[0])
 
@@ -251,7 +271,7 @@ class TestRun(unittest.TestCase):
 
     def test_a_missing_program_is_127(self):
         with mock.patch.dict(os.environ, {"PATH": tempfile.gettempdir()}):
-            result = guard.run(["agentik-agents", "status"])
+            result = guard.run(["agentik-agents", "status", "--json", "--since", "30"])
         self.assertEqual(result.code, 127)
 
 

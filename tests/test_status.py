@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 
+from observer import verdict
 from tests import kit
 
 
@@ -47,6 +48,32 @@ class TestStatus(kit.FixtureCase):
         seat = next(i for i, line in enumerate(lines) if line.startswith(kit.sid("waiting-helper")[:8]))
         self.assertTrue(lines[seat + 1].startswith("  helper "))
         self.assertIn("13 live of 15 known", lines[-1])
+
+    def test_the_evidence_column_cuts_sids_to_8(self):
+        code, out, err = self.cli("status", "--all", *self.hooks())
+        self.assertEqual(code, 0, err)
+        gone = next(line for line in out.splitlines() if line.startswith(kit.sid("gone")[:8]))
+        self.assertIn("a row for %s ended" % kit.sid("gone")[:8], gone)
+        self.assertNotIn(kit.sid("gone"), gone)
+        for sid in (s["sid"] for s in kit.MAP["sessions"].values()):
+            self.assertNotIn(sid, out)
+        facts = self.status_json("--all")
+        rows = {row["sid"]: row for row in facts["sessions"]}
+        self.assertIn(kit.sid("gone"), rows[kit.sid("gone")]["evidence"][0]["line"])
+
+    def test_the_evidence_column_is_cut_as_the_verdict_column_is(self):
+        code, out, err = self.cli("status", *self.hooks())
+        self.assertEqual(code, 0, err)
+        header = out.splitlines()[0]
+        at = header.index("evidence")
+        row = next(line for line in out.splitlines() if line.startswith(kit.sid("waiting-you-waiting3")[:8]))
+        evidence = row[at:]
+        self.assertEqual(len(evidence), verdict.WHY_CUT, evidence)
+        self.assertTrue(evidence.endswith("…"), evidence)
+        rows = {r["sid"]: r for r in self.status_json()["sessions"]}
+        whole = rows[kit.sid("waiting-you-waiting3")]
+        self.assertEqual(whole["evidence"][0]["line"], whole["charter"]["next_act"])
+        self.assertGreater(len(whole["evidence"][0]["line"]), verdict.WHY_CUT)
 
     def test_status_writes_nothing(self):
         self.cli("status", *self.hooks())

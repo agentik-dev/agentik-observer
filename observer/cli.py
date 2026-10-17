@@ -300,18 +300,18 @@ def look(args, now):
     return sessions, verdicts, meta
 
 
-def _moves(live, verdicts):
+def _moves(live, verdicts, now=None):
     names = report.names(live)
     out = []
     for s in live:
-        out.extend(verdict.moves(s, verdicts[s["sid"]], names[s["sid"]]))
+        out.extend(verdict.moves(s, verdicts[s["sid"]], names[s["sid"]], now))
     return out + verdict.question_moves(live)
 
 
 def footer(live, sessions, now, meta):
     """`status`'s last line, which `watch` prints under each table too."""
     return "status: %d live of %d known at %s; %d claude process%s without a sid" % (
-        len(live), len(sessions), verdict.hhmm(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es")
+        len(live), len(sessions), report.clock(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es")
 
 
 def status(args):
@@ -329,7 +329,7 @@ def status(args):
     if args.json:
         out = {"now": sources.iso(now), "sessions": [report.session_json(s, verdicts[s["sid"]], now) for s in shown],
                "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
-                         for m in sorted(_moves(live, verdicts), key=lambda m: m["rank"])],
+                         for m in sorted(_moves(live, verdicts, now), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
                "known": len(sessions), "anonymous_claudes": meta["anonymous"], "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))
@@ -364,7 +364,7 @@ def report_verb(args):
                 logs[key] = sources.git_log_since(s["repo"], s["since"])
             s["commits"] = logs[key]
     since = override if override is not None else last.get("at")
-    moves = _moves(live, verdicts)
+    moves = _moves(live, verdicts, now)
     tools = record.sightings(live, verdicts, now)
     if args.json:
         print(json.dumps(report.render_json(live, verdicts, moves, since, now, tools), indent=2, sort_keys=True))

@@ -15,7 +15,7 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.3.0` all five work.
+In version `0.4.0` all five work.
 
 | verb | what it does | writes |
 |---|---|---|
@@ -31,6 +31,7 @@ In version `0.3.0` all five work.
 Each session gets one verdict, the first rule that fires winning, in this order: `gone`, `limited: <error>`, `stuck: <why>` (rules a to f), `waiting on you: <what>`, `idle`, `waiting on a helper`, `busy`, `unknown: <evidence>`.
 Each verdict carries its evidence: the file or field, and its age.
 A sitting past 80% that still acts and a dirty tree are attributes on its line; an open question in a repo's `OPEN-QUESTIONS.md` is a move on the You line, not a verdict.
+A session whose newest stamp is an open `AskUserQuestion` call reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; its You line says to answer it in its terminal, with no paste line.
 
 ## Does it work?
 
@@ -39,20 +40,25 @@ The first three slices do: the sources, the verdicts, `status`, `report`, the cu
 
 ```
 $ agentik observer report --peek
-Observer 12:00: 13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 waits on a helper, 1 idle, 3 busy
+Observer 12:00 UTC: 13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 waits on a helper, 1 idle, 3 busy
 You: alpha/62a565e4 has a Bash call open since 11:10; answer its prompt or end the command in its terminal
 You: alpha/7c140b88: its wake did not come; re-enter its loop in its terminal
 ...
 alpha/62a565e4: stuck: (b) a Bash call open since 11:10 (49 min); last commit: act 3, the importer's dry run over the sample set; 3 done; night 2026-10-16-1 running (r1 green, r2 running at turn 12)
 ...
-Tools: 1 sighting: chain alpha-orchestrator stalled at RESPAWN: RESPAWN written 11:20 (39 min), no restart of chain alpha-orchestrator
+Tools: 1 sighting: chain alpha-orchestrator stalled at RESPAWN: written 11:20 (39 min), no restart
 ```
+
+The headline's time carries its zone once (`Observer 12:00 UTC`), as `watch`'s header and `status`'s last line do; every other time is local.
+Four moves keep their own You line, or every move that is stuck, limited or waiting on you when those are more, as many as the twelve lines leave room for (seven beside the fold line when the sessions pass one line); the rest fold into the fold line `You: and N more; report --json has them`, from the bottom of the rank, since `report --json` holds each move with its paste.
+Each You line is cut at 120 characters with `…`; its paste line stays whole, and `+N more in status` is a line of its own.
 
 `watch` over the same fixtures, abridged:
 
 ```
 $ agentik observer watch
-Observer 12:00  13 sessions · 4 stuck · 1 limited · 3 wait on you · 1 waits on a helper · 1 idle · 3 busy   read 1 · every 60 s · Ctrl-C stops
+Observer 12:00 UTC  13 sessions · 4 stuck · 1 limited · 3 wait on you · 1 waits on a helper · 1 idle · 3 busy
+                                                                  read 1 · every 60 s · Ctrl-C stops
 
 YOU
  alpha/62a565e4   has a Bash call open since 11:10; answer its prompt or end the command in its ter…
@@ -72,19 +78,20 @@ CHANGES
  baseline at 12:00: 13 sessions
 
 TOOLS
- chain alpha-orchestrator stalled at RESPAWN: RESPAWN written 11:20 (39 min), no restart of chain a…
+ chain alpha-orchestrator stalled at RESPAWN: written 11:20 (39 min), no restart
 ```
 
+When the header's two parts pass the width, as here on a pipe's 100 columns, `read N · every S s · Ctrl-C stops` goes on the next line, right-aligned; TOOLS prints one line per distinct sighting.
 On a TTY the screen is cleared and redrawn, the block names bold, `stuck` red and `waiting on you` yellow; under `NO_COLOR`, or on a pipe, there are no escapes and a blank line parts the reads.
 Every line under a YOU move is its paste line: the exact line to feed in, printed whole and never cut; the `next:` text is cut to the terminal's width (100 on a pipe).
 Its first read records the baseline, as `report` does; each later read records only what changed: a verdict, a session gone, a new tool sighting. CHANGES shows this run's lines, newest first, at most eight; `watch` never reads the record.
-A `busy`, `idle` or `waiting on a helper` session is recorded when its verdict's name changes; any other when its name or its why does, the ages masked, so the clock alone records nothing.
+A `busy`, `idle` or `waiting on a helper` session is recorded when its verdict's name changes; any other when its name or its why does, with the ages the verdict wrote masked (`verdict.AGE_RE`), so the clock alone records nothing while a charter's own `5 min` turned `50 min` does.
 It costs no tokens and never moves `report`'s cursor.
 `doctor` on a machine with the session plugin's state:
 
 ```
 $ agentik observer doctor
-agentik-observer 0.3.0
+agentik-observer 0.4.0
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -210,7 +217,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.3.0`, slice 3: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line.
+Status: version `0.4.0`, slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
 
 | surface | state |
 |---|---|
