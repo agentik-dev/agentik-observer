@@ -220,6 +220,11 @@ def append(path, text):
     `make_dir`), so every write lands after whatever another writer added; it is
     never read, truncated or replaced. The text goes in one write, looping on a
     short one, then the file is fsynced. Returns the resolved path.
+
+    It opens the path `_inside` resolved, with `O_NOFOLLOW`, which refuses a
+    symlink at the last path component only: the folders above it were
+    resolved at the time of the check, and a writer of the same user who swaps
+    one for a symlink between the check and the open can still lead it out.
     """
     if not isinstance(text, str):
         raise TypeError("append takes text")
