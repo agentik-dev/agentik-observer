@@ -15,7 +15,7 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.3.0` all five work.
+In version `0.4.0` all five work.
 
 | verb | what it does | writes |
 |---|---|---|
@@ -91,7 +91,7 @@ It costs no tokens and never moves `report`'s cursor.
 
 ```
 $ agentik observer doctor
-agentik-observer 0.3.0
+agentik-observer 0.4.0
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -217,7 +217,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.3.0`, slice 3: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line.
+Status: version `0.4.0`, slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
 
 | surface | state |
 |---|---|
