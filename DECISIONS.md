@@ -1,6 +1,6 @@
 ---
 status: current
-updated: 2026-10-16
+updated: 2026-10-17
 ---
 # agentik-observer: what is settled
 
@@ -16,7 +16,9 @@ This file holds the decisions about agentik-observer. The suite's shared convent
 
 ### The shape
 
-4. **What the observer is at rest.** Between the owner's looks the observer runs as `agentik observer watch`, a foreground process in a terminal or tmux window of the owner's: it redraws `status` every N seconds and appends to the record when a verdict changes, and a report is on demand through `/observer:report`. No model turn, no daemon, nothing installed in a session. A band above every session's prompt and a scheduled job stay r2 candidates in NICE_TO_HAVE.md; a Claude loop session is ruled out. (2026-10-16; the owner's answer to decision 4, the owner's word, given in the observer session on 2026-10-16 at 20:04 through the selector and recorded in history/sittings/2026-10-16-3-observer.md)
+4. **What the observer is at rest.** Between the owner's looks the observer runs as `agentik observer watch`, a foreground process in a terminal or tmux window of the owner's: it redraws `status` every N seconds and appends to the record when a verdict changes, and a report is on demand through `/observer:report`. No model turn, no daemon, nothing installed in a session. A band above every session's prompt and a scheduled job stay r2 candidates in NICE_TO_HAVE.md; a Claude loop session is ruled out. (2026-10-16; the owner's answer to decision 4, the owner's word, given in the observer session on 2026-10-16 at 20:04 through the selector and recorded in history/sittings/2026-10-16-3-observer.md; amended 2026-10-17, the owner's word, by entry 5: the screen replaces the `status` table)
+
+5. **The watch window is a live screen.** `agentik observer watch` draws a screen and redraws it every 60 seconds: a headline, then YOU, each move with the exact line to paste printed whole on its own line (the restart line for a chain stalled at RESPAWN, the `/loop` line for a stopped loop, a STOP file's path, the relay's resume line for a stopped night, `/decisions:ask` for an open question), SESSIONS with the stuck first, CHANGES with this run's verdict changes, and TOOLS. It stays read-only with no model turn; the record stays the log and `report` the twelve-line read, which gains the paste line under each You line. This amends entry 4's "redraws `status`": the screen replaces the table. (2026-10-17; the owner's word, given in the observer session on 2026-10-17 at 04:12, "can we make the output more live so it doesn't just look like a log. It should carry information I should be aware of like stalled sessions, lines to feed in, ways to restart", and at 04:15 through the selector, the dashboard chosen over the report redrawn and the status table with a moves block; recorded in history/sittings/2026-10-16-6-observer.md and design/packets/slice-3.md)
 
 ## Proposed
 
