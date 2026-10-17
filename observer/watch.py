@@ -184,7 +184,11 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                                               DOT, DOT.join(report.phrases(sessions, verdict_by_sid)))
     right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
     gap = width - len(left) - len(right)
-    out = [left + " " * (gap if gap >= 2 else 3) + right, "", block("YOU")]
+    if gap >= 2:
+        out = [left + " " * gap + right]
+    else:  # the two sides pass the width: the right goes on the next line, right-aligned (slice 4 ruling 4b)
+        out = [left, right.rjust(width)]
+    out += ["", block("YOU")]
 
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:

@@ -25,6 +25,11 @@ def screens(out):
     return [("" if n == 0 else "Observer ") + part for n, part in enumerate(out.split("\n\nObserver "))]
 
 
+def header(screen):
+    """A screen's header, its one or two lines joined by a space (slice 4 ruling 4b)."""
+    return " ".join(screen.split("\n\n", 1)[0].split("\n"))
+
+
 def block(screen, title):
     """The lines of one block of a screen, its title excluded."""
     lines = screen.splitlines()
@@ -69,7 +74,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(len(reads), 3)
         for n, screen in enumerate(reads):
             self.assertTrue(screen.startswith("Observer %s UTC  13 sessions" % verdict.hhmm(kit.NOW + 60 * n)), screen)
-            self.assertIn("read %d \u00b7 every 60 s \u00b7 Ctrl-C stops" % (n + 1), screen.splitlines()[0])
+            self.assertIn("read %d \u00b7 every 60 s \u00b7 Ctrl-C stops" % (n + 1), header(screen))
 
     def test_the_first_read_is_the_baseline(self):
         code, out, err, calls = self.watch(ticks=1)
@@ -182,8 +187,8 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
         first, second = screens(out)
-        self.assertIn("read 1 \u00b7", first.splitlines()[0])
-        self.assertIn("read 2 \u00b7", second.splitlines()[0])
+        self.assertIn("read 1 \u00b7", header(first))
+        self.assertIn("read 2 \u00b7", header(second))
 
     def test_a_failed_read_mid_run_continues(self):
         away = self.session_root + ".away"
@@ -199,7 +204,7 @@ class TestWatch(kit.FixtureCase):
                                             "next in 60 s" % self.session_root])
         self.assertNotIn("read 2 \u00b7", out)
         self.assertEqual(len(screens(out)), 2)
-        self.assertIn("read 3 \u00b7 every 60 s", screens(out)[1].splitlines()[0])
+        self.assertIn("read 3 \u00b7 every 60 s", header(screens(out)[1]))
         self.assertEqual(block(screens(out)[1], "CHANGES"), [" baseline at 12:00: 13 sessions"])
         self.assertEqual(len(self.lines()), 14)
 
@@ -214,7 +219,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(len(calls), 2)
         self.assertTrue(screens(out)[-1].startswith("Observer 12:02 "), out[-300:])
-        self.assertIn("read 3 \u00b7", screens(out)[-1].splitlines()[0])
+        self.assertIn("read 3 \u00b7", header(screens(out)[-1]))
         self.assertNotIn("Traceback", out + err)
         tools = [line for line in self.lines()[14:] if line["kind"] == "tool"]
         self.assertEqual([(t["what"], t["evidence"][0]["path"]) for t in tools],
@@ -236,7 +241,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(err.splitlines(), ["watch: read 2 failed: ValueError: year must be in 1..9999; next in 60 s"])
         self.assertTrue(screens(out)[-1].startswith("Observer 12:02 "), out[-300:])
-        self.assertIn("read 3 \u00b7", screens(out)[-1].splitlines()[0])
+        self.assertIn("read 3 \u00b7", header(screens(out)[-1]))
 
     def test_a_first_read_that_fails_exits_2(self):
         os.rename(self.session_root, self.session_root + ".away")
@@ -253,7 +258,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
         self.assertTrue(lines[0].startswith("Observer 12:00 UTC  13 sessions \u00b7 4 stuck \u00b7 1 limited"), lines[0])
-        self.assertTrue(lines[0].endswith("read 1 \u00b7 every 60 s \u00b7 Ctrl-C stops"), lines[0])
+        self.assertEqual(lines[1], "read 1 \u00b7 every 60 s \u00b7 Ctrl-C stops".rjust(watch.WIDTH))
         self.assertEqual([line for line in lines if line in watch.BLOCKS], list(watch.BLOCKS))
         rows = block(out, "SESSIONS")
         self.assertEqual(len(rows), 13)
@@ -359,6 +364,21 @@ class TestScreen(unittest.TestCase):
                          ["delta busy 80% activity 2 min next: Act 2, the next step",
                           "gamma busy activity 1 min next: Act 1, the next step"])
         self.assertEqual(out[-5:], ["CHANGES", " baseline at %s: 2 sessions" % at, "", "TOOLS", " none"])
+
+    def test_the_header_folds_its_right_part_only_when_the_two_pass_the_width(self):
+        sessions = [{"sid": "%08d-0000-4000-8000-000000000000" % n, "repo_name": "repo%d" % n, "helpers": []}
+                    for n in range(3)]
+        verdicts = {s["sid"]: verdict.Verdict(name, "", "", [], [])
+                    for s, name in zip(sessions, ("stuck", "waiting on a helper", "idle"))}
+        meta = {"reads": 12, "every": 60, "tools": [], "earlier": []}
+        wide = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 160, False)
+        self.assertEqual(len(wide[0]), 160)
+        self.assertTrue(wide[0].endswith("read 12 \u00b7 every 60 s \u00b7 Ctrl-C stops"), wide[0])
+        self.assertEqual(wide[1], "")
+        narrow = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 80, False)
+        left = wide[0].split("  read 12")[0].rstrip()
+        self.assertEqual(narrow[:2], [left, "read 12 \u00b7 every 60 s \u00b7 Ctrl-C stops".rjust(80)])
+        self.assertEqual(narrow[2:], wide[1:])  # no other line changes
 
     def test_tools_prints_one_line_per_distinct_tool_and_what(self):
         stall = {"kind": "tool", "tool": "agentik-session", "what": "chain gamma stalled at RESPAWN: "
