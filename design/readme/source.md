@@ -32,7 +32,7 @@ Each session gets one verdict, the first rule that fires winning, in this order:
 Each verdict carries its evidence: the file or field, and its age.
 A sitting past 80% that still acts and a dirty tree are attributes on its line; an open question in a repo's `OPEN-QUESTIONS.md` is a move on the You line, not a verdict.
 The band is one line above every session's prompt, `Observer: 13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 open question; first: alpha/62a565e4`, drawn from `headline.json`, which `watch` writes after each read and `report` on every run (`status` writes nothing).
-Past 120 s it carries its age, `Observer (2 min ago): ...`; past the file's `fresh_s` (`watch`: max(180, 3 x `--every`); `report`: 300) it reads `Observer (47 min ago): stale; is watch running?`; past 24 h, or with no file, it draws nothing; a file it cannot read draws `Observer: headline.json unreadable`.
+Past 120 s it carries its age, `Observer (2 min ago): ...`; past the file's `fresh_s` (`watch`: max(180, 3 x `--every`); `report`: 300, or the `fresh_s` on disk while that file is fresh, whoever wrote it) it reads `Observer (47 min ago): stale; is watch running?`; past 24 h, or with no file, it draws nothing; a file it cannot read draws `Observer: headline.json unreadable`.
 A session whose newest stamp is an open `AskUserQuestion` call reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; its You line says to answer it in its terminal, with no paste line.
 
 ## Does it work?

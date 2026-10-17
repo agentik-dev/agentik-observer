@@ -79,6 +79,7 @@ A session never runs the report on a loop of its own. Continuous watching is
 no tokens. Run `status` or `report` once, when asked, and relay the output
 verbatim.
 
-The band above the prompt reads `headline.json`, which the owner's `watch` and
-`report` write. `stale; is watch running?` there means the owner's watch is off: a
-session never starts `watch` to clear it, and never writes the file.
+The band above the prompt reads `headline.json`, which `watch` and `report` write;
+`/observer:report` runs `report`, so it writes the file too. The band's
+`stale; is watch running?` means the owner's watch is off: a session never starts
+`watch` to clear it, and never writes the file by hand.

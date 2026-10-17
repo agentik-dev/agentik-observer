@@ -183,5 +183,25 @@ class TestOneWrite(unittest.TestCase):
         self.assertEqual(opened, [], "headline.py opens no file to write")
 
 
+
+class TestTheDocsSayTheRule(unittest.TestCase):
+    """slice-5 review F4 and its fourth observation: the docs say what report and the skill do."""
+
+    def read(self, *parts):
+        with open(os.path.join(kit.ROOT, *parts), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_readme_names_the_kept_fresh_s(self):
+        rule = "`report`: 300, or the `fresh_s` on disk while that file is fresh, whoever wrote it"
+        for parts in (("README.md",), ("design", "readme", "source.md")):
+            with self.subTest(doc=parts[-1]):
+                self.assertIn(rule, self.read(*parts))
+
+    def test_the_skill_says_report_writes_it_and_a_session_never_by_hand(self):
+        skill = " ".join(self.read("plugin", "skills", "observer", "SKILL.md").split())
+        self.assertIn("`/observer:report` runs `report`, so it writes the file too", skill)
+        self.assertIn("never writes the file by hand", skill)
+
+
 if __name__ == "__main__":
     unittest.main()
