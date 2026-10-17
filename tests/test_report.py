@@ -49,13 +49,13 @@ class TestReportCLI(kit.FixtureCase):
                 time.tzset()
 
     def test_the_fold_line_points_at_report_json_which_holds_the_paste(self):
-        moves = [{"rank": 3, "sid": None, "repo": "r%d" % n, "text": "question %d" % n, "paste": "/decisions:ask"}
+        moves = [{"rank": 3, "sid": None, "repo": "r%d" % n, "text": "question %d" % n, "paste": verdict.ASK}
                  for n in range(6)]
         you = report.you_lines(moves, paste=True)
         self.assertEqual(you[-1], "You: and 2 more; report --json has them")
         facts = report.render_json([], {}, moves, None, NOW)
         self.assertEqual(len(facts["you"]), 6)
-        self.assertTrue(all(m["paste"] == "/decisions:ask" for m in facts["you"]))
+        self.assertTrue(all(m["paste"] == verdict.ASK for m in facts["you"]))
 
     def test_the_whole_you_line_is_cut_at_120_the_paste_whole(self):
         sessions, _meta = self.gather()
