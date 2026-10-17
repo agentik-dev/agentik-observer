@@ -3,5 +3,4 @@
 Findings that block nothing.
 
 - S4, r2: a band above every session's prompt, one line ("3 sessions; 1 waits on you"), as a Mod in the observer plugin; the design of record (observer-r1 §3.7) leaves it out of r1 so that installing the observer changes nothing in a session.
-- S4, slice-1 review F3: a hand run (no transcript tail placed) reads 13 live, not 14, and the RESPAWN-under-STOP fixture reads busy, its charter under the unmapped fixture prefix; the kit's mapped run is right, so map the prefix or say so in the fixtures README.
-- S4, slice-1 review F4: fold into §3.3 the readings the design does not name: `rule_gone` skips a ledger row older than the live process's start, `rule_busy` counts only a `running` row, the pacing's waiting count is unread, and an unreadable state dir reads unknown before `gone`.
+- S4, slice 4 builder: `design/observer-r1.md` §3.5 still reads "at most four" and `You: and N more; status --json has them`, where slice 4 rulings 2b and 2g keep every stuck, limited or waiting move and point the fold line at `report --json`; its may-touch held the design to one note under §3.3, so fold the two into §3.5.

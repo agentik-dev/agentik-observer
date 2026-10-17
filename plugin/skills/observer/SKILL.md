@@ -29,8 +29,9 @@ file or field, and its age):
   quiet window, (c) past its checkpoint with no stamp, (d) a wake that did not
   come, (e) its repo's night stopped on a failure, or (f) a night running with
   its pid gone.
-- `waiting on you: <what>`: the owner's move: a third WAITING, a RESPAWN under a
-  STOP file or a stopped chain, STOPPED, or no loop armed.
+- `waiting on you: <what>`: the owner's move: a question open in the selector
+  (an `AskUserQuestion` call, at once), a third WAITING, a RESPAWN under a STOP
+  file or a stopped chain, STOPPED, or no loop armed.
 - `idle`: it scheduled its wake and the wake is still due.
 - `waiting on a helper`: a helper's call is open within the quiet window (30 min).
 - `busy`: the main thread stamped within the quiet window, or its night runs a row.
@@ -45,7 +46,7 @@ owner typing; the observer says so rather than "stopped".
 At most twelve lines, the owner's moves first:
 
 ```
-Observer 14:05: 3 sessions; 2 busy, 1 waits on you; nothing stuck
+Observer 14:05 PDT: 3 sessions; 2 busy, 1 waits on you; nothing stuck
 You: beacon stopped at its third WAITING (13:57); re-enter its loop in its terminal: /loop ...
   /loop Continue from the Next act of the newest history/sittings/*-beacon.md charter.
 alpha: busy; 4 commits since 11:00 (newest: act 5, the drain handle); night running
@@ -53,12 +54,16 @@ beacon: waiting on you; 2 commits since 11:00; Next act WAITING 3: the served pl
 Tools: none
 ```
 
-1. The headline: the time, the count, the verdicts in brief.
+1. The headline: the time with its zone mark, once (`14:05 PDT`), the count, the
+   verdicts in brief.
 2. The You line: the session and the exact move, or "nothing". Under it, when the
    move has one, the paste line: two spaces and the exact line to feed in, whole,
    never cut (the restart line for a chain stalled at RESPAWN, the `/loop` line, a
    STOP file's path, the relay's resume line, the ask command for an open
-   question). The cap counts the pair as one line.
+   question). The cap counts the pair as one line. A question in the selector
+   says to answer it in its terminal, with no paste line. Four moves keep their
+   own line, or every stuck, limited or waiting move when those are more; the
+   rest fold into the fold line `You: and N more; report --json has them`.
 3. One line per session: its verdict, the commits since the last look, its night.
 4. The Tools line: the defects seen in the tools it reads.
 
