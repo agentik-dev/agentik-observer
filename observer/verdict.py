@@ -24,6 +24,7 @@ NOTICE = ("notice", "wind-down", "reserve", "exhausted")
 NIGHT_DONE = ("queue-empty", "count-reached", "until-reached", "owner-kill")
 NIGHT_LIMIT = "usage-limit"
 WAKE_TOOL = "ScheduleWakeup"
+HELPER_TOOLS = ("Agent", "Task")
 S2 = "S2"
 # The ledger tool's command the You line names for an open question (section 3.5).
 ASK = "/decisions:ask"
@@ -74,6 +75,21 @@ def age(now, epoch):
     if minutes < 120:
         return "%d min" % minutes
     return "%d h" % (minutes // 60)
+
+
+def article(word):
+    """`an` before a word that starts with a vowel letter, else `a`."""
+    first = str(word)[:1].lower()
+    return "an" if first and first in "aeiou" else "a"
+
+
+def helper_signs(s, now, cfg):
+    """The helper signs within the quiet window: the fresh calls, and whether helper activity is fresh
+    (newer than activity). Rule (b) and waiting on a helper both read it."""
+    calls = [c for c in s.get("calls") or [] if c.get("at") is not None and now - c["at"] <= cfg["quiet"]]
+    helper, activity = _at(s.get("helper_activity")), _at(s.get("activity"))
+    fresh = helper is not None and now - helper <= cfg["quiet"] and (activity is None or helper > activity)
+    return calls, fresh
 
 
 def _at(stamp):
@@ -228,7 +244,8 @@ def rule_stuck_a(s, now, cfg):
 
 
 def rule_stuck_b(s, now, cfg):
-    """A PreToolUse newer than the meter by more than 1 s, no turn end since, past the quiet window."""
+    """A PreToolUse newer than the meter by more than 1 s, no turn end since, past the quiet window;
+    an Agent or Task call yields to a fresh helper sign (waiting on a helper)."""
     activity = s.get("activity")
     ts = (s.get("meter") or {}).get("ts_at")
     if not activity or activity.get("event") != "PreToolUse" or ts is None:
@@ -236,7 +253,12 @@ def rule_stuck_b(s, now, cfg):
     at = activity["at"]
     ended = _at(s.get("turn_ended"))
     if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
-        why = "(b) a %s call open since %s (%s)" % (activity.get("tool", "?"), hhmm(at), age(now, at))
+        tool = activity.get("tool", "?")
+        if tool in HELPER_TOOLS:
+            calls, fresh = helper_signs(s, now, cfg)
+            if calls or fresh:
+                return None
+        why = "(b) %s %s call open since %s (%s)" % (article(tool), tool, hhmm(at), age(now, at))
         return Verdict("stuck", why, S2, [_stamp_ev(s, ("activity.json", at), now),
                                           _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))], [])
     return None
@@ -334,11 +356,10 @@ def rule_idle(s, now, cfg):
 
 
 def rule_waiting_on_helper(s, now, cfg):
-    calls = [c for c in s.get("calls") or [] if c.get("at") is not None and now - c["at"] <= cfg["quiet"]]
-    helper, activity = _at(s.get("helper_activity")), _at(s.get("activity"))
-    fresh_helper = helper is not None and now - helper <= cfg["quiet"] and (activity is None or helper > activity)
+    calls, fresh_helper = helper_signs(s, now, cfg)
     if not calls and not fresh_helper:
         return None
+    helper = _at(s.get("helper_activity"))
     ev = [_ev(c["path"], "an open call since %s (%s)" % (hhmm(c["at"]), age(now, c["at"]))) for c in calls]
     if helper is not None:
         ev.append(_stamp_ev(s, ("helper-activity.json", helper), now,
@@ -437,8 +458,9 @@ def moves(session, verdict, name=None):
                 name, hhmm(written), session.get("chain"))
         elif letter == "b":
             activity = session.get("activity") or {}
-            text = "%s has a %s call open since %s; answer its prompt or end the command in its terminal" % (
-                name, activity.get("tool", "?"), hhmm(_at(activity)))
+            tool = activity.get("tool", "?")
+            text = "%s has %s %s call open since %s; answer its prompt or end the command in its terminal" % (
+                name, article(tool), tool, hhmm(_at(activity)))
         elif letter == "c":
             text = "%s is past its checkpoint and quiet; bring its charter current and let it exit" % name
         elif letter == "d":

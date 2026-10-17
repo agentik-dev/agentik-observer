@@ -59,6 +59,26 @@ class TestVerdicts(kit.FixtureCase):
     def test_stuck_b_open_call(self):
         self.assertVerdict("stuck-open-call", "stuck", "(b) a Bash call open")
 
+    def test_an_agent_call_open_past_the_quiet_window_with_a_fresh_helper_waits(self):
+        # The slice-2 builder's filing: 15 min on, the Agent call is 40 min open and the helper
+        # signed 18 min ago; rule (b) yields to the fresh helper.
+        sessions, _meta = self.gather()
+        v = verdict.decide(sessions[kit.sid("waiting-helper")], NOW + 15 * 60)
+        self.assertEqual(v.name, "waiting on a helper", v)
+        self.assertIn("open call", v.why)
+
+    def test_an_agent_call_with_a_stale_helper_is_stuck_b(self):
+        sessions, _meta = self.gather()
+        stamp = dict(sessions[kit.sid("waiting-helper")]["helper_activity"])
+        stamp["at"] = NOW - 40 * 60
+
+        def stale(s):
+            s["activity"]["tool"] = "Agent"
+            s["helper_activity"] = stamp
+            s["calls"] = []
+        v = self.assertVerdict("stuck-open-call", "stuck", "(b) an Agent call", mutate=stale)
+        self.assertEqual(v.level, verdict.S2)
+
     def test_stuck_c_wind_down(self):
         self.assertVerdict("stuck-winddown", "stuck", "(c) wind-down")
 
