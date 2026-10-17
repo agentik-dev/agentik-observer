@@ -266,7 +266,7 @@ def rule_stuck_b(s, now, cfg):
     ended = _at(s.get("turn_ended"))
     if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
         tool = activity.get("tool", "?")
-        if tool == ASK_TOOL:
+        if tool == ASK_TOOL and selector_open(s) is not None:
             return None
         if tool in HELPER_TOOLS:
             calls, fresh = helper_signs(s, now, cfg)
@@ -326,9 +326,10 @@ WAITING = re.compile(r"^WAITING (\d+)")
 
 
 def selector_open(s):
-    """The open `AskUserQuestion` call's time when it is the newest stamp and no turn end follows it; else None."""
+    """The open `AskUserQuestion` call's time when it is the main session's newest stamp and no turn end
+    follows it; else None. A helper's later activity does not hide it: the question still waits on you."""
     activity = s.get("activity") or {}
-    top = newest(stamps(s))
+    top = newest(main_stamps(s))
     if activity.get("event") != "PreToolUse" or activity.get("tool") != ASK_TOOL or top is None:
         return None
     at, ended = activity.get("at"), _at(s.get("turn_ended"))

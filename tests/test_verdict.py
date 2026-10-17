@@ -65,6 +65,15 @@ class TestVerdicts(kit.FixtureCase):
             v = self.assertVerdict("stuck-open-call", "waiting on you", mutate=ask)
             self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (49 min)", zone)
 
+    def test_a_later_helper_stamp_does_not_hide_the_question(self):
+        # the refuter's F2: a helper's activity after the open call leaves the question in the selector
+        for minutes in (1, 20, 35):
+            def ask(s, minutes=minutes):
+                s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+                s["helper_activity"] = {"at": NOW - minutes * 60, "event": "PostToolUse", "tool": "Bash"}
+            v = self.assertVerdict("stuck-open-call", "waiting on you", mutate=ask)
+            self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (49 min)", minutes)
+
     def test_a_question_answered_reads_by_the_other_rules(self):
         def answered(s):
             s["activity"] = dict(s["activity"], tool="AskUserQuestion")
@@ -360,6 +369,15 @@ class TestMoves(kit.FixtureCase):
         _session, move = self.move("stuck-open-call", mutate=ask)
         self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
         self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
+                        move["text"])
+
+    def test_a_question_under_a_later_helper_stamp_is_its_you_line(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+            s["helper_activity"] = {"at": NOW - 60, "event": "PostToolUse", "tool": "Bash"}
+        _session, move = self.move("stuck-open-call", mutate=ask)
+        self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
         self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
                         move["text"])
 
