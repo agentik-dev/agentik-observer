@@ -17,6 +17,7 @@ These were reversible, so the sitting that met each one decided it and logged it
 - 2026-10-16, sitting 1: when one stopped night marks several sessions of a repo stuck, their identical You moves fold into one line, since the owner's move is one (the slice-1 builder's fork, decided on its recommendation).
 - 2026-10-16, sitting 3: `watch` records a session when its verdict changes, not when an age in its reason moves: for busy, idle and waiting on a helper it compares the verdict name alone, and for stuck, limited, waiting on you and unknown the name and the reason with the ages masked (the slice-2 builder's fork and the refuter's F2, observer-r1 §3.7 "when any verdict changes").
 - 2026-10-16, sitting 3: `watch` keys a tool sighting on the tool, the what and its evidence paths, so two sessions' identical sightings are both recorded, §3.6's one line per sighting (the slice-2 refuter's F4).
+- 2026-10-17, sitting 6: a `report` keeps the `fresh_s` on disk while that file is fresh, whoever wrote it (slice-5 review F2), so reports closer together than a watch's period keep the band fresh after the watch stops; each report is itself a fresh read, so the line is never stale.
 
 ## Answered
 
