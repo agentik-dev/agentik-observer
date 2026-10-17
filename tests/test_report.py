@@ -1,6 +1,7 @@
 """The report (observer-r1 sections 3.5 and 7; criterion 3)."""
 import json
 import os
+import shlex
 import unittest
 
 from observer import report, verdict
@@ -66,7 +67,7 @@ class TestReportCLI(kit.FixtureCase):
         self.assertTrue(paste.startswith("  cd ") and " && agentik session run --chain alpha-orchestrator -- " in paste,
                         paste)
         self.assertGreater(len(paste), verdict.LOOP_CUT)
-        self.assertTrue(paste.endswith("and the act named."), paste)
+        self.assertTrue(shlex.split(paste)[-1].startswith("/loop ") and paste.endswith("and the act named.'"), paste)
         self.assertNotIn("\u2026", paste)
 
     def test_report_json_moves_carry_paste(self):

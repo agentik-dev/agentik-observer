@@ -1,5 +1,6 @@
 """The verdicts (observer-r1 sections 3.3 and 7; criterion 2): one fixture and one test each."""
 import os
+import shlex
 import unittest
 
 from observer import record, verdict
@@ -182,28 +183,48 @@ class TestMoves(kit.FixtureCase):
         self.assertEqual(len(moves), 1, (label, v))
         return session, moves[0]
 
-    def head(self, session):
-        return "cd %s && agentik session run --chain alpha-orchestrator -- " % session["repo"]
+    def words(self, session, *claude):
+        """The restart line's words as a shell reads them (the refuter's F1)."""
+        return ["cd", session["repo"], "&&", "agentik", "session", "run", "--chain", "alpha-orchestrator",
+                "--"] + list(claude)
 
     def test_the_restart_line_reads_the_launcher_first(self):
         session, move = self.move("stuck-respawn-stall")
         self.assertEqual(verdict.restart_line(session), move["paste"])
-        self.assertEqual(move["paste"], self.head(session) + session["process"]["launcher"]["args"])
-        self.assertTrue(move["paste"].endswith("and the act named."), move["paste"])
+        loop = session["process"]["loop"]
+        self.assertTrue(loop.startswith("/loop ") and "*-orient.md" in loop and loop.endswith("and the act named."))
+        self.assertEqual(session["process"]["launcher"]["args"], "--model fable " + loop)
+        self.assertEqual(shlex.split(move["paste"]), self.words(session, "--model", "fable", loop))
         self.assertNotIn(verdict.NOT_ON_DISK, move["text"])
 
     def test_the_restart_line_reads_its_own_claude_line_without_the_launcher(self):
         session, move = self.move("stuck-respawn-stall", ps_text=without(self.ps_text, 5669))
         self.assertIsNone(session["process"]["launcher"])
-        self.assertEqual(move["paste"], self.head(session) + "--model fable " + session["process"]["loop"])
+        self.assertEqual(shlex.split(move["paste"]),
+                         self.words(session, "--model", "fable", session["process"]["loop"]))
         self.assertNotIn("--session-id", move["paste"])
         self.assertNotIn(verdict.NOT_ON_DISK, move["text"])
 
     def test_the_restart_line_falls_to_the_chains_start_model(self):
         ps_text = replace_line(without(self.ps_text, 5669), 5670, "claude --session-id %s" % kit.sid("stuck-respawn-stall"))
         session, move = self.move("stuck-respawn-stall", ps_text=ps_text)
-        self.assertEqual(move["paste"], self.head(session) + "--model fable")
+        self.assertEqual(shlex.split(move["paste"]), self.words(session, "--model", "fable"))
         self.assertTrue(move["text"].endswith("; " + verdict.NOT_ON_DISK), move["text"])
+
+    def test_the_restart_line_quotes_a_path_with_a_space(self):
+        session, _move = self.move("stuck-respawn-stall")
+        session["repo"] = "/opt/my work/alpha"
+        line = verdict.restart_line(session)
+        self.assertTrue(line.startswith("cd '/opt/my work/alpha' && "), line)
+        self.assertEqual(shlex.split(line)[:3], ["cd", "/opt/my work/alpha", "&&"])
+        self.assertEqual(len(shlex.split(line)), len(self.words(session, "--model", "fable", "prompt")))
+
+    def test_the_restart_line_keeps_a_prompt_with_a_quote_whole(self):
+        session, _move = self.move("stuck-respawn-stall")
+        session["process"]["launcher"]["args"] = "--dangerously-skip-permissions --model fable /loop it's a `glob` *.md $HOME"
+        self.assertEqual(shlex.split(verdict.restart_line(session)),
+                         self.words(session, "--dangerously-skip-permissions", "--model", "fable",
+                                    "/loop it's a `glob` *.md $HOME"))
 
     def test_the_cap_names_the_cause(self):
         session, move = self.move("stuck-respawn-stall")

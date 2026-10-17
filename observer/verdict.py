@@ -16,7 +16,10 @@ verdicts, and an open question is a move (`moves`), never a verdict.
 import collections
 import os
 import re
+import shlex
 import time
+
+from observer.sources import CLAUDE_VALUED, SID
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
@@ -495,8 +498,26 @@ def _restart(session):
     if not args:
         model = row.get("start_model")
         args, source = ("--model %s" % model if isinstance(model, str) and model else ""), 3
-    line = "cd %s && agentik session run --chain %s --" % (repo, chain)
-    return (line + " " + args if args else line), source
+    line = "cd %s && agentik session run --chain %s --" % (shlex.quote(repo), shlex.quote(chain))
+    words = " ".join(shlex.quote(w) for w in _claude_words(args))
+    return (line + " " + words if words else line), source
+
+
+def _claude_words(args):
+    """A claude line's words for a shell: each option word its own, the prompt (from its first
+    non-option word on) one word; `ps` keeps no quoting, so the prompt's words are joined by one space."""
+    words = (args or "").split()
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if not word.startswith("-") or word == "-":
+            break
+        valued = word in CLAUDE_VALUED and i + 1 < len(words)
+        if valued and word in ("--resume", "-r") and not SID.match(words[i + 1]):
+            valued = False
+        i += 2 if valued else 1
+    prompt = " ".join(words[i:])
+    return words[:i] + ([prompt] if prompt else [])
 
 
 def restart_line(session):

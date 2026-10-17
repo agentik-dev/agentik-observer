@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import unittest
 from unittest import mock
 
@@ -273,7 +274,7 @@ class TestWatch(kit.FixtureCase):
         self.assertTrue(you[at].endswith("\u2026"), you[at])
         paste = you[at + 1].strip()
         self.assertTrue(paste.startswith("cd ") and " && agentik session run --chain alpha-orchestrator -- " in paste)
-        self.assertTrue(paste.endswith("and the act named."), paste)
+        self.assertTrue(shlex.split(paste)[-1].startswith("/loop ") and paste.endswith("and the act named.'"), paste)
         self.assertGreater(len(you[at + 1]), watch.WIDTH)
         self.assertIn(verdict.ASK, [line.strip() for line in you])
 
