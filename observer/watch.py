@@ -12,8 +12,8 @@ The record is the log (section 3.6). The first read appends the baseline, a
 session line per live session and a tool line per sighting, as `report` does.
 Each later read appends a session line for each live session whose verdict's
 name or why changed, a `gone` line for each session that left the live set, and
-a tool line for each sighting whose `(tool, what)` the previous read did not
-hold. A `busy`, `idle` or `waiting on a helper` verdict is compared by its name
+a tool line for each sighting whose `(tool, what, evidence paths)` the previous
+read did not hold, so one session's sighting never hides another's. A `busy`, `idle` or `waiting on a helper` verdict is compared by its name
 alone, since its why names the newest stamp, a row or a count that moves while
 the session works; any other verdict by its name and its why, and a sighting by
 its what, each with its ages (`40 min`, `3 h`) masked, since they move with the
@@ -72,9 +72,14 @@ def changes(previous, current, sessions, now):
             out.append(lines_by_sid[sid])
         else:
             out.append(dict(old, ts=sources.iso(now), verdict="gone", why=VANISHED, level="", evidence=[]))
-    held = {(t["tool"], _same(t["what"])) for t in seen}
-    out.extend(t for t in sightings if (t["tool"], _same(t["what"])) not in held)
+    held = {_sighting(t) for t in seen}
+    out.extend(t for t in sightings if _sighting(t) not in held)
     return out
+
+
+def _sighting(line):
+    """A tool line's key: its tool, its what with the ages masked, and its evidence paths."""
+    return line["tool"], _same(line["what"]), tuple(e.get("path") for e in line.get("evidence") or [])
 
 
 def _lead(previous):

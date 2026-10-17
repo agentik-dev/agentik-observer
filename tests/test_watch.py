@@ -124,6 +124,20 @@ class TestWatch(kit.FixtureCase):
         tools = [line["what"] for line in self.lines() if line["kind"] == "tool"]
         self.assertEqual(sum(1 for what in tools if "stalled at RESPAWN" in what), 1)
 
+    def test_a_second_sessions_identical_sighting_is_its_own_line(self):
+        def misshape(label):
+            with open(os.path.join(self.session_dir(label), "turn-ended.json"), "w", encoding="utf-8") as fh:
+                fh.write("[]")
+
+        misshape("busy")
+        code, _out, err, _calls = self.watch(between=lambda: misshape("idle"))
+        self.assertEqual(code, 0, err)
+        tools = [line for line in self.lines() if line["kind"] == "tool"]
+        self.assertEqual(len(tools), 3)
+        self.assertEqual(sorted(os.path.basename(os.path.dirname(t["evidence"][0]["path"]))[:8]
+                                for t in tools if t["what"].startswith("turn-ended.json misshapen")),
+                         [kit.sid("idle")[:8], kit.sid("busy")[:8]])
+
     def test_ctrl_c_exits_0_with_the_stopped_line(self):
         with mock.patch.object(watch, "sleep", side_effect=KeyboardInterrupt):
             code, out, err = self.cli("watch", "--ticks", "5", *self.hooks())
