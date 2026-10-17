@@ -1,8 +1,8 @@
 """The record, for agentik-hq (observer-r1 section 3.6).
 
 One append-only file, `<state>/record.jsonl`, readable while the observer is not
-running, with no handling state on the observer's side. `report` appends; `status`
-never writes; `findings` prints the tool lines. Two kinds of line:
+running, with no handling state on the observer's side. `report` and `watch`
+append; `status` never writes; `findings` prints the tool lines. Two kinds of line:
 
     {"ts", "kind": "session", "session": {"sid", "chain", "repo"}, "verdict",
      "why", "level", "evidence": [{"path", "line"}]}
@@ -10,8 +10,9 @@ never writes; `findings` prints the tool lines. Two kinds of line:
 
 The repo is a bare name; the paths are as the observer read them (the record
 lives outside every repo). One tool line per sighting, no deduplication across
-runs, no level. Appending reads the file, adds the lines and rewrites it whole
-through `guard.write`, which moves a temporary file into place.
+runs, no level. Appending goes through `guard.append`, which opens the file
+`O_APPEND` and never reads it first, so two writers (`watch` and a hand-run
+`report`) lose no line.
 """
 import json
 import os
@@ -40,11 +41,7 @@ def append(lines):
     """Add the lines (dicts) to the record; its resolved path, or None when there is nothing to add."""
     if not lines:
         return None
-    text = _text()
-    if text and not text.endswith("\n"):
-        text += "\n"
-    text += "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines)
-    return guard.write(path(), text)
+    return guard.append(path(), "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines))
 
 
 def read(since=None, kind=None):

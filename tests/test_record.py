@@ -1,9 +1,12 @@
 """The record for agentik-hq (observer-r1 section 3.6; criterion 3)."""
 import json
 import os
+import tempfile
+import threading
 import unittest
+from unittest import mock
 
-from observer import record, verdict
+from observer import guard, record, verdict
 from tests import kit
 
 SESSION_KEYS = {"ts", "kind", "session", "verdict", "why", "level", "evidence"}
@@ -71,6 +74,50 @@ class TestRecord(kit.FixtureCase):
         whats = [line["what"] for line in record.sightings(list(sessions.values()), verdicts, kit.NOW)]
         self.assertTrue(any("turn-ended.json misshapen" in w for w in whats), whats)
         self.assertTrue(any("with no state directory" in w for w in whats), whats)
+
+
+class TestAppend(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = os.path.join(tmp.name, "observer")
+        env = mock.patch.dict(os.environ, {"AGENTIK_OBSERVER_STATE": self.state})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def rows(self):
+        with open(record.path(), encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_append_never_truncates(self):
+        self.assertIsNone(record.append([]))
+        record.append([{"n": 1}, {"n": 2}])
+        with open(record.path(), "rb") as fh:
+            old = fh.read()
+        inode = os.stat(record.path()).st_ino
+        with mock.patch.object(guard, "write", side_effect=AssertionError("rewrote the record")), \
+                mock.patch.object(record, "_text", side_effect=AssertionError("read the record first")):
+            record.append([{"n": 3}])
+        with open(record.path(), "rb") as fh:
+            now = fh.read()
+        self.assertTrue(now.startswith(old))
+        self.assertEqual(os.stat(record.path()).st_ino, inode)
+        self.assertEqual([row["n"] for row in self.rows()], [1, 2, 3])
+
+    def test_append_two_threads_of_200_lose_no_line(self):
+        def writer(name):
+            for n in range(200):
+                record.append([{"by": name, "n": n, "pad": "x" * 200}])
+
+        threads = [threading.Thread(target=writer, args=(name,)) for name in ("watch", "report")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        rows = self.rows()
+        self.assertEqual(len(rows), 400)
+        for name in ("watch", "report"):
+            self.assertEqual([row["n"] for row in rows if row["by"] == name], list(range(200)))
 
 
 if __name__ == "__main__":
