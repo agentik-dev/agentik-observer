@@ -271,7 +271,7 @@ def tick(args, now, previous, run=None):
     record.append(appended)
     shown = dict(run, tools=sightings)
     _lead(previous)
-    for line in screen(live, verdicts, cli._moves(live, verdicts), appended, previous, now, shown, width(), color()):
+    for line in screen(live, verdicts, cli._moves(live, verdicts, now), appended, previous, now, shown, width(), color()):
         print(line)
     names = report.names(live)
     run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(live))))

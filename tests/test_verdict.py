@@ -63,7 +63,6 @@ class TestVerdicts(kit.FixtureCase):
         self.assertNotIn(verdict.SELECTOR, v.why)
 
     def test_waiting_on_you_waiting3(self):
-
         v = self.assertVerdict("waiting-you-waiting3", "waiting on you", "WAITING 3")
         self.assertEqual(v.level, "S2")
 
@@ -204,7 +203,7 @@ class TestMoves(kit.FixtureCase):
         if mutate:
             mutate(session)
         v = verdict.decide(session, NOW)
-        moves = verdict.moves(session, v)
+        moves = verdict.moves(session, v, now=NOW)
         self.assertEqual(len(moves), 1, (label, v))
         return session, moves[0]
 
@@ -253,7 +252,7 @@ class TestMoves(kit.FixtureCase):
 
     def test_the_cap_names_the_cause(self):
         session, move = self.move("stuck-respawn-stall")
-        self.assertEqual(verdict.cap_reached(session), (12, 12))
+        self.assertEqual(verdict.cap_reached(session, NOW), (12, 12))
         self.assertIn("its launcher reached its cap of 12 restarts in 24 h", move["text"])
         self.assertNotIn("no restart of chain", move["text"])
 
@@ -261,8 +260,28 @@ class TestMoves(kit.FixtureCase):
             for line in s["chain_lines"]:
                 line["restarts_24h"] = 3
         session, move = self.move("stuck-respawn-stall", mutate=under)
-        self.assertIsNone(verdict.cap_reached(session))
+        self.assertIsNone(verdict.cap_reached(session, NOW))
         self.assertIn("no restart of chain alpha-orchestrator; look at its launcher's terminal", move["text"])
+
+    def test_the_cap_counts_only_this_sessions_row_under_24_h(self):
+        session, _move = self.move("stuck-respawn-stall")
+        row = verdict.last_restart(session)
+        self.assertEqual(verdict.cap_reached(session, row["at"] + 24 * 3600 - 1), (12, 12))
+        self.assertIsNone(verdict.cap_reached(session, row["at"] + 24 * 3600))
+
+        def stale(s):
+            for line in s["chain_lines"]:
+                line["at"] -= 24 * 3600
+        session, move = self.move("stuck-respawn-stall", mutate=stale)
+        self.assertIsNone(verdict.cap_reached(session, NOW))
+        self.assertIn("no restart of chain alpha-orchestrator; look at its launcher's terminal", move["text"])
+
+        def other(s):
+            for line in s["chain_lines"]:
+                line["to_session"] = kit.sid("busy")
+        session, move = self.move("stuck-respawn-stall", mutate=other)
+        self.assertIsNone(verdict.cap_reached(session, NOW))
+        self.assertNotIn("reached its cap", move["text"])
 
     def test_a_question_in_the_selector_is_a_you_line_without_paste(self):
         def ask(s):
@@ -274,7 +293,6 @@ class TestMoves(kit.FixtureCase):
                         move["text"])
 
     def test_every_move_carries_paste(self):
-
         _s, waiting = self.move("waiting-you-waiting3")
         self.assertTrue(waiting["paste"].startswith("/loop Continue"), waiting)
         self.assertTrue(len(waiting["paste"]) > verdict.LOOP_CUT and "\u2026" not in waiting["paste"])

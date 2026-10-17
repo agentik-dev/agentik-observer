@@ -390,7 +390,6 @@ def rule_waiting_on_helper(s, now, cfg):
         # A batch event (`PostToolBatch`) writes `"tool": null`: the event names it then.
         ev.append(_stamp_ev(s, ("helper-activity.json", helper), now,
                             "helper %s" % (stamp.get("tool") or stamp.get("event") or "?")))
-
     n = len(s.get("calls") or [])
     why = "%d open call%s" % (n, "" if n == 1 else "s") if n else "helper activity %s" % age(now, helper)
     return Verdict("waiting on a helper", why, "", ev, [])
@@ -482,9 +481,20 @@ def last_restart(session):
     return max(lines, key=lambda c: (c["at"] or 0, c["line"])) if lines else None
 
 
-def cap_reached(session):
-    """`(restarts_24h, cap)` when the chain's newest `restart` line has reached its cap, else None."""
+CAP_WINDOW = 24 * 3600
+
+
+def cap_reached(session, now):
+    """`(restarts_24h, cap)` when the chain's newest `restart` line has reached its cap, else None.
+
+    The line counts only when its `to_session` is this session and it is under 24 h old
+    at `now` (slice 4 ruling 1c): an older line, or one that started another session,
+    says nothing of this stall.
+    """
     row = last_restart(session) or {}
+    at = row.get("at")
+    if row.get("to_session") != session.get("sid") or not isinstance(at, (int, float)) or now - at >= CAP_WINDOW:
+        return None
     n, cap = row.get("restarts_24h"), row.get("cap")
     if isinstance(n, int) and isinstance(cap, int) and not isinstance(n, bool) and n >= cap:
         return n, cap
@@ -553,11 +563,13 @@ def _move(rank, sid, repo, text, paste=None):
     return {"rank": rank, "sid": sid, "repo": repo, "text": text, "paste": paste}
 
 
-def moves(session, verdict, name=None):
+def moves(session, verdict, name=None, now=None):
     """The owner's moves for one session: `[{rank, sid, repo, text, paste}]`; empty when none is the owner's.
 
-    `paste` is the exact line to feed in, whole, or None (slice 3 ruling 2).
+    `paste` is the exact line to feed in, whole, or None (slice 3 ruling 2). `now` is the
+    look's time, which the cap's 24 h window reads (slice 4 ruling 1c); the clock without it.
     """
+    now = time.time() if now is None else now
     name = name or session.get("repo_name") or session["sid"][:8]
     v, why = verdict.name, verdict.why
     text, paste = None, None
@@ -566,7 +578,7 @@ def moves(session, verdict, name=None):
         if letter == "a":
             written = (session.get("respawn") or {}).get("written")
             paste, source = _restart(session)
-            capped = cap_reached(session)
+            capped = cap_reached(session, now)
             if capped:
                 text = "%s stalled at RESPAWN since %s: its launcher reached its cap of %d restarts in 24 h; " \
                        "restart it in its terminal" % (name, hhmm(written), capped[1])
@@ -601,7 +613,6 @@ def moves(session, verdict, name=None):
         if why.startswith(SELECTOR):
             text = "%s: %s; answer it in its terminal" % (name, why)
         elif why.startswith("WAITING"):
-
             ended = _at(session.get("turn_ended"))
             text = "%s stopped at its %s (%s); %s" % (name, why.split(":")[0], hhmm(ended), _reenter(session))
             paste = loop_line(session)
