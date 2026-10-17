@@ -18,6 +18,7 @@ CLAUDE.md: renamed
 
 # The design records and the design pointer name the sibling tools whose state they read.
 design/*.md: sibling
+design/packets/*.md: sibling
 DESIGN.md: sibling
 NICE_TO_HAVE.md: sibling
 
