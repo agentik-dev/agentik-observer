@@ -28,6 +28,9 @@ NIGHT_DONE = ("queue-empty", "count-reached", "until-reached", "owner-kill")
 NIGHT_LIMIT = "usage-limit"
 WAKE_TOOL = "ScheduleWakeup"
 HELPER_TOOLS = ("Agent", "Task")
+# The call that opens the selector for the owner: waiting on you at once (slice 4 ruling 1b).
+ASK_TOOL = "AskUserQuestion"
+SELECTOR = "a question in the selector"
 S2 = "S2"
 # The ledger tool's command the You line names for an open question (section 3.5).
 ASK = "/decisions:ask"
@@ -257,6 +260,8 @@ def rule_stuck_b(s, now, cfg):
     ended = _at(s.get("turn_ended"))
     if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
         tool = activity.get("tool", "?")
+        if tool == ASK_TOOL:
+            return None
         if tool in HELPER_TOOLS:
             calls, fresh = helper_signs(s, now, cfg)
             if calls or fresh:
@@ -314,7 +319,23 @@ def rule_stuck_f(s, now, cfg):
 WAITING = re.compile(r"^WAITING (\d+)")
 
 
+def selector_open(s):
+    """The open `AskUserQuestion` call's time when it is the newest stamp and no turn end follows it; else None."""
+    activity = s.get("activity") or {}
+    top = newest(stamps(s))
+    if activity.get("event") != "PreToolUse" or activity.get("tool") != ASK_TOOL or top is None:
+        return None
+    at, ended = activity.get("at"), _at(s.get("turn_ended"))
+    if top != ("activity.json", at) or (ended is not None and ended >= at):
+        return None
+    return at
+
+
 def rule_waiting_on_you(s, now, cfg):
+    asked = selector_open(s)
+    if asked is not None:
+        return Verdict("waiting on you", "%s (%s)" % (SELECTOR, age(now, asked)), S2,
+                       [_stamp_ev(s, ("activity.json", asked), now)], [])
     charter = s.get("charter") or {}
     next_act = charter.get("next_act") or ""
     path = charter.get("path")
@@ -577,7 +598,10 @@ def moves(session, verdict, name=None):
         reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
         text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
     elif v == "waiting on you":
-        if why.startswith("WAITING"):
+        if why.startswith(SELECTOR):
+            text = "%s: %s; answer it in its terminal" % (name, why)
+        elif why.startswith("WAITING"):
+
             ended = _at(session.get("turn_ended"))
             text = "%s stopped at its %s (%s); %s" % (name, why.split(":")[0], hhmm(ended), _reenter(session))
             paste = loop_line(session)

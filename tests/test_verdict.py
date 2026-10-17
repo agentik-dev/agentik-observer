@@ -46,6 +46,22 @@ class TestVerdicts(kit.FixtureCase):
         self.assertTrue(lines and lines[0].startswith("helper PostToolBatch at "), lines)
         self.assertNotIn("None", " ".join(e["line"] for e in v.evidence))
 
+    def test_a_question_in_the_selector_waits_on_you_at_once(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+        v = self.assertVerdict("busy", "waiting on you", "a question in the selector (", mutate=ask)
+        self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (1 min)")
+        self.assertIn("PreToolUse AskUserQuestion at ", v.evidence[0]["line"])
+        # past the quiet window it still waits on you, never stuck (b)
+        v = self.assertVerdict("stuck-open-call", "waiting on you", "a question in the selector (49 min)", mutate=ask)
+
+    def test_a_question_answered_reads_by_the_other_rules(self):
+        def answered(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+            s["turn_ended"] = {"at": s["activity"]["at"] + 1}
+        v = self.decide("busy", mutate=answered)
+        self.assertNotIn(verdict.SELECTOR, v.why)
+
     def test_waiting_on_you_waiting3(self):
 
         v = self.assertVerdict("waiting-you-waiting3", "waiting on you", "WAITING 3")
@@ -248,7 +264,17 @@ class TestMoves(kit.FixtureCase):
         self.assertIsNone(verdict.cap_reached(session))
         self.assertIn("no restart of chain alpha-orchestrator; look at its launcher's terminal", move["text"])
 
+    def test_a_question_in_the_selector_is_a_you_line_without_paste(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+        session, move = self.move("stuck-open-call", mutate=ask)
+        self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
+        self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
+                        move["text"])
+
     def test_every_move_carries_paste(self):
+
         _s, waiting = self.move("waiting-you-waiting3")
         self.assertTrue(waiting["paste"].startswith("/loop Continue"), waiting)
         self.assertTrue(len(waiting["paste"]) > verdict.LOOP_CUT and "\u2026" not in waiting["paste"])
