@@ -19,4 +19,5 @@ The other entries in force, one line each; `decisions show N` reads one.
 
 - 4 What the observer is at rest (The shape)
 - 5 The watch window is a live screen (The shape)
+- 6 A band above every session's prompt (The shape)
 <!-- END GENERATED: decisions -->
