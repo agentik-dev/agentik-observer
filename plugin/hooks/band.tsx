@@ -54,7 +54,7 @@ function bandOf(raw: string | null, nowMs: number): ObserverBand {
   if (KEYS.some(k => !(k in data))) return loud
   const at = Number(data.at)
   const fresh = Number(data.fresh_s)
-  if (!Number.isFinite(at) || !Number.isFinite(fresh) || typeof data.line !== 'string') return loud
+  if (typeof data.at !== 'number' || typeof data.fresh_s !== 'number' || !Number.isFinite(at) || !Number.isFinite(fresh) || typeof data.line !== 'string') return loud
   const age = nowMs / 1000 - at
   if (age < FUTURE_S) return loud
   if (age > GONE_S) return NOTHING

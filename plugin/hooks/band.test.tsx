@@ -102,6 +102,20 @@ for (const surface of SURFACES) {
       .toBe('Observer: headline.json unreadable')
   })
 
+  test(`at or fresh_s null, or at a string: unreadable (slice-5 review) (${surface})`, { timeoutMs: 1000 }, async ($: any, on: any) => {
+    const files: Record<string, string> = { [FILE]: aged({ at: null }) }
+    const s = await start($, on, surface, { files })
+    expect(await row(s)).toBe('Observer: headline.json unreadable')
+    for (const text of [aged({ fresh_s: null }), aged({ at: String(AT_MS / 1000) })]) {
+      files[FILE] = HEADLINE
+      await s.clock.advance(30_000)
+      expect(await row(s)).not.toBe('Observer: headline.json unreadable')
+      files[FILE] = text
+      await s.clock.advance(30_000)
+      expect(await row(s)).toBe('Observer: headline.json unreadable')
+    }
+  })
+
   test(`an age below -60 s: unreadable; -30 s: drawn (F6) (${surface})`, { timeoutMs: 1000 }, async ($: any, on: any) => {
     expect(await row(await start($, on, surface, { ageS: -61 }))).toBe('Observer: headline.json unreadable')
   })
