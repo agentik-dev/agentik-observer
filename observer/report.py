@@ -7,9 +7,10 @@ question), at most four, or every move that is stuck, limited or waiting on you
 when those are more; the rest fold into one line, from the bottom of the rank. Session lines
 fold from the least urgent: the busy ones into one line, then the idle ones, then
 those waiting on a helper; a session that is stuck, limited or waiting on you
-keeps its own line, and when those alone pass the cap the last session line ends
-`+N more in status`. Under each You line whose move has a paste, one more line
-holds it whole: two spaces and the line to feed in; the cap counts the pair as one.
+keeps its own line, and when those alone pass the cap the block's last line is
+`+N more in status`, a line of its own. Under each You line whose move has a
+paste, one more line holds it whole: two spaces and the line to feed in; the cap
+counts the pair as one.
 
 Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
@@ -180,10 +181,10 @@ def session_lines(sessions, verdict_by_sid, now, budget):
         folded.insert(0, ("%s: %s" % (group, ", ".join(label[s["sid"]] for s in members)), len(members)))
     out = [(session_text(s, verdict_by_sid[s["sid"]], now, label[s["sid"]]), 1) for s in own] + folded
     if len(out) > budget:
-        hidden = sum(n for _text, n in out[budget:])
-        kept = out[:budget]
-        kept[-1] = ("%s +%d more in status" % (kept[-1][0], hidden), kept[-1][1])
-        out = kept
+        # `+N more in status` takes the block's last line of its own (slice 4 ruling 2c)
+        keep = max(budget - 1, 0)
+        hidden = sum(n for _text, n in out[keep:])
+        out = out[:keep] + [("+%d more in status" % hidden, hidden)]
     return [text for text, _n in out]
 
 

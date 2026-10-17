@@ -149,7 +149,8 @@ class TestFolding(unittest.TestCase):
         pairs = [fake(n, "stuck", "(b) a call") for n in range(14)]
         lines = self.build(pairs)
         self.assertEqual(len(lines), 12)
-        self.assertTrue(lines[-2].endswith("+5 more in status"), lines[-2])
+        self.assertEqual(lines[-2], "+6 more in status")
+        self.assertEqual(len([line for line in lines if line.startswith("repo")]), 8)
 
     def test_a_loop_line_is_cut_at_120(self):
         session, v = fake(0, "waiting on you", "no loop armed since 11:00")
@@ -179,6 +180,13 @@ class TestFolding(unittest.TestCase):
         self.assertEqual(len([line for line in lines if not line.startswith("  ")]), 12)
         self.assertEqual(lines[1:3], ["You: move 0", "  line 0"])
         self.assertTrue(lines[-2].endswith("more in status"), lines[-2])
+
+    def test_more_in_status_is_its_own_line_at_the_blocks_end(self):
+        pairs = [fake(n, "waiting on you", "WAITING 3: a step") for n in range(12)]
+        lines = self.build(pairs)
+        self.assertEqual(lines[-2], "+4 more in status")
+        self.assertTrue(all(line.startswith("repo") for line in lines[2:-2]), lines)
+        self.assertEqual(sum(1 for line in lines if "more in status" in line), 1)
 
     def test_the_moves_order_stuck_limited_waiting_question(self):
         moves = [{"rank": r, "sid": None, "repo": None, "text": "rank %d" % r} for r in (3, 2, 1, 0)]
