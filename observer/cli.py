@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 
-from observer import __version__, cursor, guard, record, report, roots, sources, verdict
+from observer import __version__, cursor, guard, headline, record, report, roots, sources, verdict
 
 PROG = "agentik-observer"
 VERBS = ("status", "report", "watch", "findings", "doctor")
@@ -371,6 +371,12 @@ def report_verb(args):
     else:
         for line in report.lines(live, verdicts, moves, since, now, tools):
             print(line)
+    code = 0
+    try:  # every run, --peek included; a fresh file keeps its fresh_s, whoever wrote it (ruling 1b; review F2)
+        headline.write(headline.facts(live, verdicts, moves, now, "report", headline.report_fresh_s(now)))
+    except (guard.GuardError, OSError, ValueError) as exc:
+        print("observer: headline.json was not written: %s" % exc, file=sys.stderr)
+        code = 2
     try:
         record.append([record.session_line(s, verdicts[s["sid"]], now) for s in live] + tools)
         if not args.peek:
@@ -385,7 +391,7 @@ def report_verb(args):
     except (guard.GuardError, OSError) as exc:
         print("observer: the record or the cursor was not written: %s" % exc, file=sys.stderr)
         return 2
-    return 0
+    return code
 
 
 def findings(args):

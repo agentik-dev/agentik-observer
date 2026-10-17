@@ -276,5 +276,72 @@ class TestFolding(unittest.TestCase):
         self.assertEqual(you, ["You: rank 0", "You: rank 1", "You: rank 2", "You: rank 3"])
 
 
+
+class TestReportHeadline(kit.FixtureCase):
+    """band-r1 §2 and §6 line 3; F1: report writes headline.json on every run, and keeps a fresh file's fresh_s."""
+
+    def path(self):
+        return os.path.join(self.observer_state, "headline.json")
+
+    def put(self, **facts):
+        os.makedirs(self.observer_state, exist_ok=True)
+        with open(self.path(), "w", encoding="utf-8") as fh:
+            json.dump(dict({"v": 1, "line": "x", "waits": False}, **facts), fh)
+
+    def fresh_s(self, *extra, at=None):
+        hooks = self.hooks()
+        if at is not None:
+            hooks[hooks.index("--now") + 1] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+        code, _out, err = self.cli("report", *(list(extra) + hooks))
+        self.assertEqual(code, 0, err)
+        with open(self.path(), encoding="utf-8") as fh:
+            got = json.load(fh)
+        self.assertEqual(got["writer"], "report")
+        return got["fresh_s"]
+
+    def test_report_json_writes_it_too(self):
+        self.assertEqual(self.fresh_s("--json"), 300)
+
+    def test_a_fresh_watch_file_keeps_its_fresh_s(self):
+        self.put(at=kit.NOW - 10, fresh_s=1800, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 1800)
+
+    def test_two_reports_20_s_apart_keep_a_fresh_watchs_fresh_s(self):
+        """slice-5 review F2: a fresh file keeps its fresh_s whoever wrote it, so a report never makes a watch stale."""
+        self.put(at=kit.NOW - 10, fresh_s=1800, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 1800)
+        self.assertEqual(self.fresh_s("--peek", at=kit.NOW + 20), 1800)
+        self.put(at=kit.NOW - 10, fresh_s=900, writer="report")
+        self.assertEqual(self.fresh_s("--peek"), 900)
+
+    def test_a_stale_file_or_a_short_fresh_s_gives_300(self):
+        self.put(at=kit.NOW - 1800, fresh_s=900, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 300)
+        self.put(at=kit.NOW - 1800, fresh_s=900, writer="report")
+        self.assertEqual(self.fresh_s("--peek"), 300)
+        self.put(at=kit.NOW - 10, fresh_s=120, writer="watch")
+        self.assertEqual(self.fresh_s("--peek"), 300)
+
+
+    def put_raw(self, text):
+        os.makedirs(self.observer_state, exist_ok=True)
+        with open(self.path(), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_a_non_finite_or_non_numeric_at_or_fresh_s_is_absent(self):
+        """slice-5 review F3: valid JSON never crashes report; such a value counts as absent, so 300."""
+        cases = {"1e400": "1e400", "null": "null", "a string": '"soon"', "true": "true", "10**400": "1" + "0" * 400}
+        for key in ("at", "fresh_s"):
+            for name, value in cases.items():
+                with self.subTest(key=key, value=name):
+                    facts = {"at": str(kit.NOW - 10), "fresh_s": "1800"}
+                    facts[key] = value
+                    self.put_raw('{"v": 1, "at": %(at)s, "fresh_s": %(fresh_s)s, "writer": "watch", '
+                                 '"line": "x", "waits": false}' % facts)
+                    self.assertEqual(self.fresh_s("--peek"), 300)
+        self.put_raw("[" * 10 ** 6 + "]" * 10 ** 6)  # valid JSON past the parser's recursion limit
+        self.assertEqual(self.fresh_s("--peek"), 300)
+
+
 if __name__ == "__main__":
     unittest.main()

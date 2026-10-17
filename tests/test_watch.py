@@ -464,5 +464,76 @@ class TestChanges(unittest.TestCase):
         self.assertEqual(out[0]["session"], {"sid": "b", "chain": "c", "repo": "r"})
 
 
+
+class TestWatchHeadline(kit.FixtureCase):
+    """band-r1 §2 and §6 lines 2 and 4; F8 and F9: watch writes headline.json after each read's append."""
+
+    def headline(self):
+        with open(os.path.join(self.observer_state, "headline.json"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def run_watch(self, steps, ticks=2):
+        def fake_sleep(_seconds):
+            if steps:
+                steps.pop(0)()
+
+        with mock.patch.object(watch, "sleep", side_effect=fake_sleep):
+            return self.cli("watch", "--every", "60", "--ticks", str(ticks), *self.hooks())
+
+    def test_each_read_writes_the_headline(self):
+        seen = []
+        code, _out, err = self.run_watch([lambda: seen.append(json.loads(self.headline()))])
+        self.assertEqual(code, 0, err)
+        self.assertEqual([seen[0]["at"], json.loads(self.headline())["at"]], [kit.NOW, kit.NOW + 60])
+        self.assertEqual(json.loads(self.headline())["writer"], "watch")
+
+    def test_a_failed_second_read_leaves_the_file_byte_for_byte(self):
+        kept = []
+        away = self.session_root + ".away"
+
+        def first():
+            kept.append(self.headline())
+            os.rename(self.session_root, away)
+
+        code, _out, err = self.run_watch([first])
+        self.assertEqual(code, 0, err)
+        self.assertIn("watch: read 2 failed", err)
+        self.assertEqual(self.headline(), kept[0])
+
+    def test_a_headline_error_prints_its_line_and_the_read_counts(self):
+        real = watch.headline.write
+        calls = []
+
+        def flaky(facts):
+            calls.append(facts)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            real(facts)
+
+        with mock.patch.object(watch.headline, "write", side_effect=flaky):
+            code, out, err = self.run_watch([], ticks=2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.splitlines(), ["watch: headline.json was not written: disk full"])
+        self.assertIn("read 2 \u00b7 every 60 s", out)
+        with open(os.path.join(self.observer_state, "record.jsonl"), encoding="utf-8") as fh:
+            self.assertEqual(len(fh.readlines()), 14, "the baseline once; no record line repeats")
+        self.assertEqual(json.loads(self.headline())["at"], kit.NOW + 60)
+
+    def test_on_a_tty_the_headline_error_line_follows_the_screen(self):
+        """slice-5 review F1: the clear never wipes it; stdout and stderr share one terminal, as on a pty."""
+        os.environ.pop("NO_COLOR", None)
+        term = Terminal()
+        with mock.patch.object(watch, "sleep"), \
+                mock.patch.object(watch.headline, "write", side_effect=OSError("disk full")), \
+                contextlib.redirect_stdout(term), contextlib.redirect_stderr(term):
+            code = cli.main(["watch", "--every", "60", "--ticks", "2"] + self.hooks())
+        self.assertEqual(code, 0)
+        shown = term.getvalue().split(watch.CLEAR)
+        self.assertEqual(len(shown), 3, "two cleared screens")
+        for screen in shown[1:]:
+            self.assertTrue(screen.startswith("Observer "), "each clear opens a screen")
+            self.assertEqual(screen.splitlines()[-1], "watch: headline.json was not written: disk full")
+
+
 if __name__ == "__main__":
     unittest.main()

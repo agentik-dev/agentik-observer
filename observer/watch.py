@@ -25,6 +25,11 @@ the session works; any other verdict by its name and its why, and a sighting by
 its what, each with its ages (`40 min`, `3 h`) masked, since they move with the
 clock alone. `watch` never writes the cursor and never reads the record.
 
+After each read's append it writes `headline.json` (`observer/headline.py`),
+the band's facts, with `fresh_s` max(180, 3 x `--every`); a failed write prints
+its own stderr line after the screen, so a TTY's clear never wipes it, and the
+read still counts, so no record line repeats.
+
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
 test hooks. A first read that fails exits 2 as `status` does; a later one,
@@ -36,7 +41,7 @@ import shutil
 import sys
 import time
 
-from observer import cli, guard, record, report, roots, sources, verdict
+from observer import cli, guard, headline, record, report, roots, sources, verdict
 
 sleep = time.sleep
 CLEAR = "\x1b[H\x1b[2J"
@@ -283,10 +288,19 @@ def tick(args, now, previous, run=None):
     sightings = record.sightings(live, verdicts, now)
     appended = changes(previous, (lines_by_sid, sightings), sessions, now)
     record.append(appended)
+    moves = cli._moves(live, verdicts, now)
+    failed = None
+    try:  # after the append; its own error line, so the read still counts (slice 5 ruling 1b, F8)
+        headline.write(headline.facts(live, verdicts, moves, now, "watch", headline.watch_fresh_s(run["every"])))
+    except Exception as exc:
+        failed = "watch: headline.json was not written: %s" % exc
     shown = dict(run, tools=sightings)
     _lead(previous)
-    for line in screen(live, verdicts, cli._moves(live, verdicts, now), appended, previous, now, shown, width(), color()):
+    for line in screen(live, verdicts, moves, appended, previous, now, shown, width(), color()):
         print(line)
+    if failed:  # after the screen, so a TTY's clear never wipes it (slice-5 review F1)
+        sys.stdout.flush()
+        print(failed, file=sys.stderr)
     names = report.names(live)
     run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(live))))
                       + list(run.get("earlier") or []))[:CHANGES_MAX]

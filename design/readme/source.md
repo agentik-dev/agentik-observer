@@ -15,13 +15,13 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.4.0` all five work.
+In version `0.5.0` all five work, and a band above each session's prompt shows the watch's headline.
 
 | verb | what it does | writes |
 |---|---|---|
 | `status [--json] [--all]` | one read: a row per live session, its verdict and evidence, helpers under their seat | nothing |
-| `report [--peek] [--since T] [--json]` | the twelve-line read, your moves first, each with its paste line (the exact line to feed in, whole) under it; moves the last-look cursor unless `--peek` | the cursor; the record |
-| `watch [--every N]` | draws the live screen every N seconds (default 60) in your own terminal: the headline, YOU with each move's paste line, SESSIONS, CHANGES and TOOLS; appends to the record when a verdict changes, a session leaves or a new tool sighting appears; never moves the cursor | the record |
+| `report [--peek] [--since T] [--json]` | the twelve-line read, your moves first, each with its paste line (the exact line to feed in, whole) under it; moves the last-look cursor unless `--peek` | the cursor; the record; `headline.json` |
+| `watch [--every N]` | draws the live screen every N seconds (default 60) in your own terminal: the headline, YOU with each move's paste line, SESSIONS, CHANGES and TOOLS; appends to the record when a verdict changes, a session leaves or a new tool sighting appears; never moves the cursor | the record; `headline.json` |
 | `findings [--json] [--since T]` | the record's tool lines: each sighting of a tool it reads misbehaving, for agentik-hq | nothing |
 | `doctor [--json]` | the state roots it can read, the tools it finds, the config path | nothing |
 
@@ -31,6 +31,8 @@ In version `0.4.0` all five work.
 Each session gets one verdict, the first rule that fires winning, in this order: `gone`, `limited: <error>`, `stuck: <why>` (rules a to f), `waiting on you: <what>`, `idle`, `waiting on a helper`, `busy`, `unknown: <evidence>`.
 Each verdict carries its evidence: the file or field, and its age.
 A sitting past 80% that still acts and a dirty tree are attributes on its line; an open question in a repo's `OPEN-QUESTIONS.md` is a move on the You line, not a verdict.
+The band is one line above every session's prompt, `Observer: 13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 open question; first: alpha/62a565e4`, drawn from `headline.json`, which `watch` writes after each read and `report` on every run (`status` writes nothing).
+Past 120 s it carries its age, `Observer (2 min ago): ...`; past the file's `fresh_s` (`watch`: max(180, 3 x `--every`); `report`: 300, or the `fresh_s` on disk while that file is fresh, whoever wrote it) it reads `Observer (47 min ago): stale; is watch running?`; past 24 h, or with no file, it draws nothing; a file it cannot read draws `Observer: headline.json unreadable`.
 A session whose newest stamp is an open `AskUserQuestion` call reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; its You line says to answer it in its terminal, with no paste line.
 
 ## Does it work?
@@ -91,7 +93,7 @@ It costs no tokens and never moves `report`'s cursor.
 
 ```
 $ agentik observer doctor
-agentik-observer 0.4.0
+agentik-observer 0.5.0
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -131,7 +133,8 @@ The tool needs Python 3.12 or later and nothing else.
 
 Each command relays the tool's output verbatim, with `allowed-tools: Bash(agentik-observer *)`.
 The skill `observer` teaches a session what the verdicts mean, the report's shape, and that a session never runs the report on a loop of its own: continuous watching is `agentik observer watch` in your own terminal.
-The plugin has no hooks and no agents, so installing it changes nothing in a session.
+The plugin's one hooks module, `plugin/hooks/band.tsx`, is the band (band-r1): it hooks `session.start` and `ui.render` alone, reads `headline.json` once at start and every 30 s in an interactive session, keeps the line in its one `$.state` value `observer.band` (typed in `plugin/types/index.d.ts`), runs nothing, writes no file and takes no model turn.
+The plugin has no agents and no gating hook, so it cannot refuse, rewrite or start anything in a session.
 
 ## The state it reads
 
@@ -139,12 +142,13 @@ The plugin has no hooks and no agents, so installing it changes nothing in a ses
 |---|---|---|
 | session | `$AGENTIK_SESSION_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-session` | per session `sessions/<sid>/`: activity, meter, charter, respawn mark; the ledger of ended sessions |
 | relay | `$AGENTIK_RELAY_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-relay` | `nights/<night>/status.json` |
-| observer | `$AGENTIK_OBSERVER_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-observer` | its own: the cursor `last-look.json` and the record `record.jsonl` |
+| observer | `$AGENTIK_OBSERVER_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-observer` | its own: the cursor `last-look.json`, the record `record.jsonl` and the band's `headline.json` |
 
 The session and relay roots fall back to their folder's name before the agentik rename while only that folder exists.
 Beside the roots it reads the live `ps` listing, each watched repo's charter and `OPEN-QUESTIONS.md`, three git reads (`log` since the cursor on `HEAD`, `status --porcelain`, `worktree list`), a transcript's last 64 KiB for a session with no stamp, and `agentik-agents status --json` when it is on PATH.
 
 The record, `record.jsonl`, is append-only and kept for agentik-hq: `report` adds one session line per live session (`{"ts", "kind": "session", "session": {"sid", "chain", "repo"}, "verdict", "why", "level", "evidence": [{"path", "line"}]}`) and one tool line per sighting of a tool misbehaving (`{"ts", "kind": "tool", "tool", "what", "evidence"}`); `status` never writes.
+The band's file, `headline.json`, holds six keys, `{"v": 1, "at", "fresh_s", "writer", "line", "waits"}`, and is replaced whole through the guard's write; a failed read writes nothing.
 The config is `${XDG_CONFIG_HOME:-~/.config}/agentik/observer/config.yaml`; this slice reports its path and does not read it.
 
 ## The guard
@@ -173,6 +177,8 @@ Stdlib `unittest`, from `tests/`, with no network and no live state:
 | `tests/test_verdict.py` | one test per verdict and per stuck rule, each move's `paste`, the restart line from its three sources and the launcher's cap in the text, and the proofs of the design's section 7: the order, the quiet window's edge, a STOP older than the sitting, `owner-kill`, a night stopped before the sitting, a spent `limited.json` |
 | `tests/test_status.py` | `status --json` over the fixtures: the busy session's facts, the live count, `--all`, the table, and that it writes nothing |
 | `tests/test_report.py` | at most twelve lines with the You line second, the cursor moved and left by `--peek`, the folding of busy sessions and of moves, the loop line cut at 120, the paste line whole under its You line and counted with it, `report --json` moves with `paste` |
+| `tests/test_headline.py` | the band's line over the fixtures and made-up sessions, the open questions counted, the cut at 160, the six keys `watch` and `report --peek` write, `status` writing none, the file under 1024 bytes, the guard's one write by the syntax tree, the path rule with `~` expanded, the twins `HEADLINE` and `BAND_LINE` read from `plugin/hooks/band.test.tsx` |
+| `plugin/hooks/band.test.tsx` | the band under `claude plugin test` on the terminal and the desktop surface: its ages, the stale line, nothing past 24 h or with no file, unreadable, a survey, one read per 30 s and none per render, the row over what is drawn beneath, the path rule, no timer when not interactive |
 | `tests/test_cursor.py` | the first look, the next look's commits and Done-ness, `--since` |
 | `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings`, an append that never truncates, two writers of 200 lines that lose none |
 | `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a busy session's moving stamp, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run, an out-of-range stamp, a failed first read, the five blocks on a pipe, a paste line whole where the You line is cut, a narrow width, CHANGES from this run alone, `NO_COLOR`, the default of 60, and `screen` pure |
@@ -185,7 +191,7 @@ python3 -m unittest tests.test_guard
 make check
 ```
 
-`make check` runs under `scripts/bounded`, in order: `test`, `lint`, `doclint`, `hygiene`, `validate`, `decisions`, then the README's freshness by its sidecar.
+`make check` runs under `scripts/bounded`, in order: `test`, `lint`, `doclint`, `hygiene`, `validate`, `modtest` (the band's tests, `claude plugin test plugin` in a 60 s wall), `decisions`, then the README's freshness by its sidecar.
 
 ## Conventions shared with the sibling plugins
 
@@ -217,7 +223,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.4.0`, slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
+Status: version `0.5.0`, slice 5: the band above every session's prompt reads `headline.json`, which `watch` and `report` write; slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
 
 | surface | state |
 |---|---|
@@ -227,6 +233,7 @@ Status: version `0.4.0`, slice 4: `status`, `report`, `findings` and `watch` wor
 | The sources and the verdicts | Working over the fixtures |
 | `status`, `report`, `findings`: the cursor and the record | Working over the fixtures |
 | The plugin: four commands and one skill | Working |
+| The band: `headline.json` and the Mod that draws it | Working over the fixtures and the engine's test kit |
 | `watch`: the live screen, the paste lines, the record's changes | Working over the fixtures |
 
 ## Layout
@@ -236,9 +243,11 @@ Status: version `0.4.0`, slice 4: `status`, `report`, `findings` and `watch` wor
 CLAUDE.md              how a session in this repo works
 DECISIONS.md           the decisions in force
 Makefile               make check, make test, make doctor, make install, make readme
-observer/              the package: cli, roots, guard, sources, verdict, report, cursor, record, watch
+observer/              the package: cli, roots, guard, sources, verdict, report, cursor, record, watch, headline
 plugin/                the plugin, self-contained: what an install copies
 plugin/commands/       status, report, findings, doctor
+plugin/hooks/          the band: hooks.json, band.tsx and its tests
+plugin/types/          the band's state contract
 plugin/skills/observer the skill: the verdicts, the report, the rule
 design/                the design of record and this README's source
 docs/sibling.md        the shared conventions paragraph
