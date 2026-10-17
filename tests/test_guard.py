@@ -322,6 +322,42 @@ class TestWrite(unittest.TestCase):
             self.assertEqual(guard.state_root(), fresh)
         self.assertTrue(os.path.isdir(fresh))
 
+    def test_append_refuses_a_path_outside_the_root(self):
+        os.symlink(self.outside, os.path.join(self.state, "folder"))
+        os.symlink(os.path.join(self.outside, "f.jsonl"), os.path.join(self.state, "f.jsonl"))
+        for path in (os.path.join(self.outside, "x.jsonl"),
+                     os.path.join(self.state, "..", "outside", "x.jsonl"),
+                     os.path.join(self.state, "folder", "x.jsonl"),
+                     os.path.join(self.state, "f.jsonl"),
+                     self.state):
+            with self.assertRaises(guard.GuardError, msg=path):
+                guard.append(path, "x\n")
+        self.assertEqual(os.listdir(self.outside), [])
+
+    def test_append_writes_only_at_the_end_of_an_existing_file(self):
+        target = os.path.join(self.state, "record.jsonl")
+        guard.write(target, "old\n")
+        inode = os.stat(target).st_ino
+        flags = []
+        real_open = os.open
+
+        def spy(path, flag, *rest):
+            flags.append(flag)
+            return real_open(path, flag, *rest)
+
+        with mock.patch.object(guard.os, "open", side_effect=spy), \
+                mock.patch.object(guard.os, "replace", side_effect=AssertionError("replaced")):
+            guard.append(target, "new\n")
+            guard.append(os.path.join(self.state, "deeper", "fresh.jsonl"), "first\n")
+        with open(target, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "old\nnew\n")
+        self.assertEqual(os.stat(target).st_ino, inode)
+        for flag in flags:
+            self.assertTrue(flag & os.O_APPEND)
+            self.assertFalse(flag & os.O_TRUNC)
+        self.assertEqual(len(flags), 2)
+        self.assertEqual(sorted(os.listdir(self.state)), ["deeper", "record.jsonl"])
+
 
 class TestReadTail(unittest.TestCase):
     def setUp(self):

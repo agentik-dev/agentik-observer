@@ -1,8 +1,8 @@
 """The record, for agentik-hq (observer-r1 section 3.6).
 
 One append-only file, `<state>/record.jsonl`, readable while the observer is not
-running, with no handling state on the observer's side. `report` appends; `status`
-never writes; `findings` prints the tool lines. Two kinds of line:
+running, with no handling state on the observer's side. `report` and `watch`
+append; `status` never writes; `findings` prints the tool lines. Two kinds of line:
 
     {"ts", "kind": "session", "session": {"sid", "chain", "repo"}, "verdict",
      "why", "level", "evidence": [{"path", "line"}]}
@@ -10,8 +10,11 @@ never writes; `findings` prints the tool lines. Two kinds of line:
 
 The repo is a bare name; the paths are as the observer read them (the record
 lives outside every repo). One tool line per sighting, no deduplication across
-runs, no level. Appending reads the file, adds the lines and rewrites it whole
-through `guard.write`, which moves a temporary file into place.
+runs, no level. Appending goes through `guard.append`, which opens the file
+`O_APPEND` and never reads it first, so two writers (`watch` and a hand-run
+`report`) lose no line. A write that fails partway may leave a fragment with no
+newline; the next append in the same process starts with one, so only the
+fragment is lost, and `read` skips it.
 """
 import json
 import os
@@ -22,6 +25,7 @@ NAME = "record.jsonl"
 SESSION_TOOL = "agentik-session"
 RELAY_TOOL = "agentik-relay"
 METER_LAG = 600
+_torn = False  # an append failed partway: the next one starts with a newline
 
 
 def path():
@@ -38,13 +42,17 @@ def _text():
 
 def append(lines):
     """Add the lines (dicts) to the record; its resolved path, or None when there is nothing to add."""
+    global _torn
     if not lines:
         return None
-    text = _text()
-    if text and not text.endswith("\n"):
-        text += "\n"
-    text += "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines)
-    return guard.write(path(), text)
+    text = "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines)
+    try:
+        written = guard.append(path(), ("\n" if _torn else "") + text)
+    except BaseException:
+        _torn = True
+        raise
+    _torn = False
+    return written
 
 
 def read(since=None, kind=None):

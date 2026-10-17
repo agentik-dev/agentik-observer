@@ -1,4 +1,4 @@
-"""The command line: --version, each verb's --help, the stub, and doctor."""
+"""The command line: --version, each verb's --help, no stub left, and doctor."""
 import contextlib
 import io
 import json
@@ -12,7 +12,6 @@ from unittest import mock
 from observer import __version__, cli
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STUBS = ("watch",)
 DOCTOR_KEYS = {"version", "ok", "session", "relay", "observer", "agents", "config"}
 
 
@@ -30,14 +29,14 @@ class TestSurface(unittest.TestCase):
     def test_version(self):
         code, out, _err = call("--version")
         self.assertEqual(code, 0)
-        self.assertEqual(out.strip(), "agentik-observer " + __version__)
+        self.assertEqual(out.strip(), "agentik-observer 0.2.0")
 
     def test_version_from_the_module(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, "-m", "observer", "--version"], cwd=ROOT,
                               capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "agentik-observer 0.1.0")
+        self.assertEqual(done.stdout.strip(), "agentik-observer 0.2.0")
 
     def test_each_verb_has_help(self):
         for verb in cli.VERBS:
@@ -50,18 +49,18 @@ class TestSurface(unittest.TestCase):
         for verb, flag in (("status", "--json"), ("status", "--all"), ("report", "--peek"),
                            ("report", "--since"), ("report", "--json"), ("watch", "--every"),
                            ("findings", "--json"), ("findings", "--since"), ("doctor", "--json"),
-                           ("status", "--ps"), ("status", "--now"), ("report", "--ps"), ("report", "--now")):
+                           ("status", "--ps"), ("status", "--now"), ("report", "--ps"), ("report", "--now"),
+                           ("watch", "--ticks"), ("watch", "--ps"), ("watch", "--now")):
             with self.subTest(verb=verb, flag=flag):
                 _code, out, _err = call(verb, "--help")
                 self.assertIn(flag, out)
 
-    def test_the_stub_exits_2_on_stderr(self):
-        for verb in STUBS:
-            with self.subTest(verb=verb):
-                code, out, err = call(verb)
-                self.assertEqual(code, 2)
-                self.assertEqual(out, "")
-                self.assertEqual(err.strip(), "observer: %s: not in this slice" % verb)
+    def test_no_verb_is_a_stub(self):
+        self.assertFalse(hasattr(cli, "STUB"))
+        with open(os.path.join(ROOT, "observer", "cli.py"), encoding="utf-8") as fh:
+            self.assertNotIn("not in this slice", fh.read())
+        _code, out, _err = call("watch", "--help")
+        self.assertIn("test hook: stop after N reads", out)
 
     def test_no_verb_is_usage(self):
         code, _out, err = call()

@@ -8,10 +8,11 @@ allowed-tools: Bash(agentik-observer *)
 
 `agentik-observer` reads the state the session plugin, the agents tool and the
 relay already write, and gives each open session one verdict with its evidence.
-It reads; it never acts on a watched session. Run its verbs through the
-commands: `/observer:status`, `/observer:report`, `/observer:findings`,
-`/observer:doctor`. In version 0.1.0 only `doctor` works; the other verbs say
-they are not in this slice and exit 2.
+It reads; it never acts on a watched session. In version 0.2.0 its five verbs
+work. Run four of them through the commands: `/observer:status`,
+`/observer:report`, `/observer:findings`, `/observer:doctor`. The fifth,
+`watch`, is the owner's own process in a terminal of theirs, not a command of
+the plugin: a session never starts it.
 
 ## The verdicts
 

@@ -1,10 +1,10 @@
 """The safety contract as code (observer-r1 section 3.8).
 
-`run` is the only path to a child process, `write` the only path to a file
-write, and `make_dir` the only path to a new folder; `read_tail` reads a
-transcript's tail under a byte cap. The tests grep the package: the
-child-process module, a write-mode open and `os.replace` appear in this file
-alone.
+`run` is the only path to a child process, `write` and `append` the only
+paths to a file write, and `make_dir` the only path to a new folder;
+`read_tail` reads a transcript's tail under a byte cap. The tests grep the
+package: the child-process module, a write-mode open, `os.open` and
+`os.replace` appear in this file alone.
 
 `run` refuses any program but `ps`, `git` and `agentik-agents`, named bare and
 found on PATH. Of git it allows the verbs `log`, `status` (with
@@ -17,7 +17,7 @@ every git child runs with `core.fsmonitor` set false in its environment
 on the timeout `subprocess` ends that child, the one signal this package ever
 causes, and only to a child it started.
 
-`write` and `make_dir` refuse any path that does not resolve inside the
+`write`, `append` and `make_dir` refuse any path that does not resolve inside the
 observer's own state root, a symlink that leads out included: never a repo, a
 worktree, or another tool's state root.
 """
@@ -207,6 +207,37 @@ def write(path, text):
         except OSError:
             pass
         raise
+    return target
+
+
+APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+
+
+def append(path, text):
+    """Add text at the end of a file inside the observer's state root.
+
+    The file opens with `O_APPEND` (created 0o644 when absent, its folder through
+    `make_dir`), so every write lands after whatever another writer added; it is
+    never read, truncated or replaced. The text goes in one write, looping on a
+    short one, then the file is fsynced. Returns the resolved path.
+
+    It opens the path `_inside` resolved, with `O_NOFOLLOW`, which refuses a
+    symlink at the last path component only: the folders above it were
+    resolved at the time of the check, and a writer of the same user who swaps
+    one for a symlink between the check and the open can still lead it out.
+    """
+    if not isinstance(text, str):
+        raise TypeError("append takes text")
+    target = _inside(path, _root())
+    make_dir(os.path.dirname(target))
+    data = memoryview(text.encode("utf-8"))
+    fd = os.open(target, APPEND_FLAGS, 0o644)
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     return target
 
 
