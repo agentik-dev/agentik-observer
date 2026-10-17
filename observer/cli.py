@@ -327,7 +327,8 @@ def status(args):
     shown = sessions if args.all else live
     if args.json:
         out = {"now": sources.iso(now), "sessions": [report.session_json(s, verdicts[s["sid"]], now) for s in shown],
-               "moves": sorted(_moves(live, verdicts), key=lambda m: m["rank"]),
+               "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
+                         for m in sorted(_moves(live, verdicts), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
                "known": len(sessions), "anonymous_claudes": meta["anonymous"], "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))

@@ -160,8 +160,88 @@ class TestVerdicts(kit.FixtureCase):
         self.assertIn("open question 2. Where the served plan lives", moves[0]["text"])
 
 
+def replace_line(ps_text, pid, command):
+    out = []
+    for line in ps_text.splitlines():
+        if line.split()[:1] == [str(pid)]:
+            line = " ".join(line.split()[:3] + [command])
+        out.append(line)
+    return "\n".join(out)
+
+
+class TestMoves(kit.FixtureCase):
+    """Slice 3 rulings 2 and 3: every move carries `paste`, the restart line from its three sources."""
+
+    def move(self, label, ps_text=None, mutate=None):
+        sessions, _meta = self.gather(ps_text)
+        session = sessions[kit.sid(label)]
+        if mutate:
+            mutate(session)
+        v = verdict.decide(session, NOW)
+        moves = verdict.moves(session, v)
+        self.assertEqual(len(moves), 1, (label, v))
+        return session, moves[0]
+
+    def head(self, session):
+        return "cd %s && agentik session run --chain alpha-orchestrator -- " % session["repo"]
+
+    def test_the_restart_line_reads_the_launcher_first(self):
+        session, move = self.move("stuck-respawn-stall")
+        self.assertEqual(verdict.restart_line(session), move["paste"])
+        self.assertEqual(move["paste"], self.head(session) + session["process"]["launcher"]["args"])
+        self.assertTrue(move["paste"].endswith("and the act named."), move["paste"])
+        self.assertNotIn(verdict.NOT_ON_DISK, move["text"])
+
+    def test_the_restart_line_reads_its_own_claude_line_without_the_launcher(self):
+        session, move = self.move("stuck-respawn-stall", ps_text=without(self.ps_text, 5669))
+        self.assertIsNone(session["process"]["launcher"])
+        self.assertEqual(move["paste"], self.head(session) + "--model fable " + session["process"]["loop"])
+        self.assertNotIn("--session-id", move["paste"])
+        self.assertNotIn(verdict.NOT_ON_DISK, move["text"])
+
+    def test_the_restart_line_falls_to_the_chains_start_model(self):
+        ps_text = replace_line(without(self.ps_text, 5669), 5670, "claude --session-id %s" % kit.sid("stuck-respawn-stall"))
+        session, move = self.move("stuck-respawn-stall", ps_text=ps_text)
+        self.assertEqual(move["paste"], self.head(session) + "--model fable")
+        self.assertTrue(move["text"].endswith("; " + verdict.NOT_ON_DISK), move["text"])
+
+    def test_the_cap_names_the_cause(self):
+        session, move = self.move("stuck-respawn-stall")
+        self.assertEqual(verdict.cap_reached(session), (12, 12))
+        self.assertIn("its launcher reached its cap of 12 restarts in 24 h", move["text"])
+        self.assertNotIn("no restart of chain", move["text"])
+
+        def under(s):
+            for line in s["chain_lines"]:
+                line["restarts_24h"] = 3
+        session, move = self.move("stuck-respawn-stall", mutate=under)
+        self.assertIsNone(verdict.cap_reached(session))
+        self.assertIn("no restart of chain alpha-orchestrator; look at its launcher's terminal", move["text"])
+
+    def test_every_move_carries_paste(self):
+        _s, waiting = self.move("waiting-you-waiting3")
+        self.assertTrue(waiting["paste"].startswith("/loop Continue"), waiting)
+        self.assertTrue(len(waiting["paste"]) > verdict.LOOP_CUT and "\u2026" not in waiting["paste"])
+        _s, stop = self.move("waiting-you-respawn-stop")
+        self.assertTrue(stop["paste"].endswith(os.path.join("respawn", "beacon", "STOP")), stop)
+        _s, call = self.move("stuck-open-call")
+        self.assertIsNone(call["paste"])
+        sessions, _meta = self.gather()
+        asks = verdict.question_moves(list(sessions.values()))
+        self.assertTrue(asks and all(m["paste"] == verdict.ASK for m in asks), asks)
+        for s in sessions.values():
+            for m in verdict.moves(s, verdict.decide(s, NOW)):
+                self.assertEqual(set(m), {"rank", "sid", "repo", "text", "paste"})
+
+
 class TestStuckE(kit.FixtureCase):
     RELAY = "relay-stopped"
+
+    def test_a_stopped_night_pastes_the_relays_resume_line(self):
+        sessions, _meta = self.gather()
+        session = sessions[kit.sid("busy")]
+        move = verdict.moves(session, verdict.decide(session, NOW))[0]
+        self.assertEqual(move["paste"], "agentik relay resume q3")
 
     def test_stuck_e_night_stopped_after_the_sitting_started(self):
         v = self.decide("busy")

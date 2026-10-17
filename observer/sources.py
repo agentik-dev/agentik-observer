@@ -173,7 +173,8 @@ def _claude_args(words):
 
 
 def _launcher(words):
-    """The respawn launcher's facts when the command is one: its form and `--chain`."""
+    """The respawn launcher's facts when the command is one: its form, `--chain`, `--profile`
+    and `args`, the text after its `--` (claude's own words; None without any)."""
     names = [os.path.basename(w) for w in words]
     form = None
     for i, name in enumerate(names):
@@ -185,9 +186,10 @@ def _launcher(words):
             break
     if form is None:
         return None
-    chain, profile = None, None
+    chain, profile, args = None, None, None
     for i, word in enumerate(rest):
         if word == "--":
+            args = " ".join(rest[i + 1:]) or None
             break
         if word == "--chain" and i + 1 < len(rest):
             chain = rest[i + 1]
@@ -195,7 +197,7 @@ def _launcher(words):
             chain = word.split("=", 1)[1]
         elif word == "--profile" and i + 1 < len(rest):
             profile = rest[i + 1]
-    return {"form": form, "chain": chain, "profile": profile}
+    return {"form": form, "chain": chain, "profile": profile, "args": args}
 
 
 def loop_glob(prompt):
@@ -218,7 +220,7 @@ def processes(ps_text):
     None without one), `model`, `resumed`, `prompt` (the first prompt), `loop`
     (the prompt when it is a `/loop` line), `glob` (the charter glob it names)
     and `launcher` (the respawn launcher's facts when it is the parent: `pid`,
-    `form`, `chain`, `profile`).
+    `form`, `chain`, `profile`, `args`).
     """
     rows = []
     for line in ps_text.splitlines():
@@ -326,7 +328,8 @@ def ledger(root):
     """`ledger.jsonl`: `{"sessions": {sid: [ended, ...]}, "chains": [...], "errors": [...]}`.
 
     A session row has no `kind` and an `ended`; a chain line is `restart` or
-    `stop`, with `chain`, `at`, `from_session` and `to_session`.
+    `stop`, with `chain`, `at`, `from_session` and `to_session`, and the launcher's
+    `restarts_24h`, `cap`, `start_model` and `repo` as written (None when absent).
     """
     path = os.path.join(root, "ledger.jsonl")
     out = {"path": path, "sessions": {}, "chains": [], "errors": []}
@@ -351,7 +354,9 @@ def ledger(root):
         if kind in ("restart", "stop"):
             out["chains"].append({"kind": kind, "chain": row.get("chain"), "at": parse_iso(row.get("at")),
                                   "from_session": row.get("from_session") or row.get("session"),
-                                  "to_session": row.get("to_session"), "line": n})
+                                  "to_session": row.get("to_session"), "line": n,
+                                  "restarts_24h": row.get("restarts_24h"), "cap": row.get("cap"),
+                                  "start_model": row.get("start_model"), "repo": row.get("repo")})
         elif kind is None and isinstance(row.get("session"), str):
             ended = parse_iso(row.get("ended"))
             if ended is not None:
