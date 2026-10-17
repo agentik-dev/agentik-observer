@@ -21,7 +21,7 @@ Observer 04:11  4 sessions · 1 stuck · 1 waits on you · 2 busy       read 7 �
 YOU
  alpha    stalled at RESPAWN since 23:04 (5 h): its launcher reached its cap of 12 restarts in 24 h
           restart in its terminal:
-          cd ~/code/alpha && agentik session run --chain nightly -- --model fable /loop Continue from the Next act of the newest history/sittings/*-nightly.md charter. …
+          cd <repo> && agentik session run --chain nightly -- --model fable /loop Continue from the Next act of the newest history/sittings/*-nightly.md charter. …
  alpha    open question 63 and 4 more
           /decisions:ask in alpha
  beacon   open question 4 and 1 more
