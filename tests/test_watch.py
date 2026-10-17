@@ -394,6 +394,23 @@ class TestChanges(unittest.TestCase):
         return {"ts": "t0", "kind": "session", "session": {"sid": sid, "chain": "c", "repo": "r"},
                 "verdict": name, "why": why, "level": "", "evidence": []}
 
+    def test_only_the_ages_verdict_writes_are_masked(self):
+        for minutes in list(range(0, 300)) + [1440, 6000]:
+            written = verdict.age(kit.NOW, kit.NOW - minutes * 60)
+            self.assertTrue(verdict.AGE_RE.fullmatch("(%s)" % written), written)
+            self.assertEqual(verdict.AGE_RE.sub("N", "quiet %s" % written), "quiet N")
+        for other in ("(120 min)", "(1 h)", "(05 min)", "5 min", "50 min", "2 h"):
+            self.assertIsNone(verdict.AGE_RE.fullmatch(other), other)
+        self.assertFalse(hasattr(watch, "AGE") or hasattr(watch, "AGE_PAREN"))
+        pairs = {"w": ("waiting on you", "WAITING 3: rerun after 5 min", "WAITING 3: rerun after 50 min"),
+                 "b": ("stuck", "(b) a Bash call open since 11:10 (49 min)", "(b) a Bash call open since 11:10 (50 min)"),
+                 "c": ("stuck", "(c) wind-down at 91.0% and quiet 43 min", "(c) wind-down at 91.0% and quiet 2 h"),
+                 "q": ("waiting on you", "a question in the selector (1 min)", "a question in the selector (3 min)")}
+        before = {sid: self.line(sid, name, old) for sid, (name, old, _new) in pairs.items()}
+        after = {sid: self.line(sid, name, new) for sid, (name, _old, new) in pairs.items()}
+        out = watch.changes((before, []), (after, []), [{"sid": sid} for sid in sorted(pairs)], kit.NOW)
+        self.assertEqual([o["session"]["sid"] for o in out], ["w"])
+
     def test_changes_masks_the_ages_and_ends_a_vanished_session(self):
         before = {"a": self.line("a", "busy", "activity 2 min"), "b": self.line("b", "idle", "asleep since 11:20")}
         after = {"a": self.line("a", "busy", "activity 7 min")}

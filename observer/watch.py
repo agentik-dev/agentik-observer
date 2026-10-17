@@ -40,7 +40,6 @@ from observer import cli, guard, record, report, roots, sources, verdict
 
 sleep = time.sleep
 CLEAR = "\x1b[H\x1b[2J"
-AGE = re.compile(r"\b\d+ (?:min|h)\b")
 NAME_ONLY = ("busy", "idle", "waiting on a helper")
 VANISHED = "no process and no state directory carry the sid"
 BLOCKS = ("YOU", "SESSIONS", "CHANGES", "TOOLS")
@@ -53,7 +52,6 @@ ORDER = ("stuck", "limited", "waiting on you", "idle", "waiting on a helper", "b
 ARROW = "\u2192"
 DOT = " \u00b7 "
 LETTER = re.compile(r"^\(([a-z])\) ")
-AGE_PAREN = re.compile(r" \(\d+ (?:min|h)\)")
 
 
 class ReadFailed(Exception):
@@ -61,8 +59,14 @@ class ReadFailed(Exception):
 
 
 def _same(text):
-    """A why or a what with its ages masked."""
-    return AGE.sub("N", text or "")
+    """A why or a what with the ages `verdict.age` wrote masked (`verdict.AGE_RE`), its other text kept."""
+    return verdict.AGE_RE.sub("N", text or "")
+
+
+def _unaged(why):
+    """The why without its parenthesised ages, for SESSIONS' short column; a bare age stays."""
+    return verdict.AGE_RE.sub(lambda m: "\0" if m.group(0).startswith("(") else m.group(0), why).replace(
+        " \0", "").replace("\0", "")
 
 
 def _verdict_changed(old, new):
@@ -201,7 +205,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                                              names[s["sid"]])):
         v = verdict_by_sid[s["sid"]]
         word, why = named(v.name, v.why)
-        why = AGE_PAREN.sub("", why)
+        why = _unaged(why)
         helper = _helper_text(s)
         if helper:
             why = "%s \u00b7 %s" % (why, helper) if why else helper

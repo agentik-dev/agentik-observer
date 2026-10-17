@@ -83,6 +83,12 @@ def age(now, epoch):
     return "%d h" % (minutes // 60)
 
 
+# Exactly the ages `age` writes into a why (0 to 119 min, 2 h and on): in parentheses after a time,
+# or bare after rule (c)'s `quiet`; a charter's own `5 min` is none of them (slice 4 ruling 4a).
+_AGE_MIN, _AGE_H = r"(?:1[01]\d|[1-9]?\d) min", r"(?:[2-9]|[1-9]\d+) h"
+AGE_RE = re.compile(r"\((?:%s|%s)\)|(?<=quiet )(?:%s|%s)\b" % (_AGE_MIN, _AGE_H, _AGE_MIN, _AGE_H))
+
+
 def article(word):
     """`an` before a word that starts with a vowel letter, else `a`."""
     first = str(word)[:1].lower()
