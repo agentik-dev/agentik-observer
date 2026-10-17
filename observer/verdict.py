@@ -472,6 +472,7 @@ def _reenter(session):
 
 
 NOT_ON_DISK = "its start line is not on disk: add the /loop line"
+NO_PATH = "its repo path is unknown"
 SID_OPTIONS = ("--session-id", "--resume", "-r")
 
 
@@ -518,11 +519,26 @@ def _own_args(process):
     return " ".join(out) or None
 
 
+def repo_path(session):
+    """The path the restart line's `cd` takes: the session's repo, else its process cwd, each only when
+    path-shaped (starts with `/`); None else. The ledger's `repo` is a name, never a path (slice 4 ruling 1d)."""
+    for path in (session.get("repo"), session.get("cwd")):
+        if isinstance(path, str) and path.startswith("/"):
+            return path
+    return None
+
+
+def _no_path(session):
+    """`; its repo path is unknown` for a chain whose restart line has no path to `cd` to, else empty."""
+    return "; %s" % NO_PATH if session.get("chain") and repo_path(session) is None else ""
+
+
 def _restart(session):
-    """`(line, source)` for a chain stalled at RESPAWN (ruling 3), source 1 to 3; `(None, None)` without a chain."""
+    """`(line, source)` for a chain stalled at RESPAWN (ruling 3), source 1 to 3; `(None, None)` without a chain
+    or without a repo path."""
     chain = session.get("chain")
     row = last_restart(session) or {}
-    repo = session.get("repo") or session.get("cwd") or row.get("repo")
+    repo = repo_path(session)
     if not chain or not repo:
         return None, None
     process = session.get("process") or {}
@@ -587,6 +603,7 @@ def moves(session, verdict, name=None, now=None):
                     name, hhmm(written), session.get("chain"))
             if source == 3:
                 text += "; %s" % NOT_ON_DISK
+            text += _no_path(session)
         elif letter == "b":
             activity = session.get("activity") or {}
             tool = activity.get("tool", "?")
@@ -621,7 +638,8 @@ def moves(session, verdict, name=None, now=None):
             text = "%s holds at RESPAWN under the STOP file %s" % (name, stop.get("path"))
             paste = stop.get("path")
         elif why.startswith("RESPAWN"):
-            text = "%s at RESPAWN and its chain stopped; restart its launcher in its terminal" % name
+            text = "%s at RESPAWN and its chain stopped; restart its launcher in its terminal%s" % (
+                name, _no_path(session))
             paste = restart_line(session)
         elif why.startswith("STOPPED"):
             text = "%s says %s" % (name, cut(why, 80))

@@ -235,6 +235,27 @@ class TestMoves(kit.FixtureCase):
         self.assertEqual(shlex.split(move["paste"]), self.words(session, "--model", "fable"))
         self.assertTrue(move["text"].endswith("; " + verdict.NOT_ON_DISK), move["text"])
 
+    def test_the_restart_line_never_cds_to_the_ledgers_repo_name(self):
+        def nameless(s):
+            s["repo"], s["cwd"] = None, None
+        session, move = self.move("stuck-respawn-stall", mutate=nameless)
+        self.assertEqual(verdict.last_restart(session)["repo"], "alpha")
+        self.assertIsNone(move["paste"])
+        self.assertIsNone(verdict.restart_line(session))
+        self.assertTrue(move["text"].endswith("; its repo path is unknown"), move["text"])
+
+        def named(s):
+            s["repo"], s["cwd"] = "alpha", None
+        session, move = self.move("stuck-respawn-stall", mutate=named)
+        self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("; " + verdict.NO_PATH), move["text"])
+
+        def cwd_only(s):
+            s["repo"], s["cwd"] = None, "/opt/elsewhere/alpha"
+        session, move = self.move("stuck-respawn-stall", mutate=cwd_only)
+        self.assertTrue(move["paste"].startswith("cd /opt/elsewhere/alpha && "), move["paste"])
+        self.assertNotIn(verdict.NO_PATH, move["text"])
+
     def test_the_restart_line_quotes_a_path_with_a_space(self):
         session, _move = self.move("stuck-respawn-stall")
         session["repo"] = "/opt/my work/alpha"
