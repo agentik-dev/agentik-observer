@@ -379,12 +379,19 @@ def rule_idle(s, now, cfg):
                    [_stamp_ev(s, ("activity.json", _at(s["activity"])), now)], [])
 
 
+def helper_name(call):
+    """A helper by its agent type or the description from its call, else `a helper`; never the call's
+    `toolu_` file name (slice 4 ruling 2f)."""
+    return call.get("agent") or call.get("description") or "a helper"
+
+
 def rule_waiting_on_helper(s, now, cfg):
     calls, fresh_helper = helper_signs(s, now, cfg)
     if not calls and not fresh_helper:
         return None
     helper = _at(s.get("helper_activity"))
-    ev = [_ev(c["path"], "an open call since %s (%s)" % (hhmm(c["at"]), age(now, c["at"]))) for c in calls]
+    ev = [_ev(c["path"], "%s: an open call since %s (%s)" % (helper_name(c), hhmm(c["at"]), age(now, c["at"])))
+          for c in calls]
     if helper is not None:
         stamp = s.get("helper_activity") or {}
         # A batch event (`PostToolBatch`) writes `"tool": null`: the event names it then.

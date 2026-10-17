@@ -278,7 +278,9 @@ def _evidence_text(v):
     if not v.evidence:
         return ""
     first = v.evidence[0]
-    base = (first.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
+    parts = (first.get("path") or "").rstrip("/").rsplit("/", 2)
+    # a helper's call file is named by its call id; its line names the helper (slice 4 ruling 2f)
+    base = "" if len(parts) > 1 and parts[-2] == "calls" else parts[-1]
     text = "%s: %s" % (base, first["line"]) if base else first["line"]
     return WHOLE_SID.sub(r"\1", text)
 

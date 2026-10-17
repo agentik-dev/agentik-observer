@@ -1,4 +1,5 @@
 """The verdicts (observer-r1 sections 3.3 and 7; criterion 2): one fixture and one test each."""
+import json
 import os
 import shlex
 import unittest
@@ -61,6 +62,26 @@ class TestVerdicts(kit.FixtureCase):
             s["turn_ended"] = {"at": s["activity"]["at"] + 1}
         v = self.decide("busy", mutate=answered)
         self.assertNotIn(verdict.SELECTOR, v.why)
+
+    def test_a_helper_is_named_by_its_call_never_its_call_id(self):
+        v = self.assertVerdict("waiting-helper", "waiting on a helper")
+        self.assertTrue(v.evidence[0]["line"].startswith("a helper: an open call since "), v.evidence)
+        calls = os.path.join(self.session_dir("waiting-helper"), "calls")
+        name = os.listdir(calls)[0]
+        with open(os.path.join(calls, name), "w", encoding="utf-8") as fh:
+            json.dump({"at": NOW - 120, "tool_input": {"subagent_type": "general-purpose",
+                                                       "description": "build the parser slice"}}, fh)
+        session = self.gather()[0][kit.sid("waiting-helper")]
+        self.assertEqual((session["calls"][0]["agent"], session["calls"][0]["description"]),
+                         ("general-purpose", "build the parser slice"))
+        v = verdict.decide(session, NOW)
+        self.assertTrue(v.evidence[0]["line"].startswith("general-purpose: an open call since "), v.evidence)
+        session["calls"][0]["agent"] = None
+        self.assertEqual(verdict.helper_name(session["calls"][0]), "build the parser slice")
+        code, out, err = self.cli("status", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("toolu_", out)
+        self.assertIn("general-purpose: an open call since", out)
 
     def test_waiting_on_you_waiting3(self):
         v = self.assertVerdict("waiting-you-waiting3", "waiting on you", "WAITING 3")
