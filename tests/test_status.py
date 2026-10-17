@@ -48,6 +48,18 @@ class TestStatus(kit.FixtureCase):
         self.assertTrue(lines[seat + 1].startswith("  helper "))
         self.assertIn("13 live of 15 known", lines[-1])
 
+    def test_the_evidence_column_cuts_sids_to_8(self):
+        code, out, err = self.cli("status", "--all", *self.hooks())
+        self.assertEqual(code, 0, err)
+        gone = next(line for line in out.splitlines() if line.startswith(kit.sid("gone")[:8]))
+        self.assertIn("a row for %s ended" % kit.sid("gone")[:8], gone)
+        self.assertNotIn(kit.sid("gone"), gone)
+        for sid in (s["sid"] for s in kit.MAP["sessions"].values()):
+            self.assertNotIn(sid, out)
+        facts = self.status_json("--all")
+        rows = {row["sid"]: row for row in facts["sessions"]}
+        self.assertIn(kit.sid("gone"), rows[kit.sid("gone")]["evidence"][0]["line"])
+
     def test_status_writes_nothing(self):
         self.cli("status", *self.hooks())
         self.cli("status", "--json", *self.hooks())

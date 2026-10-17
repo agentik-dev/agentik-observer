@@ -270,12 +270,17 @@ def model_short(model):
     return model[len("claude-"):] if model.startswith("claude-") else model
 
 
+# A whole sid inside a text; the table prints its first 8, as its sid column does (slice 4 ruling 2e).
+WHOLE_SID = re.compile(r"\b([0-9a-fA-F]{8})-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+
+
 def _evidence_text(v):
     if not v.evidence:
         return ""
     first = v.evidence[0]
     base = (first.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
-    return "%s: %s" % (base, first["line"]) if base else first["line"]
+    text = "%s: %s" % (base, first["line"]) if base else first["line"]
+    return WHOLE_SID.sub(r"\1", text)
 
 
 def table(sessions, verdict_by_sid, now, agents_present):
