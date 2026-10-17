@@ -337,11 +337,17 @@ def selector_open(s):
     return at
 
 
-def rule_waiting_on_you(s, now, cfg):
+def rule_selector(s, now, cfg):
+    """An open `AskUserQuestion` call waits on you at once, ahead of the stuck rules: a question is in
+    the selector whatever the quiet window, the meter's zone or the RESPAWN mark say (slice 4 ruling 1b)."""
     asked = selector_open(s)
-    if asked is not None:
-        return Verdict("waiting on you", "%s (%s)" % (SELECTOR, age(now, asked)), S2,
-                       [_stamp_ev(s, ("activity.json", asked), now)], [])
+    if asked is None:
+        return None
+    return Verdict("waiting on you", "%s (%s)" % (SELECTOR, age(now, asked)), S2,
+                   [_stamp_ev(s, ("activity.json", asked), now)], [])
+
+
+def rule_waiting_on_you(s, now, cfg):
     charter = s.get("charter") or {}
     next_act = charter.get("next_act") or ""
     path = charter.get("path")
@@ -433,9 +439,9 @@ def rule_unknown(s, now, cfg):
     return Verdict("unknown", "no rule fired", "", ev, [])
 
 
-RULES = (rule_gone, rule_limited, rule_stuck_a, rule_stuck_b, rule_stuck_c, rule_stuck_d,
-         rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle, rule_waiting_on_helper,
-         rule_busy)
+RULES = (rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
+         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle,
+         rule_waiting_on_helper, rule_busy)
 
 
 def attributes(s, now, cfg):

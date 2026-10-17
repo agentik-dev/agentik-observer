@@ -56,6 +56,15 @@ class TestVerdicts(kit.FixtureCase):
         # past the quiet window it still waits on you, never stuck (b)
         v = self.assertVerdict("stuck-open-call", "waiting on you", "a question in the selector (49 min)", mutate=ask)
 
+    def test_a_question_in_the_selector_wins_over_the_checkpoint_zones(self):
+        # the refuter's F1: past the quiet window at notice or wind-down, the selector reading, never stuck (c)
+        for zone, pct in (("notice", 85.0), ("wind-down", 92.0)):
+            def ask(s, zone=zone, pct=pct):
+                s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+                s["meter"] = dict(s["meter"], zone=zone, pct_context=pct)
+            v = self.assertVerdict("stuck-open-call", "waiting on you", mutate=ask)
+            self.assertEqual(verdict.label(v), "waiting on you: a question in the selector (49 min)", zone)
+
     def test_a_question_answered_reads_by_the_other_rules(self):
         def answered(s):
             s["activity"] = dict(s["activity"], tool="AskUserQuestion")
@@ -339,6 +348,16 @@ class TestMoves(kit.FixtureCase):
         def ask(s):
             s["activity"] = dict(s["activity"], tool="AskUserQuestion")
         session, move = self.move("stuck-open-call", mutate=ask)
+        self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
+        self.assertIsNone(move["paste"])
+        self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
+                        move["text"])
+
+    def test_a_question_in_the_selector_at_notice_is_its_you_line(self):
+        def ask(s):
+            s["activity"] = dict(s["activity"], tool="AskUserQuestion")
+            s["meter"] = dict(s["meter"], zone="notice", pct_context=85.0)
+        _session, move = self.move("stuck-open-call", mutate=ask)
         self.assertEqual(move["rank"], verdict.RANK["waiting on you"])
         self.assertIsNone(move["paste"])
         self.assertTrue(move["text"].endswith("a question in the selector (49 min); answer it in its terminal"),
