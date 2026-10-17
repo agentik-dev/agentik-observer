@@ -57,6 +57,21 @@ class TestReportCLI(kit.FixtureCase):
         self.assertEqual(len(facts["you"]), 6)
         self.assertTrue(all(m["paste"] == "/decisions:ask" for m in facts["you"]))
 
+    def test_the_whole_you_line_is_cut_at_120_the_paste_whole(self):
+        sessions, _meta = self.gather()
+        session = sessions[kit.sid("stuck-respawn-stall")]
+        session["chain_lines"][-1]["start_model"] = None
+        session["process"]["launcher"] = None
+        session["process"]["command"] = "claude --session-id %s" % session["sid"]
+        session["repo"] = None
+        session["cwd"] = "/opt/work/" + "a-long-folder-name/" * 6 + "alpha"
+        move = verdict.moves(session, verdict.decide(session, NOW), now=NOW)[0]
+        self.assertGreater(len("You: " + move["text"]), 160, move["text"])
+        you = report.you_lines([move], paste=True)
+        self.assertEqual(len(you[0]), report.YOU_CUT)
+        self.assertTrue(you[0].endswith("…"), you[0])
+        self.assertEqual(you[1], report.PASTE_INDENT + move["paste"])
+
     def test_report_moves_the_cursor(self):
         self.report()
         with open(self.cursor_path(), encoding="utf-8") as fh:

@@ -23,6 +23,7 @@ from observer import sources, verdict as verdicts
 
 CAP = 12
 YOU_MAX = 4
+YOU_CUT = 120  # the whole You line, `You: ` in it (slice 4 ruling 2h)
 PASTE_INDENT = "  "
 NOTHING_STUCK = "nothing stuck"
 SUBJECT_CUT = 80
@@ -101,14 +102,15 @@ def you_lines(moves, paste=False, cap=CAP):
     """The You lines, the most urgent first; with `paste`, under each You line whose move has one,
     its paste line: two spaces and the line to feed in, whole, never cut (slice 3 ruling 2).
 
-    `cap` is the most You lines, the fold line among them; a paste line is not counted."""
+    `cap` is the most You lines, the fold line among them; a paste line is not counted.
+    Each You line is cut at 120 characters with `…`; its paste line stays whole."""
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:
         return ["You: nothing"]
     shown = _shown(ordered, cap)
     out = []
     for m in ordered[:shown]:
-        out.append("You: %s" % m["text"])
+        out.append(verdicts.cut("You: %s" % m["text"], YOU_CUT))
         if paste and m.get("paste"):
             out.append(PASTE_INDENT + m["paste"])
     if len(ordered) > shown:
