@@ -100,9 +100,15 @@ def changes(previous, current, sessions, now):
     return out
 
 
+# `record.sightings`' meter-lag what, whose minute count grows each read while the meter stays behind:
+# one sighting however far behind (the refuter's F3).
+METER_LAG = re.compile(r"^(meter\.json )\d+( min behind activity\.json while busy)$")
+
+
 def _sighting(line):
-    """A tool line's key: its tool, its what with the ages masked, and its evidence paths."""
-    return line["tool"], _same(line["what"]), tuple(e.get("path") for e in line.get("evidence") or [])
+    """A tool line's key: its tool, its what with the ages and the meter's lag masked, and its evidence paths."""
+    what = METER_LAG.sub(r"\1N\2", line["what"] or "")
+    return line["tool"], _same(what), tuple(e.get("path") for e in line.get("evidence") or [])
 
 
 def named(name, why):

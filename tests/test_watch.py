@@ -346,6 +346,30 @@ class TestWatch(kit.FixtureCase):
         self.assertIn("(default 60)", out)
 
 
+class TestMeterLag(kit.FixtureCase):
+    def test_a_growing_meter_lag_is_one_sighting(self):
+        # the refuter's F3: a busy session whose meter falls further behind each read records it once
+        sessions, _meta = self.gather()
+        s = sessions[kit.sid("busy")]
+        start = s["activity"]["at"]
+        s["meter"] = dict(s.get("meter") or {}, ts_at=start - 690)
+        previous, appended = None, []
+        for read in range(3):
+            now = kit.NOW + read * 60
+            s["activity"] = dict(s["activity"], at=start + read * 60)
+            v = verdict.decide(s, now)
+            self.assertEqual(v.name, "busy", v)
+            lines = {s["sid"]: record.session_line(s, v, now)}
+            seen = record.sightings([s], {s["sid"]: v}, now)
+            self.assertEqual(len(seen), 1, seen)
+            out = watch.changes(previous, (lines, seen), [s], now)
+            appended.append([o["what"] for o in out if o.get("kind") == "tool"])
+            previous = (lines, seen)
+        self.assertEqual(len(appended[0]), 1, appended)
+        self.assertTrue(watch.METER_LAG.match(appended[0][0]), appended[0][0])
+        self.assertEqual(appended[1:], [[], []])
+
+
 class TestScreen(unittest.TestCase):
     def test_the_screen_is_pure_and_names_nothing_when_quiet(self):
         sessions = [{"sid": "%08d-0000-4000-8000-000000000000" % n, "repo_name": name,
