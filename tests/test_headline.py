@@ -8,6 +8,7 @@ import ast
 import collections
 import json
 import os
+import re
 import types
 import unittest
 from unittest import mock
@@ -127,6 +128,29 @@ class TestHeadlineFixture(kit.FixtureCase):
         code, _out, err = self.cli("report", *self.hooks())
         self.assertEqual(code, 0, err)
         self.assertLess(len(self.file().encode("utf-8")), 1024)
+
+
+def twins():
+    """HEADLINE and BAND_LINE, read from the band's test file as agentik-session's twins read theirs."""
+    with open(os.path.join(kit.ROOT, "plugin", "hooks", "band.test.tsx"), encoding="utf-8") as fh:
+        text = fh.read()
+    headline_ = re.search(r"^const HEADLINE = '(.*)'$", text, re.M).group(1)
+    band = re.search(r"^const BAND_LINE = '(.*)'$", text, re.M).group(1)
+    return headline_, band
+
+
+class TestTwins(kit.FixtureCase):
+    """band-r1 §6 line 6: the fixture's headline.json is the band test's HEADLINE, which draws BAND_LINE."""
+
+    def test_the_fixture_line_is_headlines_and_the_band_draws_band_line(self):
+        headline_, band = twins()
+        with mock.patch("observer.watch.sleep"):
+            code, _out, err = self.cli("watch", "--ticks", "1", *self.hooks())
+        self.assertEqual(code, 0, err)
+        with open(os.path.join(self.observer_state, "headline.json"), encoding="utf-8") as fh:
+            written = json.load(fh)
+        self.assertEqual(written, json.loads(headline_))
+        self.assertEqual(band, "Observer: " + written["line"])
 
 
 class TestPath(unittest.TestCase):
