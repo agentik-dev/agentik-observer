@@ -112,7 +112,7 @@ def you_lines(moves, paste=False, cap=CAP):
         if paste and m.get("paste"):
             out.append(PASTE_INDENT + m["paste"])
     if len(ordered) > shown:
-        out.append("You: and %d more; status --json has them" % (len(ordered) - shown))
+        out.append("You: and %d more; report --json has them" % (len(ordered) - shown))  # slice 4 ruling 2g
     return out
 
 
