@@ -2,13 +2,14 @@
 
     agentik-observer [--version] <verb> [options]
 
-The verbs are `status`, `report`, `watch`, `findings` and `doctor`. `watch` is
-not in this slice: it says so and exits 2. Exit codes report the task, not the
-sessions' states: 0 done, 1 a check said no, 2 usage or an unreadable state root.
+The verbs are `status`, `report`, `watch`, `findings` and `doctor`; `watch`
+lives in `observer/watch.py`. Exit codes report the task, not the sessions'
+states: 0 done, 1 a check said no, 2 usage or an unreadable state root.
 
-`status` and `report` take two test hooks, `--ps <file>` (a saved `ps -axo
-pid,ppid,etime,command` listing in place of running `ps`) and `--now <iso>` (the
-clock); without them the CLI runs `ps` through the guard and reads the clock.
+`status`, `report` and `watch` take two test hooks, `--ps <file>` (a saved `ps
+-axo pid,ppid,etime,command` listing in place of running `ps`) and `--now <iso>`
+(the clock); without them the CLI runs `ps` through the guard and reads the
+clock. `watch` takes a third, `--ticks N`, which stops it after N reads.
 """
 import argparse
 import datetime
@@ -23,7 +24,6 @@ from observer import __version__, cursor, guard, record, report, roots, sources,
 
 PROG = "agentik-observer"
 VERBS = ("status", "report", "watch", "findings", "doctor")
-STUB = "observer: %s: not in this slice"
 AGENTS = "agentik-agents"
 
 
@@ -34,6 +34,16 @@ def _every(value):
         raise argparse.ArgumentTypeError("not a whole number of seconds: %r" % value)
     if n < 1:
         raise argparse.ArgumentTypeError("at least 1 second: %r" % value)
+    return n
+
+
+def _ticks(value):
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("not a whole number of reads: %r" % value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("at least 1 read: %r" % value)
     return n
 
 
@@ -72,10 +82,17 @@ def build_parser():
     _hooks(report)
 
     watch = sub.add_parser("watch", help="redraw status every N seconds; record a verdict's change",
-                           description="A foreground process: redraws status every N seconds and "
-                                       "appends to the record whenever a verdict changes.")
+                           description="A foreground process in your own terminal: redraws status "
+                                       "every N seconds and appends to the record whenever a verdict "
+                                       "changes, a session leaves or a new tool sighting appears; "
+                                       "never moves the cursor. Ctrl-C stops it. With --now the clock "
+                                       "starts there and moves N seconds per read; --ps is re-read "
+                                       "at every read.")
     watch.add_argument("--every", metavar="N", type=_every, default=300,
                        help="seconds between redraws (default 300)")
+    watch.add_argument("--ticks", metavar="N", type=_ticks,
+                       help="test hook: stop after N reads instead of running until Ctrl-C")
+    _hooks(watch)
 
     findings = sub.add_parser("findings", help="the tool lines of the record, for agentik-hq",
                               description="The record's tool lines: each sighting of a tool the "
@@ -290,6 +307,12 @@ def _moves(live, verdicts):
     return out + verdict.question_moves(live)
 
 
+def footer(live, sessions, now, meta):
+    """`status`'s last line, which `watch` prints under each table too."""
+    return "status: %d live of %d known at %s; %d claude process%s without a sid" % (
+        len(live), len(sessions), verdict.hhmm(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es")
+
+
 def status(args):
     try:
         now = parse_now(args.now)
@@ -311,8 +334,7 @@ def status(args):
         return 0
     for line in report.table(shown, verdicts, now, meta["agents"]):
         print(line)
-    print("status: %d live of %d known at %s; %d claude process%s without a sid" % (
-        len(live), len(sessions), verdict.hhmm(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es"))
+    print(footer(live, sessions, now, meta))
     return 0
 
 
@@ -398,8 +420,8 @@ def main(argv=None):
         return report_verb(args)
     if args.verb == "findings":
         return findings(args)
-    print(STUB % args.verb, file=sys.stderr)
-    return 2
+    from observer import watch  # here, not at the top: watch reads through this module
+    return watch.run(args)
 
 
 if __name__ == "__main__":
