@@ -19,6 +19,7 @@ from observer import sources, verdict as verdicts
 CAP = 12
 YOU_MAX = 4
 PASTE_INDENT = "  "
+NOTHING_STUCK = "nothing stuck"
 SUBJECT_CUT = 80
 FOLD = ("busy", "idle", "waiting on a helper")
 URGENCY = ("stuck", "limited", "waiting on you", "unknown", "waiting on a helper", "idle", "busy", "gone")
@@ -47,17 +48,25 @@ def _phrase(name, n):
     return form % n
 
 
-def headline(sessions, verdict_by_sid, now):
+def phrases(sessions, verdict_by_sid):
+    """The headline's counts, the most urgent first (`4 stuck`, `2 wait on you`), and `nothing stuck` last
+    when none is."""
     counts = {}
     for s in sessions:
         name = verdict_by_sid[s["sid"]].name
         counts[name] = counts.get(name, 0) + 1
     parts = [_phrase(n, counts[n]) for n in URGENCY if counts.get(n)]
+    return parts + ([] if counts.get("stuck") else [NOTHING_STUCK])
+
+
+def headline(sessions, verdict_by_sid, now):
+    parts = phrases(sessions, verdict_by_sid)
+    counted = [p for p in parts if p != NOTHING_STUCK]
     text = "Observer %s: %d session%s" % (verdicts.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s")
-    if parts:
-        text += "; " + ", ".join(parts)
-    if not counts.get("stuck"):
-        text += "; nothing stuck"
+    if counted:
+        text += "; " + ", ".join(counted)
+    if NOTHING_STUCK in parts:
+        text += "; " + NOTHING_STUCK
     return text
 
 
