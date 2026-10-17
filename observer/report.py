@@ -87,6 +87,48 @@ def headline(sessions, verdict_by_sid, now):
     return text
 
 
+BAND_RANKS = ("stuck", "limited", "waiting on you")
+NOTHING_WAITS = "nothing waits on you"
+
+
+def open_questions(sessions):
+    """The open questions over the sessions' repos, each repo counted once (band-r1 §1; slice 5 ruling 1a, F4)."""
+    seen, n = set(), 0
+    for s in sessions:
+        repo = s.get("repo")
+        if not repo or repo in seen or not s.get("open_questions"):
+            continue
+        seen.add(repo)
+        n += len(s["open_questions"])
+    return n
+
+
+def band_line(sessions, verdict_by_sid, moves):
+    """The band's text after `Observer: ` (band-r1 §1): the sessions, the owner's ranks (stuck, limited,
+    waiting on you), the open questions, and `first:` the session or repo of the first You line;
+    `N sessions; nothing waits on you` when none of those holds. Pure."""
+    text = "%d session%s" % (len(sessions), "" if len(sessions) == 1 else "s")
+    counts = {}
+    for s in sessions:
+        name = verdict_by_sid[s["sid"]].name
+        if name in BAND_RANKS:
+            counts[name] = counts.get(name, 0) + 1
+    parts = [_phrase(name, counts[name]) for name in BAND_RANKS if counts.get(name)]
+    questions = open_questions(sessions)
+    if questions:
+        parts.append("%d open question%s" % (questions, "" if questions == 1 else "s"))
+    if not parts:
+        return text + "; " + NOTHING_WAITS
+    text += "; " + ", ".join(parts)
+    ordered = sorted(moves, key=lambda m: m["rank"])
+    if ordered:
+        first = ordered[0]
+        label = names(sessions).get(first["sid"]) if first.get("sid") else first.get("repo")
+        if label:
+            text += "; first: " + label
+    return text
+
+
 def _shown(ordered, cap):
     """How many of the ranked moves keep their own You line: four, or every move that is stuck,
     limited or waiting on you when they are more, so none of those folds while a lower-ranked move

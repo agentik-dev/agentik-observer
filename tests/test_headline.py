@@ -1,0 +1,139 @@
+"""headline.json: the band's facts (band-r1 sections 1, 2, 5 and 6; slice 5 ruling 1).
+
+The fixture runs use the kit (`TZ=UTC`, a fresh `AGENTIK_OBSERVER_STATE`, the
+fixture `--ps`, `--now 2026-10-16T12:00:00Z`); the pure cases use made-up
+sessions. Nothing reads the live state roots.
+"""
+import ast
+import collections
+import json
+import os
+import types
+import unittest
+from unittest import mock
+
+from observer import cli, headline, report, roots
+from tests import kit
+
+V = collections.namedtuple("V", "name")
+LINE_1 = "13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 open question; first: alpha/62a565e4"
+
+
+def session(sid, repo=None, questions=None):
+    s = {"sid": sid}
+    if repo:
+        s.update(repo="/work/" + repo, repo_name=repo)
+    if questions:
+        s["open_questions"] = list(questions)
+    return s
+
+
+def move(rank, sid, repo):
+    return {"rank": rank, "sid": sid, "repo": repo, "text": "x", "paste": None}
+
+
+class TestBandLine(unittest.TestCase):
+    """band-r1 §6 line 1, and F4: the questions are counted, not their repos."""
+
+    def test_busy_alone_with_no_question_nothing_waits(self):
+        sessions = [session("a" * 8 + "-1", "alpha"), session("b" * 8 + "-2", "beacon")]
+        verdicts = {s["sid"]: V("busy") for s in sessions}
+        self.assertEqual(report.band_line(sessions, verdicts, []), "2 sessions; nothing waits on you")
+
+    def test_one_session_reads_singular(self):
+        s = session("c" * 8 + "-3", "alpha")
+        self.assertEqual(report.band_line([s], {s["sid"]: V("idle")}, []), "1 session; nothing waits on you")
+
+    def test_open_questions_count_the_questions_over_the_live_repos(self):
+        sessions = [session("d1", "alpha", ["q1", "q2", "q3"]), session("d2", "alpha", ["q1", "q2", "q3"]),
+                    session("d3", "beacon", ["q9"])]
+        verdicts = {s["sid"]: V("busy") for s in sessions}
+        moves = [move(3, None, "alpha"), move(3, None, "beacon")]
+        self.assertEqual(report.band_line(sessions, verdicts, moves), "3 sessions; 4 open questions; first: alpha")
+
+    def test_first_names_the_most_urgent_move(self):
+        sessions = [session("e1", "alpha"), session("e2", "beacon")]
+        verdicts = {"e1": V("waiting on you"), "e2": V("stuck")}
+        moves = [move(2, "e1", "alpha"), move(0, "e2", "beacon")]
+        self.assertEqual(report.band_line(sessions, verdicts, moves),
+                         "2 sessions; 1 stuck, 1 waits on you; first: beacon")
+
+    def test_waits_reads_the_owner_ranks(self):
+        self.assertFalse(headline.waits([]))
+        self.assertTrue(headline.waits([move(3, None, "alpha")]))
+
+    def test_the_line_is_cut_at_160(self):
+        sessions = [session("f%d" % n, "repo-with-a-very-long-name-%d" % n) for n in range(3)]
+        verdicts = {s["sid"]: V("stuck") for s in sessions}
+        long_name = "r" * 200
+        moves = [move(0, None, long_name)]
+        got = headline.facts(sessions, verdicts, moves, 1.5, "report", 300)
+        self.assertEqual(len(got["line"]), 160)
+        self.assertTrue(got["line"].endswith("…"))
+        self.assertEqual(sorted(got), sorted(headline.KEYS))
+        self.assertEqual(got["at"], 1)
+
+
+class TestHeadlineFixture(kit.FixtureCase):
+    def look(self):
+        args = types.SimpleNamespace(ps=self.ps_path, now=kit.NOW_ISO)
+        sessions, verdicts, _meta = cli.look(args, kit.NOW)
+        live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+        return live, verdicts, cli._moves(live, verdicts, kit.NOW)
+
+    def file(self):
+        with open(os.path.join(self.observer_state, "headline.json"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_band_line_over_the_live_fixture(self):
+        live, verdicts, moves = self.look()
+        self.assertEqual(len(live), 13)
+        self.assertEqual(report.band_line(live, verdicts, moves), LINE_1)
+
+    def test_write_replaces_the_file_whole(self):
+        live, verdicts, moves = self.look()
+        headline.write(headline.facts(live, verdicts, moves, kit.NOW, "report", 300))
+        headline.write(headline.facts(live, verdicts, [], kit.NOW + 60, "watch", 180))
+        self.assertEqual(os.listdir(self.observer_state), ["headline.json"])
+        got = json.loads(self.file())
+        self.assertEqual((got["at"], got["writer"], got["waits"]), (kit.NOW + 60, "watch", False))
+
+    def test_status_writes_no_file(self):
+        for argv in (("status",), ("status", "--json")):
+            code, _out, err = self.cli(*(argv + tuple(self.hooks())))
+            self.assertEqual(code, 0, err)
+            self.assertFalse(os.path.exists(os.path.join(self.observer_state, "headline.json")), argv)
+
+
+class TestPath(unittest.TestCase):
+    """band-r1 §6 line 10, as `roots.resolve_observer`, `~` expanded (F5)."""
+
+    def at(self, env):
+        with mock.patch.dict(os.environ, env, clear=True):
+            return headline.path(), roots.resolve_observer()[0]
+
+    def test_the_override_then_xdg_then_home(self):
+        tail = os.path.join("agentik-observer", "headline.json")
+        self.assertEqual(self.at({"AGENTIK_OBSERVER_STATE": "/s/obs", "HOME": "/h"})[0], "/s/obs/headline.json")
+        self.assertEqual(self.at({"XDG_STATE_HOME": "/x", "HOME": "/h"})[0], os.path.join("/x", tail))
+        self.assertEqual(self.at({"HOME": "/h"})[0], os.path.join("/h", ".local", "state", tail))
+        self.assertEqual(self.at({"AGENTIK_OBSERVER_STATE": "~/obs", "HOME": "/h"})[0], "/h/obs/headline.json")
+        self.assertEqual(self.at({"XDG_STATE_HOME": "~/x", "HOME": "/h"})[0], os.path.join("/h/x", tail))
+
+
+class TestOneWrite(unittest.TestCase):
+    """band-r1 §6 line 5 and F2: the module's one write is one call of the guard's write."""
+
+    def test_one_guard_write_call(self):
+        with open(os.path.join(kit.ROOT, "observer", "headline.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and n.func.attr == "write" and isinstance(n.func.value, ast.Name) and n.func.value.id == "guard"]
+        self.assertEqual(len(calls), 1)
+        opened = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                  and n.func.id == "open" and len(n.args) > 1]
+        self.assertEqual(opened, [], "headline.py opens no file to write")
+
+
+if __name__ == "__main__":
+    unittest.main()
