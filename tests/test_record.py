@@ -1,4 +1,5 @@
 """The record for agentik-hq (observer-r1 section 3.6; criterion 3)."""
+import errno
 import json
 import os
 import tempfile
@@ -84,6 +85,9 @@ class TestAppend(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"AGENTIK_OBSERVER_STATE": self.state})
         env.start()
         self.addCleanup(env.stop)
+        torn = mock.patch.object(record, "_torn", False)
+        torn.start()
+        self.addCleanup(torn.stop)
 
     def rows(self):
         with open(record.path(), encoding="utf-8") as fh:
@@ -103,6 +107,25 @@ class TestAppend(unittest.TestCase):
         self.assertTrue(now.startswith(old))
         self.assertEqual(os.stat(record.path()).st_ino, inode)
         self.assertEqual([row["n"] for row in self.rows()], [1, 2, 3])
+
+    def test_append_after_a_torn_write_loses_only_the_fragment(self):
+        record.append([{"n": 1}])
+        real_write = os.write
+        calls = []
+
+        def torn(fd, data):
+            calls.append(len(data))
+            if len(calls) == 1:
+                return real_write(fd, bytes(data[:5]))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(guard.os, "write", side_effect=torn):
+            with self.assertRaises(OSError):
+                record.append([{"n": 2}])
+        record.append([{"n": 3}])
+        record.append([{"n": 4}])
+        self.assertEqual([row.get("n") for row in record.read()], [1, 3, 4])
+        self.assertEqual(len(calls), 2)
 
     def test_append_two_threads_of_200_lose_no_line(self):
         def writer(name):
