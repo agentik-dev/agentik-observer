@@ -311,7 +311,7 @@ def _moves(live, verdicts, now=None):
 def footer(live, sessions, now, meta):
     """`status`'s last line, which `watch` prints under each table too."""
     return "status: %d live of %d known at %s; %d claude process%s without a sid" % (
-        len(live), len(sessions), verdict.hhmm(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es")
+        len(live), len(sessions), report.clock(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es")
 
 
 def status(args):

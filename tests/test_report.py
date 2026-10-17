@@ -2,7 +2,9 @@
 import json
 import os
 import shlex
+import time
 import unittest
+from unittest import mock
 
 from observer import report, verdict
 from tests import kit
@@ -28,9 +30,23 @@ class TestReportCLI(kit.FixtureCase):
     def test_at_most_twelve_lines_the_you_line_second(self):
         lines = self.report("--peek")
         self.assertLessEqual(len([line for line in lines if not line.startswith(report.PASTE_INDENT)]), 12)
-        self.assertTrue(lines[0].startswith("Observer 12:00: 13 sessions;"), lines[0])
+        self.assertTrue(lines[0].startswith("Observer 12:00 UTC: 13 sessions;"), lines[0])
         self.assertTrue(lines[1].startswith("You: "), lines[1])
         self.assertTrue(lines[-1].startswith("Tools: 1 sighting"), lines[-1])
+
+    def test_the_headline_carries_the_zone_once(self):
+        lines = self.report("--peek")
+        self.assertEqual(lines[0].count("UTC"), 1, lines[0])
+        _code, out, _err = self.cli("status", *self.hooks())
+        self.assertIn("13 live of 15 known at 12:00 UTC;", out.splitlines()[-1])
+        with mock.patch.dict(os.environ, {"TZ": "PST8PDT"}):
+            time.tzset()
+            try:
+                self.assertEqual(report.clock(NOW), "05:00 PDT")
+                self.assertTrue(report.headline([], {}, NOW).startswith("Observer 05:00 PDT: 0 sessions"))
+            finally:
+                os.environ["TZ"] = "UTC"
+                time.tzset()
 
     def test_report_moves_the_cursor(self):
         self.report()

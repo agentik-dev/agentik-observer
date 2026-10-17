@@ -14,6 +14,8 @@ Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
 `verdict.decide`.
 """
+import time
+
 from observer import sources, verdict as verdicts
 
 CAP = 12
@@ -59,10 +61,20 @@ def phrases(sessions, verdict_by_sid):
     return parts + ([] if counts.get("stuck") else [NOTHING_STUCK])
 
 
+def clock(now):
+    """`HH:MM ZONE`, the local time of `now` with its zone's mark (`06:08 PDT`), the headline's one zoned time
+    (slice 4 ruling 2a); the bare `HH:MM` when the zone has no name."""
+    try:
+        zone = time.strftime("%Z", time.localtime(now))
+    except (ValueError, OverflowError, OSError):
+        zone = ""
+    return "%s %s" % (verdicts.hhmm(now), zone) if zone else verdicts.hhmm(now)
+
+
 def headline(sessions, verdict_by_sid, now):
     parts = phrases(sessions, verdict_by_sid)
     counted = [p for p in parts if p != NOTHING_STUCK]
-    text = "Observer %s: %d session%s" % (verdicts.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s")
+    text = "Observer %s: %d session%s" % (clock(now), len(sessions), "" if len(sessions) == 1 else "s")
     if counted:
         text += "; " + ", ".join(counted)
     if NOTHING_STUCK in parts:

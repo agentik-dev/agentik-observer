@@ -11,7 +11,7 @@ import shlex
 import unittest
 from unittest import mock
 
-from observer import cli, record, verdict, watch
+from observer import cli, record, report, verdict, watch
 from tests import kit
 
 
@@ -68,7 +68,7 @@ class TestWatch(kit.FixtureCase):
         reads = screens(out)
         self.assertEqual(len(reads), 3)
         for n, screen in enumerate(reads):
-            self.assertTrue(screen.startswith("Observer %s  13 sessions" % verdict.hhmm(kit.NOW + 60 * n)), screen)
+            self.assertTrue(screen.startswith("Observer %s UTC  13 sessions" % verdict.hhmm(kit.NOW + 60 * n)), screen)
             self.assertIn("read %d \u00b7 every 60 s \u00b7 Ctrl-C stops" % (n + 1), screen.splitlines()[0])
 
     def test_the_first_read_is_the_baseline(self):
@@ -85,7 +85,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.lines()), 14)
         second = screens(out)[1]
-        self.assertTrue(second.startswith("Observer 12:01  13 sessions"), second)
+        self.assertTrue(second.startswith("Observer 12:01 UTC  13 sessions"), second)
         self.assertIn("read 2 \u00b7 every 60 s", second)
         self.assertEqual(block(second, "CHANGES"), [" baseline at 12:00: 13 sessions"])
 
@@ -133,7 +133,7 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual([(a["kind"], a["session"]["sid"], a["verdict"]) for a in added],
                          [("session", kit.sid("stuck-nowake"), "gone")])
         second = screens(out)[1]
-        self.assertTrue(second.startswith("Observer 12:05  12 sessions"), second)
+        self.assertTrue(second.startswith("Observer 12:05 UTC  12 sessions"), second)
         self.assertEqual(" ".join(block(second, "CHANGES")[0].split()), "12:05 alpha/7c140b88 stuck (d) \u2192 gone")
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
@@ -252,7 +252,7 @@ class TestWatch(kit.FixtureCase):
         code, out, err, _calls = self.watch(ticks=1)
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
-        self.assertTrue(lines[0].startswith("Observer 12:00  13 sessions \u00b7 4 stuck \u00b7 1 limited"), lines[0])
+        self.assertTrue(lines[0].startswith("Observer 12:00 UTC  13 sessions \u00b7 4 stuck \u00b7 1 limited"), lines[0])
         self.assertTrue(lines[0].endswith("read 1 \u00b7 every 60 s \u00b7 Ctrl-C stops"), lines[0])
         self.assertEqual([line for line in lines if line in watch.BLOCKS], list(watch.BLOCKS))
         rows = block(out, "SESSIONS")
@@ -350,7 +350,7 @@ class TestScreen(unittest.TestCase):
         out = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, False)
         self.assertEqual(out, watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, False))
         at = verdict.hhmm(kit.NOW)
-        self.assertTrue(out[0].startswith("Observer %s  2 sessions \u00b7 2 busy \u00b7 nothing stuck" % at), out[0])
+        self.assertTrue(out[0].startswith("Observer %s  2 sessions \u00b7 2 busy \u00b7 nothing stuck" % report.clock(kit.NOW)), out[0])
         self.assertEqual(len(out[0]), 100)
         self.assertEqual(out[2:5], ["YOU", " nothing", ""])
         self.assertEqual([" ".join(line.split()) for line in out[6:8]],
@@ -361,7 +361,7 @@ class TestScreen(unittest.TestCase):
     def test_an_empty_live_set_keeps_the_headers_dot(self):
         head = watch.screen([], {}, [], [], None, kit.NOW, {"reads": 1, "every": 60}, 100, False)[0]
         self.assertIn("0 sessions \u00b7 nothing stuck", head)
-        self.assertTrue(head.startswith("Observer %s  0 sessions \u00b7 nothing stuck " % verdict.hhmm(kit.NOW)), head)
+        self.assertTrue(head.startswith("Observer %s  0 sessions \u00b7 nothing stuck " % report.clock(kit.NOW)), head)
 
 
 class TestChanges(unittest.TestCase):
