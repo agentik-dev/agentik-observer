@@ -225,6 +225,25 @@ class TestFolding(unittest.TestCase):
         line = report.tools_line([stall, dict(stall)])
         self.assertEqual(line, "Tools: 1 sighting: " + texts[0])
 
+    def test_the_table_cuts_sids_names_no_call_file_and_cuts_the_evidence(self):
+        sid = "7f58567f-a995-432d-9840-ac3d9aa9966c"
+        cases = (([{"path": "/s/ledger.jsonl", "line": "a row for %s ended 10:30 (90 min)" % sid}],
+                  "ledger.jsonl: a row for 7f58567f ended 10:30 (90 min)"),
+                 ([{"path": "/s/sessions/%s" % sid, "line": "no stamp"}], "7f58567f: no stamp"),
+                 ([{"path": "/s/sessions/%s/calls/toolu_01AB" % sid, "line": "a helper: an open call since 11:57 (2 min)"}],
+                  "a helper: an open call since 11:57 (2 min)"),
+                 ([{"path": "/s/charter.md", "line": "WAITING 3: " + "x" * 200}], None))
+        for evidence, want in cases:
+            session, v = fake(0, "waiting on you", "WAITING 3: a step")
+            v = v._replace(evidence=evidence)
+            rows = report.table([session], {session["sid"]: v}, NOW, True)
+            column = rows[1][rows[0].index("evidence"):]
+            if want is None:
+                self.assertEqual(len(column), verdict.WHY_CUT)
+                self.assertTrue(column.startswith("charter.md: WAITING 3: x") and column.endswith("…"), column)
+            else:
+                self.assertEqual(column, want)
+
     def test_the_moves_order_stuck_limited_waiting_question(self):
         moves = [{"rank": r, "sid": None, "repo": None, "text": "rank %d" % r} for r in (3, 2, 1, 0)]
         you = report.you_lines(moves)
