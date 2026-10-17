@@ -288,14 +288,18 @@ def _evidence_text(v):
 
 
 def table(sessions, verdict_by_sid, now, agents_present):
-    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers under their seat."""
+    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers under their seat.
+
+    The evidence column is cut at the verdict's width (`verdict.WHY_CUT`) with `…`, as the verdict
+    column is; `status --json` keeps the whole text."""
     rows = [("sid", "repo", "model", "zone", "verdict", "evidence")]
     extra = {}
     for s in sessions:
         v = verdict_by_sid[s["sid"]]
         head = verdicts.label(v) + (" (%s)" % ", ".join(v.attributes) if v.attributes else "")
         rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
-                     (s.get("meter") or {}).get("zone") or "-", head, _evidence_text(v)))
+                     (s.get("meter") or {}).get("zone") or "-", head,
+                     verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
         helpers = []
         for h in s.get("helpers") or []:
             at = sources.parse_iso(h.get("last_tool_at"))
