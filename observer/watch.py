@@ -177,7 +177,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         return _paint(title, BOLD, color)
 
     left = "Observer %s  %d session%s%s%s" % (verdict.hhmm(now), len(sessions), "" if len(sessions) == 1 else "s",
-                                              DOT if sessions else "", DOT.join(report.phrases(sessions, verdict_by_sid)))
+                                              DOT, DOT.join(report.phrases(sessions, verdict_by_sid)))
     right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
     gap = width - len(left) - len(right)
     out = [left + " " * (gap if gap >= 2 else 3) + right, "", block("YOU")]

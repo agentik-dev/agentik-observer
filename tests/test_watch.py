@@ -358,6 +358,11 @@ class TestScreen(unittest.TestCase):
                           "gamma busy activity 1 min next: Act 1, the next step"])
         self.assertEqual(out[-5:], ["CHANGES", " baseline at %s: 2 sessions" % at, "", "TOOLS", " none"])
 
+    def test_an_empty_live_set_keeps_the_headers_dot(self):
+        head = watch.screen([], {}, [], [], None, kit.NOW, {"reads": 1, "every": 60}, 100, False)[0]
+        self.assertIn("0 sessions \u00b7 nothing stuck", head)
+        self.assertTrue(head.startswith("Observer %s  0 sessions \u00b7 nothing stuck " % verdict.hhmm(kit.NOW)), head)
+
 
 class TestChanges(unittest.TestCase):
     def test_a_count_a_rule_letter_and_a_chain_are_recorded_and_busy_by_its_name(self):
