@@ -10,12 +10,12 @@ export PYTHONDONTWRITEBYTECODE := 1
 # The guide section 5: `check` runs under scripts/bounded, one per tree by the lock
 # file .check.lock, an 840 s wall, held off above a load of 4 per core.
 
-.PHONY: check check-unlocked test lint doclint hygiene validate decisions doctor install readme
+.PHONY: check check-unlocked test lint doclint hygiene validate modtest decisions doctor install readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
 
-check-unlocked: test lint doclint hygiene validate decisions
+check-unlocked: test lint doclint hygiene validate modtest decisions
 	@if [ ! -f design/readme/source.md ]; then echo "readme: refused, absent design/readme/source.md"; exit 2; \
 	elif shasum -c --status design/readme/rendered.sha256 2>/dev/null; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
@@ -48,6 +48,12 @@ hygiene:
 validate:
 	@command -v claude >/dev/null 2>&1 || { echo "validate: unrun, no claude on PATH"; exit 2; }
 	$(PY) scripts/bounded --wall 60 -- claude plugin validate plugin/
+
+# The band's offline tests (band-r1 section 5): plugin/hooks/band.test.tsx under the
+# engine's test kit, no model run; unrun without claude, as validate.
+modtest:
+	@command -v claude >/dev/null 2>&1 || { echo "modtest: unrun, no claude on PATH"; exit 2; }
+	$(PY) scripts/bounded --wall 60 -- claude plugin test plugin
 
 # The ledger's generated block in CLAUDE.md, checked by agentik-decisions when it
 # is on PATH.
