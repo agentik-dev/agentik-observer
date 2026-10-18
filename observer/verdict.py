@@ -19,7 +19,7 @@ import re
 import shlex
 import time
 
-from observer.sources import CLAUDE_VALUED, SID
+from observer.sources import CLAUDE_VALUED, SID, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
@@ -169,6 +169,16 @@ def wake_stopped(session):
 def asleep(session):
     """The last tool armed a wake and the turn ended after it."""
     return last_tool(session) == WAKE_TOOL and not wake_stopped(session) and turn_ended_after_activity(session)
+
+
+def wake_pending(session, now):
+    """A wake an earlier turn armed (`sources.wake_pending`, read from the transcript), still pending
+    at `now`: before its due and the grace. None otherwise, or when the newest tool is the wake tool,
+    which `asleep` reads."""
+    pending = session.get("wake_pending")
+    if not pending or last_tool(session) == WAKE_TOOL or now >= pending["due"] + WAKE_GRACE:
+        return None
+    return pending
 
 
 def zone(session):
@@ -376,22 +386,43 @@ def rule_waiting_on_you(s, now, cfg):
                            S2, [_ev(path, next_act), _ev(s.get("ledger_path"), "line %d: stop" % lines[-1]["line"])], [])
     if next_act.startswith("STOPPED"):
         return Verdict("waiting on you", cut(next_act, WHY_CUT), S2, [_ev(path, next_act)], [])
-    if turn_ended_after_activity(s) and (last_tool(s) != WAKE_TOOL or wake_stopped(s)):
-        ended = _at(s.get("turn_ended"))
-        limited = s.get("limited")
-        if limited and limited["at"] >= ended:
-            return None
-        recent = [at for _n, at in stamps(s)] + [c["at"] for c in s.get("calls") or [] if c.get("at")]
-        if all(now - at > cfg["quiet"] for at in recent):
-            return Verdict("waiting on you", "no loop armed since %s" % hhmm(ended), S2,
-                           [_stamp_ev(s, ("turn-ended.json", ended), now, "turn ended"),
-                            _stamp_ev(s, ("activity.json", _at(s.get("activity"))), now)
-                            if s.get("activity") else _ev(_path(s, "activity.json"), "absent")], [])
+    ended = quiet_after_turn(s, now, cfg)
+    if ended is not None and not wake_pending(s, now):
+        return Verdict("waiting on you", "no loop armed since %s" % hhmm(ended), S2,
+                       [_stamp_ev(s, ("turn-ended.json", ended), now, "turn ended"),
+                        _stamp_ev(s, ("activity.json", _at(s.get("activity"))), now)
+                        if s.get("activity") else _ev(_path(s, "activity.json"), "absent")], [])
+    return None
+
+
+def quiet_after_turn(s, now, cfg):
+    """The turn's end when it ended after the activity, the newest tool was not an armed wake, no
+    limit came after it, and every stamp and open call is past the quiet window; else None. A loop
+    is not armed by the newest tool, so it waits on you unless an earlier turn's wake is pending."""
+    if not turn_ended_after_activity(s) or (last_tool(s) == WAKE_TOOL and not wake_stopped(s)):
+        return None
+    ended = _at(s.get("turn_ended"))
+    limited = s.get("limited")
+    if limited and limited["at"] >= ended:
+        return None
+    recent = [at for _n, at in stamps(s)] + [c["at"] for c in s.get("calls") or [] if c.get("at")]
+    if all(now - at > cfg["quiet"] for at in recent):
+        return ended
     return None
 
 
 def rule_idle(s, now, cfg):
-    """ScheduleWakeup, the turn ended after it, and the wake still due."""
+    """ScheduleWakeup, the turn ended after it, and the wake still due; or a wake an earlier turn
+    armed, still pending, where the quiet turn's end would otherwise read no loop armed."""
+    pending = wake_pending(s, now)
+    if pending is not None:
+        ended = quiet_after_turn(s, now, cfg)
+        if ended is None:
+            return None
+        wake = "ScheduleWakeup at %s (%s), due %s" % (hhmm(pending["at"]), age(now, pending["at"]),
+                                                       hhmm(pending["due"]))
+        return Verdict("idle", "asleep since %s, wake due by %s" % (hhmm(pending["at"]), hhmm(pending["due"])), "",
+                       [_ev(pending["path"], wake), _stamp_ev(s, ("turn-ended.json", ended), now, "turn ended")], [])
     if not asleep(s):
         return None
     top = newest(main_stamps(s))
