@@ -537,6 +537,50 @@ class TestWakePending(kit.FixtureCase):
         self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
 
 
+class TestStarting(kit.FixtureCase):
+    """nice-1 ruling 2: a state directory with no stamp yet, younger than the quiet window, reads busy
+    (starting), not unknown; older, the rules read it as before (unknown when a process carries the sid,
+    gone when none does). The live case, 2026-10-17: a session under a minute old read unknown for a tick."""
+    SID = "0a0b0c0d-0e0f-4a1b-8c2d-3e4f5a6b7c8d"
+
+    def read(self, seconds, joined=True):
+        folder = os.path.join(self.session_root, "sessions", self.SID)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "request.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cwd": os.path.join(self.tmp, "scratch"), "profile": "builder"}, fh)
+        at = NOW - seconds
+        for path in (os.path.join(folder, "request.json"), folder):
+            os.utime(path, (at, at))
+        ps_text = self.ps_text
+        if joined:
+            etime = "%02d:%02d" % divmod(seconds, 60)
+            ps_text += " 7001   913    %s claude --session-id %s --model opus\n" % (etime, self.SID)
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, ps_text, NOW)
+        session = next(s for s in sessions if s["sid"] == self.SID)
+        return verdict.decide(session, NOW)
+
+    def test_a_stampless_dir_40_s_old_reads_busy_starting(self):
+        v = self.read(40)
+        self.assertEqual(v.name, "busy", v)
+        self.assertEqual(v.why, "starting, no stamp yet (40 s)")
+        self.assertEqual(verdict.label(v), "busy")
+
+    def test_unjoined_and_40_s_old_it_is_read_not_gone(self):
+        v = self.read(40, joined=False)
+        self.assertEqual((v.name, v.why), ("busy", "starting, no stamp yet (40 s)"))
+
+    def test_a_stampless_dir_31_min_old_reads_as_before(self):
+        self.assertEqual(self.read(31 * 60).name, "unknown")
+
+    def test_unjoined_and_31_min_old_it_is_gone(self):
+        self.assertEqual(self.read(31 * 60, joined=False).name, "gone")
+
+    def test_a_dir_with_a_stamp_is_not_starting(self):
+        session = {"sid": self.SID, "born": NOW - 40, "started": NOW - 40,
+                   "activity": {"event": "PreToolUse", "tool": "Bash", "at": NOW - 40}}
+        self.assertIsNone(verdict.starting(session, NOW, verdict.config()))
+
+
 class TestWakeStoppedPastTheTail(kit.FixtureCase):
     """A loop stopped on purpose reads no loop armed, its stop call however far from the end (sitting 10,
     tick 18, a reproduced misverdict).

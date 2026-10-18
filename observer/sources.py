@@ -135,6 +135,22 @@ def _mtime(path):
         return None
 
 
+def _born(path, names):
+    """The earliest time a state directory shows: its birth time where the platform keeps one, and
+    the mtimes of the directory and its entries. A stampless directory's age is read from it (nice-1
+    ruling 2); None when nothing can be stat'ed."""
+    times = []
+    for target in [path] + [os.path.join(path, n) for n in names]:
+        try:
+            st = os.lstat(target)
+        except OSError:
+            continue
+        times.append(st.st_mtime)
+        if target == path and getattr(st, "st_birthtime", None):
+            times.append(st.st_birthtime)
+    return min(times) if times else None
+
+
 def _stamp(path, errors, keys=("at",)):
     """A one-line stamp `{..., "at": <epoch float>}`; None when absent or misshapen."""
     value = read_json(path, errors)
@@ -258,13 +274,14 @@ def session_dir(root, sid):
     Keys: `dir`, `exists`, `readable`, `errors`, `activity`, `helper_activity`,
     `turn_ended`, `calls` (one `{path, at, agent, description}` per open helper call), `limited`,
     `respawn`, `charter_path`, `meter` (with `ts_at` and `started_at`),
-    `request`, `respawn_config` (`resolved.json`'s `session.respawn`).
+    `request`, `respawn_config` (`resolved.json`'s `session.respawn`), and `born` (`_born`, the
+    directory's earliest time) when it holds no stamp file.
     """
     path = os.path.join(root, "sessions", sid)
     out = {"sid": sid, "dir": path, "exists": os.path.isdir(path), "readable": False,
            "errors": [], "activity": None, "helper_activity": None, "turn_ended": None,
            "calls": [], "limited": None, "respawn": None, "charter_path": None, "meter": None,
-           "request": None, "respawn_config": None}
+           "request": None, "respawn_config": None, "born": None}
     if not out["exists"]:
         return out
     try:
@@ -280,6 +297,8 @@ def session_dir(root, sid):
     out["turn_ended"] = _stamp(join("turn-ended.json"), errors)
     out["limited"] = _stamp(join("limited.json"), errors)
     out["respawn"] = _stamp(join("respawn.json"), errors, keys=("written",))
+    if not (out["activity"] or out["helper_activity"] or out["turn_ended"]):
+        out["born"] = _born(path, names)
     charter = read_json(join("charter.json"), errors)
     if isinstance(charter, dict) and isinstance(charter.get("path"), str):
         out["charter_path"] = charter["path"]

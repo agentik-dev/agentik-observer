@@ -66,6 +66,16 @@ class TestSessionDir(kit.FixtureCase):
         self.assertIsNone(files["limited"])
         self.assertEqual(files["errors"], [])
 
+    def test_born_is_the_earliest_time_of_a_stampless_dir(self):
+        # nice-1 ruling 2: a stampless directory's age is read from it; a stamped one carries none.
+        folder = self.session_dir("nostamps")
+        times = {"meter.json": NOW - 900, "request.json": NOW - 300}
+        for name, at in times.items():
+            os.utime(os.path.join(folder, name), (at, at))
+        os.utime(folder, (NOW - 200, NOW - 200))
+        self.assertEqual(sources.session_dir(self.session_root, kit.sid("nostamps"))["born"], NOW - 900)
+        self.assertIsNone(sources.session_dir(self.session_root, kit.sid("busy"))["born"])
+
     def test_a_misshapen_stamp_is_noted(self):
         path = os.path.join(self.session_dir("busy"), "turn-ended.json")
         with open(path, "w", encoding="utf-8") as fh:

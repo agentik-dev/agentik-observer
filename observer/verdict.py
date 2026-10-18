@@ -181,6 +181,25 @@ def wake_pending(session, now):
     return pending
 
 
+# A directory born a little after `now` (the tick's clock read before the stat) is still starting.
+BORN_SKEW = 60
+
+
+def starting(session, now, cfg):
+    """The age in seconds of a session with no stamp at all (no stamp file, no transcript line) whose
+    state directory is younger than the quiet window (nice-1 ruling 2): the earliest of the sitting's
+    start and the directory's `born`. None otherwise; older, the other rules read it (unknown, or gone)."""
+    if stamps(session):
+        return None
+    times = [t for t in (session.get("started"), session.get("born")) if t is not None]
+    if not times:
+        return None
+    seconds = now - min(times)
+    if -BORN_SKEW <= seconds <= cfg["quiet"]:
+        return max(0, seconds)
+    return None
+
+
 def zone(session):
     return (session.get("meter") or {}).get("zone")
 
@@ -223,7 +242,7 @@ def rule_gone(s, now, cfg):
             return Verdict("gone", "the ledger ended it at %s" % hhmm(ended), "",
                            [_ev(s.get("ledger_path"), "a row for %s ended %s (%s)"
                                 % (s["sid"], hhmm(ended), age(now, ended)))], [])
-    if process is None and (top is None or now - top[1] > cfg["quiet"]):
+    if process is None and (top is None or now - top[1] > cfg["quiet"]) and starting(s, now, cfg) is None:
         # Unjoined: no process carries the sid. Within the quiet window it may be one
         # of the claudes without a sid, so the rules read it; past it, it is gone.
         if top:
@@ -458,6 +477,10 @@ def rule_waiting_on_helper(s, now, cfg):
 
 def rule_busy(s, now, cfg):
     top = newest(main_stamps(s))
+    young = starting(s, now, cfg)
+    if young is not None:
+        return Verdict("busy", "starting, no stamp yet (%d s)" % young, "",
+                       [_ev(s.get("dir"), "no stamp yet; the directory %d s old" % young)], [])
     if top is not None and now - top[1] <= cfg["quiet"]:
         return Verdict("busy", "%s %s" % (top[0].replace(".json", ""), age(now, top[1])), "",
                        [_stamp_ev(s, top, now)], [])
