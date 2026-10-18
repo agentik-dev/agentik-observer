@@ -6,4 +6,4 @@
 3. The takeover (Act 3): done but for the owner's act. The tool is installed (0.5.0 on 2026-10-17, editable, so main's code), and the owner's live `watch` was read hourly for a day, 26 ticks from 2026-10-17 to 2026-10-18 (sittings 7 to 11): three findings, each reproduced and fixed (ticks 10, 13 and 18; 02f5995, a44bf33, 24ab95e), and every tick held from the fixes going live at 05:45 on 2026-10-18, a stopped loop reading `waiting on you` as designed. The owner was told it is ready on 2026-10-18 at 10:55. Open: the owner retires the hand-run observer. The marketplace entry `observer@agentik` is agentik-hq's to place, and placed it on 2026-10-17 as a local overlay; the band's live proof (band-r1 §6 line 14) passed by hand that day.
 
 ## After the takeover
-`NICE_TO_HAVE.md`, by level, on the owner's word. No decision is open in `OPEN-QUESTIONS.md`.
+`NICE_TO_HAVE.md`, by level, on the owner's word. The takeover day's five lines landed as packet nice-1 (merged 2026-10-18, b81f39a); the owner's running `watch` reads them after its restart. No decision is open in `OPEN-QUESTIONS.md`.
