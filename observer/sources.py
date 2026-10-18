@@ -734,28 +734,33 @@ def call_returned(path, since, tool, ceiling=guard.BACK_CEILING):
     return None
 
 
-def wake_pending(path, now, ceiling=guard.BACK_CEILING):
-    """The wake the transcript's newest ScheduleWakeup call armed, when it is still pending at `now`.
+def wake_pending(path, ended, ceiling=guard.BACK_CEILING):
+    """The wake the transcript's newest ScheduleWakeup call armed, when it was still to come at `ended`,
+    the turn's end.
 
     `{"at": W, "due": W + D, "path": path}`, D the call's `delaySeconds` clamped
-    to [WAKE_MIN, WAKE_MAX], while `now < W + D + WAKE_GRACE`. None when the file
-    is absent, holds no such call within the last WAKE_MAX + WAKE_GRACE seconds
-    or the `ceiling` bytes, or the newest one was `stop: true` or carries no
-    numeric delay. The stamps hold no wake record, so a wake armed in a turn
-    before the newest is read from the transcript, which may hold hundreds of KiB
-    after it: the read is bounded by time, not the 64 KiB tail. One read per
-    (path, inode, size, mtime) serves every later `now`.
+    to [WAKE_MIN, WAKE_MAX], while `W + D > ended`: a wake that came due before
+    the turn ended was spent, its own turn run (nice-1 ruling 5). None when the
+    file is absent, holds no such call within WAKE_MAX + WAKE_GRACE seconds
+    before `ended` or the `ceiling` bytes, or the newest one was `stop: true` or
+    carries no numeric delay. The stamps hold no wake record, so a wake armed in
+    a turn before the newest is read from the transcript, which may hold hundreds
+    of KiB after it: the read is bounded by the turn's end, as `wake_stopped`'s
+    is by its stamp, not by `now` or the 64 KiB tail, so a wake overdue by hours
+    is still found and the verdict reads it stuck (d). One read per (path,
+    inode, size, mtime) serves every later turn end.
     """
-    if not path:
+    ended = epoch(ended)
+    if not path or ended is None:
         return None
-    at, given = _newest_wake_cached(path, now - WAKE_MAX - WAKE_GRACE, ceiling)
+    at, given = _newest_wake_cached(path, ended - WAKE_MAX - WAKE_GRACE, ceiling)
     if at is None or given.get("stop") is True:
         return None
     delay = epoch(given.get("delaySeconds"))
     if delay is None:
         return None
     due = at + min(max(delay, WAKE_MIN), WAKE_MAX)
-    if now >= due + WAKE_GRACE:
+    if due <= ended:
         return None
     return {"at": at, "due": due, "path": path}
 
@@ -909,7 +914,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
         if (files.get("activity") or {}).get("tool") == WAKE_TOOL:
             wake_stop = wake_stopped(transcript_path, files["activity"].get("at"))
         elif _ended_after_activity(files):
-            pending = wake_pending(transcript_path, now)
+            pending = wake_pending(transcript_path, files["turn_ended"]["at"])
         returned = None
         activity, ts = files.get("activity") or {}, meter.get("ts_at")
         ended = (files.get("turn_ended") or {}).get("at")

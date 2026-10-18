@@ -312,10 +312,11 @@ class TestWakePending(kit.FixtureCase):
         got = sources.wake_pending(self.put((50, {"delaySeconds": 86400}, 0), name="b"), NOW)
         self.assertEqual(got["due"], NOW - 50 * 60 + 3600)
 
-    def test_past_its_due_and_the_grace_it_reads_none(self):
+    def test_a_wake_due_before_the_turn_ended_is_spent(self):
+        # nice-1 ruling 5: the second argument is the turn's end; a wake due by then ran its own turn
         path = self.put((40, {"delaySeconds": 1800}, 0))
-        self.assertIsNotNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 + sources.WAKE_GRACE - 1))
-        self.assertIsNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 + sources.WAKE_GRACE))
+        self.assertIsNotNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 - 1))
+        self.assertIsNone(sources.wake_pending(path, NOW - 40 * 60 + 1800))
 
     def test_no_delay_no_call_or_no_file_reads_none(self):
         self.assertIsNone(sources.wake_pending(self.put((10, {"reason": "no delay"}, 0)), NOW))

@@ -509,12 +509,13 @@ class TestWakePending(kit.FixtureCase):
         self.assertIn("ScheduleWakeup at 11:02", v.evidence[0]["line"])
         self.assertIn("turn ended at 11:16", v.evidence[1]["line"])
 
-    def test_past_its_due_and_the_grace_it_reads_no_loop_armed(self):
+    def test_past_its_due_and_the_grace_it_is_stuck_d(self):
+        # nice-1 ruling 5: the wake that did not come, as for an armed wake (it read no loop armed)
         self.put_wake()
         later = self.DUE + sources.WAKE_GRACE + 60
         for v in (self.read(later), self.read(self.ended() + 31 * 60, decide_at=later)):
-            self.assertEqual(v.name, "waiting on you", v)
-            self.assertEqual(v.why, "no loop armed since 11:16")
+            self.assertEqual(v.name, "stuck", v)
+            self.assertEqual(v.why, "(d) the wake did not come: asleep since 11:02 (%s)" % verdict.age(later, self.WAKE))
 
     def test_a_wake_beyond_64_kib_from_the_end_is_found(self):
         path = self.put_wake(pad=700)
@@ -531,10 +532,62 @@ class TestWakePending(kit.FixtureCase):
         self.assertEqual(v.name, "waiting on you", v)
         self.assertEqual(v.why, "no loop armed since 11:16")
 
-    def test_a_turn_inside_the_quiet_window_still_reads_busy(self):
-        # A pending wake takes only what the no-loop branch would have taken.
+    def test_a_turn_inside_the_quiet_window_reads_idle(self):
+        # nice-1 ruling 5: the wake holds from the turn's end, not only past the quiet window (it read busy)
         self.put_wake()
-        self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
+        v = self.read(self.ended() + 10 * 60)
+        self.assertEqual((v.name, v.why), ("idle", "asleep since 11:02, wake due by 11:55"))
+
+    def put_live(self, stop=False, spent=False):
+        """The live shape of 2026-10-18 (sitting 11, tick 24) at `waiting-you-noloop`'s transcript: a
+        30 min wake armed; an early turn on a background notice runs a command; the turn ends on the
+        earlier wake about 4 min after it (40 min after it, the wake spent, when `spent`). With `stop`, a
+        `stop: true` call follows the wake. Returns the wake's time as the transcript holds it."""
+        wake = self.ended() - (40 * 60 if spent else 230)
+
+        def row(kind, at, content):
+            return {"type": kind, "timestamp": sources.iso(at), "message": {"role": kind, "content": content}}
+
+        def use(ident, name, given):
+            return [{"type": "tool_use", "id": ident, "name": name, "input": given}]
+        rows = [row("assistant", wake, use("toolu_wake", "ScheduleWakeup", {"delaySeconds": 1800})),
+                row("user", wake + 1, [{"type": "tool_result", "tool_use_id": "toolu_wake", "content": "armed"}]),
+                row("user", wake + 30, "a background task finished"),
+                row("assistant", wake + 60, use("toolu_cmd", "Bash", {"command": "true"})),
+                row("user", wake + 90, [{"type": "tool_result", "tool_use_id": "toolu_cmd", "content": ""}])]
+        if stop:
+            rows.append(row("assistant", wake + 120, use("toolu_stop", "ScheduleWakeup", {"stop": True})))
+        rows.append(row("assistant", wake + 200, [{"type": "text", "text": "done for now"}]))
+        path = self.path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in rows))
+        return sources.parse_iso(sources.iso(wake))
+
+    def test_the_live_shape_reads_idle_to_31_min_after_the_turn_end(self):
+        wake = self.put_live()
+        for later in (2 * 60, 31 * 60):
+            v = self.read(self.ended() + later)
+            self.assertEqual(v.name, "idle", (later, v))
+            self.assertEqual(v.why, "asleep since %s, wake due by %s" % (verdict.hhmm(wake), verdict.hhmm(wake + 1800)))
+
+    def test_the_live_shape_overdue_is_stuck_d(self):
+        wake = self.put_live()
+        later = self.ended() + 40 * 60
+        v = self.read(later)
+        self.assertEqual((v.name, v.why), ("stuck", "(d) the wake did not come: asleep since %s (%s)"
+                                           % (verdict.hhmm(wake), verdict.age(later, wake))))
+
+    def test_the_live_shape_with_a_stop_after_it_waits_on_you(self):
+        self.put_live(stop=True)
+        v = self.read(self.ended() + 31 * 60)
+        self.assertEqual((v.name, v.why), ("waiting on you", "no loop armed since 11:16"))
+
+    def test_a_wake_spent_before_the_turn_ended_waits_on_you_never_stuck(self):
+        self.put_live(spent=True)
+        for later in (31 * 60, 3 * 3600):
+            v = self.read(self.ended() + later)
+            self.assertEqual((v.name, v.why), ("waiting on you", "no loop armed since 11:16"), later)
 
 
 def put_call(path, at, tool="Bash", returned=False, earlier=True):

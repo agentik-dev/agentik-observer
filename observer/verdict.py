@@ -177,11 +177,11 @@ def asleep(session):
 
 
 def wake_pending(session, now):
-    """A wake an earlier turn armed (`sources.wake_pending`, read from the transcript), still pending
-    at `now`: before its due and the grace. None otherwise, or when the newest tool is the wake tool,
-    which `asleep` reads."""
+    """A wake an earlier turn armed (`sources.wake_pending`, read from the transcript), due after the
+    turn's end and not stopped since. None otherwise, or when the newest tool is the wake tool, which
+    `asleep` reads. Whether it is still due at `now` is the reader's: `wake_due`, then rule (d)."""
     pending = session.get("wake_pending")
-    if not pending or last_tool(session) == WAKE_TOOL or now >= pending["due"] + WAKE_GRACE:
+    if not pending or last_tool(session) == WAKE_TOOL:
         return None
     return pending
 
@@ -343,7 +343,17 @@ def rule_stuck_c(s, now, cfg):
 
 
 def rule_stuck_d(s, now, cfg):
-    """ScheduleWakeup, the turn ended, no main stamp past the wake ceiling."""
+    """ScheduleWakeup, the turn ended, no main stamp past the wake ceiling; or a wake an earlier turn
+    armed, past its due and the grace with no main stamp since (nice-1 ruling 5)."""
+    pending = wake_pending(s, now)
+    if pending is not None:
+        late = pending["due"] + WAKE_GRACE
+        top = newest(main_stamps(s))
+        if now <= late or (top is not None and top[1] > late):
+            return None
+        why = "(d) the wake did not come: asleep since %s (%s)" % (hhmm(pending["at"]), age(now, pending["at"]))
+        return Verdict("stuck", why, S2, [_ev(pending["path"], "ScheduleWakeup at %s, due %s" % (
+            hhmm(pending["at"]), hhmm(pending["due"])))] + ([_stamp_ev(s, top, now)] if top else []), [])
     if not asleep(s):
         return None
     top = newest(main_stamps(s))
@@ -446,7 +456,7 @@ def wake_due(s, now, cfg):
     stamp and the ceiling); or a wake an earlier turn armed, still pending (due by its time and delay)."""
     pending = wake_pending(s, now)
     if pending is not None:
-        return pending["at"], pending["due"]
+        return (pending["at"], pending["due"]) if now <= pending["due"] + WAKE_GRACE else None
     if not asleep(s):
         return None
     top = newest(main_stamps(s))
@@ -457,11 +467,11 @@ def wake_due(s, now, cfg):
 
 def rule_idle(s, now, cfg):
     """ScheduleWakeup, the turn ended after it, and the wake still due; or a wake an earlier turn
-    armed, still pending, where the quiet turn's end would otherwise read no loop armed."""
+    armed, still due by its time, delay and the grace, from the turn's end on (nice-1 ruling 5)."""
     pending = wake_pending(s, now)
     if pending is not None:
-        ended = quiet_after_turn(s, now, cfg)
-        if ended is None:
+        ended = _at(s.get("turn_ended"))
+        if wake_due(s, now, cfg) is None or ended is None:
             return None
         wake = "ScheduleWakeup at %s (%s), due %s" % (hhmm(pending["at"]), age(now, pending["at"]),
                                                        hhmm(pending["due"]))
