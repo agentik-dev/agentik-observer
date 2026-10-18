@@ -3,7 +3,7 @@
 `decide(session, now, config)` reads one session dict from `sources.gather` and
 returns its Verdict: the first rule that fires, in this order, wins:
 
-    gone, limited, stuck (a) to (f), waiting on you, idle, waiting on a helper,
+    gone, limited, stuck (a) to (f), waiting on you, waiting on a helper, idle,
     busy, unknown
 
 Each rule is one function, the stuck rules with their letter in the name; each
@@ -19,7 +19,7 @@ import re
 import shlex
 import time
 
-from observer.sources import CLAUDE_VALUED, SID, WAKE_GRACE
+from observer.sources import CALL_BAND, CLAUDE_VALUED, SID, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
@@ -38,7 +38,7 @@ LOOP_CUT = 120
 WHY_CUT = 80
 
 # The verdicts by name, in the table's order; the report's urgency follows it.
-ORDER = ("gone", "limited", "stuck", "waiting on you", "idle", "waiting on a helper", "busy", "unknown")
+ORDER = ("gone", "limited", "stuck", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
 COLON = ("limited", "stuck", "waiting on you", "unknown")
 
 Verdict = collections.namedtuple("Verdict", "name why level evidence attributes")
@@ -140,6 +140,11 @@ def _stamp_path(session, name):
     return _path(session, name)
 
 
+def _transcript_path(session):
+    return ((session.get("meter") or {}).get("transcript") or {}).get("path") \
+        or (session.get("request") or {}).get("transcript_path")
+
+
 def _stamp_ev(session, pair, now, what=None):
     name, at = pair
     activity = session.get("activity") or {}
@@ -172,13 +177,32 @@ def asleep(session):
 
 
 def wake_pending(session, now):
-    """A wake an earlier turn armed (`sources.wake_pending`, read from the transcript), still pending
-    at `now`: before its due and the grace. None otherwise, or when the newest tool is the wake tool,
-    which `asleep` reads."""
+    """A wake an earlier turn armed (`sources.wake_pending`, read from the transcript), due after the
+    turn's end and not stopped since. None otherwise, or when the newest tool is the wake tool, which
+    `asleep` reads. Whether it is still due at `now` is the reader's: `wake_due`, then rule (d)."""
     pending = session.get("wake_pending")
-    if not pending or last_tool(session) == WAKE_TOOL or now >= pending["due"] + WAKE_GRACE:
+    if not pending or last_tool(session) == WAKE_TOOL:
         return None
     return pending
+
+
+# A directory born a little after `now` (the tick's clock read before the stat) is still starting.
+BORN_SKEW = 60
+
+
+def starting(session, now, cfg):
+    """The age in seconds of a session with no stamp at all (no stamp file, no transcript line) whose
+    state directory is younger than the quiet window (nice-1 ruling 2): the earliest of the sitting's
+    start and the directory's `born`. None otherwise; older, the other rules read it (unknown, or gone)."""
+    if stamps(session):
+        return None
+    times = [t for t in (session.get("started"), session.get("born")) if t is not None]
+    if not times:
+        return None
+    seconds = now - min(times)
+    if -BORN_SKEW <= seconds <= cfg["quiet"]:
+        return max(0, seconds)
+    return None
 
 
 def zone(session):
@@ -223,7 +247,7 @@ def rule_gone(s, now, cfg):
             return Verdict("gone", "the ledger ended it at %s" % hhmm(ended), "",
                            [_ev(s.get("ledger_path"), "a row for %s ended %s (%s)"
                                 % (s["sid"], hhmm(ended), age(now, ended)))], [])
-    if process is None and (top is None or now - top[1] > cfg["quiet"]):
+    if process is None and (top is None or now - top[1] > cfg["quiet"]) and starting(s, now, cfg) is None:
         # Unjoined: no process carries the sid. Within the quiet window it may be one
         # of the claudes without a sid, so the rules read it; past it, it is gone.
         if top:
@@ -277,14 +301,17 @@ def rule_stuck_a(s, now, cfg):
 
 def rule_stuck_b(s, now, cfg):
     """A PreToolUse newer than the meter by more than 1 s, no turn end since, past the quiet window;
-    an Agent or Task call yields to a fresh helper sign (waiting on a helper)."""
+    or within a second of the meter with the transcript showing no result for the call (nice-1 ruling
+    4: `sources.call_returned` False). An Agent or Task call yields to a fresh helper sign (waiting on
+    a helper)."""
     activity = s.get("activity")
     ts = (s.get("meter") or {}).get("ts_at")
     if not activity or activity.get("event") != "PreToolUse" or ts is None:
         return None
     at = activity["at"]
     ended = _at(s.get("turn_ended"))
-    if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
+    in_band = abs(at - ts) <= CALL_BAND and s.get("call_returned") is False
+    if (at > ts + CALL_BAND or in_band) and (ended is None or ended < at) and now - at > cfg["quiet"]:
         tool = activity.get("tool", "?")
         if tool == ASK_TOOL and selector_open(s) is not None:
             return None
@@ -293,8 +320,10 @@ def rule_stuck_b(s, now, cfg):
             if calls or fresh:
                 return None
         why = "(b) %s %s call open since %s (%s)" % (article(tool), tool, hhmm(at), age(now, at))
-        return Verdict("stuck", why, S2, [_stamp_ev(s, ("activity.json", at), now),
-                                          _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))], [])
+        ev = [_stamp_ev(s, ("activity.json", at), now), _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))]
+        if at <= ts + CALL_BAND:
+            ev.append(_ev(_transcript_path(s), "no result for the %s call in the transcript" % tool))
+        return Verdict("stuck", why, S2, ev, [])
     return None
 
 
@@ -314,7 +343,17 @@ def rule_stuck_c(s, now, cfg):
 
 
 def rule_stuck_d(s, now, cfg):
-    """ScheduleWakeup, the turn ended, no main stamp past the wake ceiling."""
+    """ScheduleWakeup, the turn ended, no main stamp past the wake ceiling; or a wake an earlier turn
+    armed, past its due and the grace with no main stamp since (nice-1 ruling 5)."""
+    pending = wake_pending(s, now)
+    if pending is not None:
+        late = pending["due"] + WAKE_GRACE
+        top = newest(main_stamps(s))
+        if now <= late or (top is not None and top[1] > late):
+            return None
+        why = "(d) the wake did not come: asleep since %s (%s)" % (hhmm(pending["at"]), age(now, pending["at"]))
+        return Verdict("stuck", why, S2, [_ev(pending["path"], "ScheduleWakeup at %s, due %s" % (
+            hhmm(pending["at"]), hhmm(pending["due"])))] + ([_stamp_ev(s, top, now)] if top else []), [])
     if not asleep(s):
         return None
     top = newest(main_stamps(s))
@@ -411,13 +450,28 @@ def quiet_after_turn(s, now, cfg):
     return None
 
 
-def rule_idle(s, now, cfg):
-    """ScheduleWakeup, the turn ended after it, and the wake still due; or a wake an earlier turn
-    armed, still pending, where the quiet turn's end would otherwise read no loop armed."""
+def wake_due(s, now, cfg):
+    """`(asleep since, due by)` of a sitting asleep on a wake still due, else None: the newest tool an
+    armed wake, the turn ended after it, and its newest main stamp within the wake ceiling (due by that
+    stamp and the ceiling); or a wake an earlier turn armed, still pending (due by its time and delay)."""
     pending = wake_pending(s, now)
     if pending is not None:
-        ended = quiet_after_turn(s, now, cfg)
-        if ended is None:
+        return (pending["at"], pending["due"]) if now <= pending["due"] + WAKE_GRACE else None
+    if not asleep(s):
+        return None
+    top = newest(main_stamps(s))
+    if top is None or now - top[1] > cfg["wake_ceiling"]:
+        return None
+    return top[1], top[1] + cfg["wake_ceiling"]
+
+
+def rule_idle(s, now, cfg):
+    """ScheduleWakeup, the turn ended after it, and the wake still due; or a wake an earlier turn
+    armed, still due by its time, delay and the grace, from the turn's end on (nice-1 ruling 5)."""
+    pending = wake_pending(s, now)
+    if pending is not None:
+        ended = _at(s.get("turn_ended"))
+        if wake_due(s, now, cfg) is None or ended is None:
             return None
         wake = "ScheduleWakeup at %s (%s), due %s" % (hhmm(pending["at"]), age(now, pending["at"]),
                                                        hhmm(pending["due"]))
@@ -453,11 +507,20 @@ def rule_waiting_on_helper(s, now, cfg):
                             "helper %s" % (stamp.get("tool") or stamp.get("event") or "?")))
     n = len(s.get("calls") or [])
     why = "%d open call%s" % (n, "" if n == 1 else "s") if n else "helper activity %s" % age(now, helper)
+    # A sitting asleep on its wake while a helper works waits on the helper (nice-1 ruling 3); the
+    # wake rides in the why.
+    wake = wake_due(s, now, cfg)
+    if wake is not None:
+        why = "%s; wake due by %s" % (why, hhmm(wake[1]))
     return Verdict("waiting on a helper", why, "", ev, [])
 
 
 def rule_busy(s, now, cfg):
     top = newest(main_stamps(s))
+    young = starting(s, now, cfg)
+    if young is not None:
+        return Verdict("busy", "starting, no stamp yet (%d s)" % young, "",
+                       [_ev(s.get("dir"), "no stamp yet; the directory %d s old" % young)], [])
     if top is not None and now - top[1] <= cfg["quiet"]:
         return Verdict("busy", "%s %s" % (top[0].replace(".json", ""), age(now, top[1])), "",
                        [_stamp_ev(s, top, now)], [])
@@ -482,8 +545,8 @@ def rule_unknown(s, now, cfg):
 
 
 RULES = (rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
-         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle,
-         rule_waiting_on_helper, rule_busy)
+         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_waiting_on_helper,
+         rule_idle, rule_busy)
 
 
 def attributes(s, now, cfg):

@@ -135,6 +135,22 @@ def _mtime(path):
         return None
 
 
+def _born(path, names):
+    """The earliest time a state directory shows: its birth time where the platform keeps one, and
+    the mtimes of the directory and its entries. A stampless directory's age is read from it (nice-1
+    ruling 2); None when nothing can be stat'ed."""
+    times = []
+    for target in [path] + [os.path.join(path, n) for n in names]:
+        try:
+            st = os.lstat(target)
+        except OSError:
+            continue
+        times.append(st.st_mtime)
+        if target == path and getattr(st, "st_birthtime", None):
+            times.append(st.st_birthtime)
+    return min(times) if times else None
+
+
 def _stamp(path, errors, keys=("at",)):
     """A one-line stamp `{..., "at": <epoch float>}`; None when absent or misshapen."""
     value = read_json(path, errors)
@@ -258,13 +274,14 @@ def session_dir(root, sid):
     Keys: `dir`, `exists`, `readable`, `errors`, `activity`, `helper_activity`,
     `turn_ended`, `calls` (one `{path, at, agent, description}` per open helper call), `limited`,
     `respawn`, `charter_path`, `meter` (with `ts_at` and `started_at`),
-    `request`, `respawn_config` (`resolved.json`'s `session.respawn`).
+    `request`, `respawn_config` (`resolved.json`'s `session.respawn`), and `born` (`_born`, the
+    directory's earliest time) when it holds no stamp file.
     """
     path = os.path.join(root, "sessions", sid)
     out = {"sid": sid, "dir": path, "exists": os.path.isdir(path), "readable": False,
            "errors": [], "activity": None, "helper_activity": None, "turn_ended": None,
            "calls": [], "limited": None, "respawn": None, "charter_path": None, "meter": None,
-           "request": None, "respawn_config": None}
+           "request": None, "respawn_config": None, "born": None}
     if not out["exists"]:
         return out
     try:
@@ -280,6 +297,8 @@ def session_dir(root, sid):
     out["turn_ended"] = _stamp(join("turn-ended.json"), errors)
     out["limited"] = _stamp(join("limited.json"), errors)
     out["respawn"] = _stamp(join("respawn.json"), errors, keys=("written",))
+    if not (out["activity"] or out["helper_activity"] or out["turn_ended"]):
+        out["born"] = _born(path, names)
     charter = read_json(join("charter.json"), errors)
     if isinstance(charter, dict) and isinstance(charter.get("path"), str):
         out["charter_path"] = charter["path"]
@@ -672,28 +691,76 @@ def _newest_wake_cached(path, floor, ceiling):
     return at, given
 
 
-def wake_pending(path, now, ceiling=guard.BACK_CEILING):
-    """The wake the transcript's newest ScheduleWakeup call armed, when it is still pending at `now`.
+# The meter's `ts` is written to the second on the main thread's PostToolUse, so a PreToolUse within
+# a second of it may be a call that returned in that second or the next call, opened just after the
+# last one returned (nice-1 ruling 4): inside that band the transcript tells them apart.
+CALL_BAND = 1
+
+
+def call_returned(path, since, tool, ceiling=guard.BACK_CEILING):
+    """Whether the transcript's newest `tool` call has its result: True when a `tool_result` row for its
+    `tool_use` id follows it, False when none does, None when the file is absent or the read meets no
+    such call before a row older than `since - WAKE_SLACK` (`since` the PreToolUse stamp's time; the
+    call's row is stamped before the hook's) or the `ceiling`. Read backward through `guard.read_back`.
+    """
+    since = epoch(since)
+    if not path or since is None:
+        return None
+    floor, results = since - WAKE_SLACK, set()
+    lines = guard.read_back(path, ceiling)
+    try:
+        for line in lines:
+            row = _row(line)
+            if row is None:
+                continue
+            at = parse_iso(row.get("timestamp"))
+            if at is not None and at < floor:
+                return None
+            message = row.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            blocks = [b for b in content if isinstance(b, dict)]
+            if row.get("type") == "user":
+                results.update(b.get("tool_use_id") for b in blocks if b.get("type") == "tool_result")
+            elif row.get("type") == "assistant":
+                uses = [b for b in blocks if b.get("type") == "tool_use" and b.get("name") == tool]
+                if uses:
+                    return uses[-1].get("id") in results
+    except OSError:
+        return None
+    finally:
+        lines.close()
+    return None
+
+
+def wake_pending(path, ended, ceiling=guard.BACK_CEILING):
+    """The wake the transcript's newest ScheduleWakeup call armed, when it was still to come at `ended`,
+    the turn's end.
 
     `{"at": W, "due": W + D, "path": path}`, D the call's `delaySeconds` clamped
-    to [WAKE_MIN, WAKE_MAX], while `now < W + D + WAKE_GRACE`. None when the file
-    is absent, holds no such call within the last WAKE_MAX + WAKE_GRACE seconds
-    or the `ceiling` bytes, or the newest one was `stop: true` or carries no
-    numeric delay. The stamps hold no wake record, so a wake armed in a turn
-    before the newest is read from the transcript, which may hold hundreds of KiB
-    after it: the read is bounded by time, not the 64 KiB tail. One read per
-    (path, inode, size, mtime) serves every later `now`.
+    to [WAKE_MIN, WAKE_MAX], while `W + D > ended`: a wake that came due before
+    the turn ended was spent, its own turn run (nice-1 ruling 5). None when the
+    file is absent, holds no such call within WAKE_MAX + WAKE_GRACE seconds
+    before `ended` or the `ceiling` bytes, or the newest one was `stop: true` or
+    carries no numeric delay. The stamps hold no wake record, so a wake armed in
+    a turn before the newest is read from the transcript, which may hold hundreds
+    of KiB after it: the read is bounded by the turn's end, as `wake_stopped`'s
+    is by its stamp, not by `now` or the 64 KiB tail, so a wake overdue by hours
+    is still found and the verdict reads it stuck (d). One read per (path,
+    inode, size, mtime) serves every later turn end.
     """
-    if not path:
+    ended = epoch(ended)
+    if not path or ended is None:
         return None
-    at, given = _newest_wake_cached(path, now - WAKE_MAX - WAKE_GRACE, ceiling)
+    at, given = _newest_wake_cached(path, ended - WAKE_MAX - WAKE_GRACE, ceiling)
     if at is None or given.get("stop") is True:
         return None
     delay = epoch(given.get("delaySeconds"))
     if delay is None:
         return None
     due = at + min(max(delay, WAKE_MIN), WAKE_MAX)
-    if now >= due + WAKE_GRACE:
+    if due <= ended:
         return None
     return {"at": at, "due": due, "path": path}
 
@@ -847,7 +914,13 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
         if (files.get("activity") or {}).get("tool") == WAKE_TOOL:
             wake_stop = wake_stopped(transcript_path, files["activity"].get("at"))
         elif _ended_after_activity(files):
-            pending = wake_pending(transcript_path, now)
+            pending = wake_pending(transcript_path, files["turn_ended"]["at"])
+        returned = None
+        activity, ts = files.get("activity") or {}, meter.get("ts_at")
+        ended = (files.get("turn_ended") or {}).get("at")
+        if activity.get("event") == "PreToolUse" and ts is not None and epoch(activity.get("at")) is not None \
+                and abs(activity["at"] - ts) <= CALL_BAND and (ended is None or ended < activity["at"]):
+            returned = call_returned(transcript_path, activity["at"], activity.get("tool"))
         night = nts.get(os.path.realpath(repo)) if repo else None
         if repo and repo not in questions:
             questions[repo] = open_questions(repo)
@@ -860,7 +933,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "profile": request.get("profile"), "model": model, "chain": chain,
             "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
             "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript, "wake_stop": wake_stop,
-            "wake_pending": pending,
+            "wake_pending": pending, "call_returned": returned,
             "ledger_rows": led["sessions"].get(sid, []), "ledger_path": led["path"],
             "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
             "stops": holds, "night": night,

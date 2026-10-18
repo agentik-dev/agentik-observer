@@ -66,6 +66,16 @@ class TestSessionDir(kit.FixtureCase):
         self.assertIsNone(files["limited"])
         self.assertEqual(files["errors"], [])
 
+    def test_born_is_the_earliest_time_of_a_stampless_dir(self):
+        # nice-1 ruling 2: a stampless directory's age is read from it; a stamped one carries none.
+        folder = self.session_dir("nostamps")
+        times = {"meter.json": NOW - 900, "request.json": NOW - 300}
+        for name, at in times.items():
+            os.utime(os.path.join(folder, name), (at, at))
+        os.utime(folder, (NOW - 200, NOW - 200))
+        self.assertEqual(sources.session_dir(self.session_root, kit.sid("nostamps"))["born"], NOW - 900)
+        self.assertIsNone(sources.session_dir(self.session_root, kit.sid("busy"))["born"])
+
     def test_a_misshapen_stamp_is_noted(self):
         path = os.path.join(self.session_dir("busy"), "turn-ended.json")
         with open(path, "w", encoding="utf-8") as fh:
@@ -302,10 +312,11 @@ class TestWakePending(kit.FixtureCase):
         got = sources.wake_pending(self.put((50, {"delaySeconds": 86400}, 0), name="b"), NOW)
         self.assertEqual(got["due"], NOW - 50 * 60 + 3600)
 
-    def test_past_its_due_and_the_grace_it_reads_none(self):
+    def test_a_wake_due_before_the_turn_ended_is_spent(self):
+        # nice-1 ruling 5: the second argument is the turn's end; a wake due by then ran its own turn
         path = self.put((40, {"delaySeconds": 1800}, 0))
-        self.assertIsNotNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 + sources.WAKE_GRACE - 1))
-        self.assertIsNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 + sources.WAKE_GRACE))
+        self.assertIsNotNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 - 1))
+        self.assertIsNone(sources.wake_pending(path, NOW - 40 * 60 + 1800))
 
     def test_no_delay_no_call_or_no_file_reads_none(self):
         self.assertIsNone(sources.wake_pending(self.put((10, {"reason": "no delay"}, 0)), NOW))
@@ -357,6 +368,22 @@ class TestWakePending(kit.FixtureCase):
         for label in ("idle", "stuck-nowake", "busy"):
             self.assertNotIn(kit.sid(label) + ".jsonl", names, label)
         self.assertIsNone(sessions[kit.sid("waiting-you-noloop")]["wake_pending"])
+
+
+class TestCallReturned(kit.FixtureCase):
+    """nice-1 ruling 4: the newest call of a tool has its result, read backward from the end."""
+
+    def test_open_returned_and_unknown(self):
+        from tests.test_verdict import put_call
+        at = NOW - 600
+        path = put_call(os.path.join(self.tmp, "open.jsonl"), at)
+        self.assertIs(sources.call_returned(path, at, "Bash"), False)
+        path = put_call(os.path.join(self.tmp, "returned.jsonl"), at, returned=True)
+        self.assertIs(sources.call_returned(path, at, "Bash"), True)
+        self.assertIsNone(sources.call_returned(path, at, "Read"))
+        self.assertIsNone(sources.call_returned(path, at + sources.WAKE_SLACK + 60, "Bash"))
+        self.assertIsNone(sources.call_returned(os.path.join(self.tmp, "absent.jsonl"), at, "Bash"))
+        self.assertIsNone(sources.call_returned(None, at, "Bash"))
 
 
 class TestTranscriptTail(kit.FixtureCase):

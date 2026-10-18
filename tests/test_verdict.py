@@ -509,12 +509,13 @@ class TestWakePending(kit.FixtureCase):
         self.assertIn("ScheduleWakeup at 11:02", v.evidence[0]["line"])
         self.assertIn("turn ended at 11:16", v.evidence[1]["line"])
 
-    def test_past_its_due_and_the_grace_it_reads_no_loop_armed(self):
+    def test_past_its_due_and_the_grace_it_is_stuck_d(self):
+        # nice-1 ruling 5: the wake that did not come, as for an armed wake (it read no loop armed)
         self.put_wake()
         later = self.DUE + sources.WAKE_GRACE + 60
         for v in (self.read(later), self.read(self.ended() + 31 * 60, decide_at=later)):
-            self.assertEqual(v.name, "waiting on you", v)
-            self.assertEqual(v.why, "no loop armed since 11:16")
+            self.assertEqual(v.name, "stuck", v)
+            self.assertEqual(v.why, "(d) the wake did not come: asleep since 11:02 (%s)" % verdict.age(later, self.WAKE))
 
     def test_a_wake_beyond_64_kib_from_the_end_is_found(self):
         path = self.put_wake(pad=700)
@@ -531,10 +532,201 @@ class TestWakePending(kit.FixtureCase):
         self.assertEqual(v.name, "waiting on you", v)
         self.assertEqual(v.why, "no loop armed since 11:16")
 
-    def test_a_turn_inside_the_quiet_window_still_reads_busy(self):
-        # A pending wake takes only what the no-loop branch would have taken.
+    def test_a_turn_inside_the_quiet_window_reads_idle(self):
+        # nice-1 ruling 5: the wake holds from the turn's end, not only past the quiet window (it read busy)
         self.put_wake()
-        self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
+        v = self.read(self.ended() + 10 * 60)
+        self.assertEqual((v.name, v.why), ("idle", "asleep since 11:02, wake due by 11:55"))
+
+    def put_live(self, stop=False, spent=False):
+        """The live shape of 2026-10-18 (sitting 11, tick 24) at `waiting-you-noloop`'s transcript: a
+        30 min wake armed; an early turn on a background notice runs a command; the turn ends on the
+        earlier wake about 4 min after it (40 min after it, the wake spent, when `spent`). With `stop`, a
+        `stop: true` call follows the wake. Returns the wake's time as the transcript holds it."""
+        wake = self.ended() - (40 * 60 if spent else 230)
+
+        def row(kind, at, content):
+            return {"type": kind, "timestamp": sources.iso(at), "message": {"role": kind, "content": content}}
+
+        def use(ident, name, given):
+            return [{"type": "tool_use", "id": ident, "name": name, "input": given}]
+        rows = [row("assistant", wake, use("toolu_wake", "ScheduleWakeup", {"delaySeconds": 1800})),
+                row("user", wake + 1, [{"type": "tool_result", "tool_use_id": "toolu_wake", "content": "armed"}]),
+                row("user", wake + 30, "a background task finished"),
+                row("assistant", wake + 60, use("toolu_cmd", "Bash", {"command": "true"})),
+                row("user", wake + 90, [{"type": "tool_result", "tool_use_id": "toolu_cmd", "content": ""}])]
+        if stop:
+            rows.append(row("assistant", wake + 120, use("toolu_stop", "ScheduleWakeup", {"stop": True})))
+        rows.append(row("assistant", wake + 200, [{"type": "text", "text": "done for now"}]))
+        path = self.path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in rows))
+        return sources.parse_iso(sources.iso(wake))
+
+    def test_the_live_shape_reads_idle_to_31_min_after_the_turn_end(self):
+        wake = self.put_live()
+        for later in (2 * 60, 31 * 60):
+            v = self.read(self.ended() + later)
+            self.assertEqual(v.name, "idle", (later, v))
+            self.assertEqual(v.why, "asleep since %s, wake due by %s" % (verdict.hhmm(wake), verdict.hhmm(wake + 1800)))
+
+    def test_the_live_shape_overdue_is_stuck_d(self):
+        wake = self.put_live()
+        later = self.ended() + 40 * 60
+        v = self.read(later)
+        self.assertEqual((v.name, v.why), ("stuck", "(d) the wake did not come: asleep since %s (%s)"
+                                           % (verdict.hhmm(wake), verdict.age(later, wake))))
+
+    def test_the_live_shape_with_a_stop_after_it_waits_on_you(self):
+        self.put_live(stop=True)
+        v = self.read(self.ended() + 31 * 60)
+        self.assertEqual((v.name, v.why), ("waiting on you", "no loop armed since 11:16"))
+
+    def test_a_wake_spent_before_the_turn_ended_waits_on_you_never_stuck(self):
+        self.put_live(spent=True)
+        for later in (31 * 60, 3 * 3600):
+            v = self.read(self.ended() + later)
+            self.assertEqual((v.name, v.why), ("waiting on you", "no loop armed since 11:16"), later)
+
+
+def put_call(path, at, tool="Bash", returned=False, earlier=True):
+    """A transcript at `path` whose newest `tool` call was written at `at`, its result after it when
+    `returned`; an earlier call and its result before it when `earlier`."""
+    def row(kind, when, content):
+        return {"type": kind, "timestamp": sources.iso(when), "message": {"role": kind, "content": content}}
+    rows = []
+    if earlier:
+        rows += [row("assistant", at - 3, [{"type": "tool_use", "id": "toolu_prev", "name": tool, "input": {}}]),
+                 row("user", at - 1, [{"type": "tool_result", "tool_use_id": "toolu_prev", "content": "ok"}])]
+    rows.append(row("assistant", at, [{"type": "text", "text": "next"},
+                                      {"type": "tool_use", "id": "toolu_open", "name": tool, "input": {}}]))
+    if returned:
+        rows.append(row("user", at + 0.3, [{"type": "tool_result", "tool_use_id": "toolu_open", "content": "ok"}]))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+class TestOpenCallInTheBand(kit.FixtureCase):
+    """nice-1 ruling 4: a main-thread call open past the quiet window with the meter within a second of
+    its PreToolUse reads stuck (b), as it does with the meter further behind; the transcript tells it
+    from a call that returned in that second. The live case, 2026-10-17 at 21:27: a command open 30 min,
+    0.4 s after the meter, read `unknown: no rule fired`. On `stuck-open-call`'s stamps, its meter at 10:25."""
+    TS = sources.parse_iso("2026-10-16T10:25:00+00:00")
+
+    def put(self, returned=None):
+        at = self.TS + 0.4
+        with open(os.path.join(self.session_dir("stuck-open-call"), "activity.json"), "w", encoding="utf-8") as fh:
+            json.dump({"event": "PreToolUse", "tool": "Bash", "at": at}, fh)
+        if returned is not None:
+            put_call(os.path.join(self.repos, ".claude", "projects", "-opt-work-alpha",
+                                  kit.sid("stuck-open-call") + ".jsonl"), at - 0.2, returned=returned)
+        return at
+
+    def read(self, at):
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, self.ps_text, at)
+        return verdict.decide(next(s for s in sessions if s["sid"] == kit.sid("stuck-open-call")), at)
+
+    def test_open_0_4_s_after_the_meter_31_min_on_is_stuck_b(self):
+        v = self.read(self.put(returned=False) + 31 * 60)
+        self.assertEqual((v.name, v.why), ("stuck", "(b) a Bash call open since 10:25 (31 min)"))
+        self.assertIn("no result for the Bash call in the transcript", v.evidence[-1]["line"])
+
+    def test_the_same_call_returned_is_not_stuck_b(self):
+        v = self.read(self.put(returned=True) + 31 * 60)
+        self.assertFalse(v.name == "stuck" and v.why.startswith("(b)"), v)
+
+    def test_no_transcript_reads_as_before(self):
+        v = self.read(self.put() + 31 * 60)
+        self.assertFalse(v.name == "stuck" and v.why.startswith("(b)"), v)
+
+    def test_inside_the_quiet_window_it_is_not_stuck(self):
+        v = self.read(self.put(returned=False) + 29 * 60)
+        self.assertNotEqual(v.name, "stuck", v)
+
+
+class TestAsleepWithAHelper(kit.FixtureCase):
+    """nice-1 ruling 3: a sitting asleep on its wake while a helper stamped within the quiet window waits
+    on the helper, the wake in its why; stuck (d) still comes first. The live case, 2026-10-17 at 18:05:
+    two sleeping sittings with a helper busy read idle. On `idle`'s stamps: the wake at 11:20, the turn
+    ended 11:21, so the wake is due by 12:26."""
+
+    def put_helper(self, at):
+        with open(os.path.join(self.session_dir("idle"), "helper-activity.json"), "w", encoding="utf-8") as fh:
+            json.dump({"event": "PostToolUse", "tool": "Bash", "at": at}, fh)
+
+    def read(self, at):
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, self.ps_text, at)
+        return verdict.decide(next(s for s in sessions if s["sid"] == kit.sid("idle")), at)
+
+    def test_a_helper_2_min_old_waits_on_it_with_the_wake(self):
+        self.put_helper(NOW - 120)
+        v = self.read(NOW)
+        self.assertEqual(v.name, "waiting on a helper", v)
+        self.assertEqual(v.why, "helper activity 2 min; wake due by 12:26")
+
+    def test_helper_stamps_31_min_old_read_idle(self):
+        self.put_helper(NOW - 31 * 60)
+        v = self.read(NOW)
+        self.assertEqual((v.name, v.why), ("idle", "asleep since 11:21, wake due by 12:26"))
+
+    def test_a_wake_overdue_past_the_ceiling_is_stuck_d_whatever_the_helper(self):
+        later = NOW + 30 * 60
+        self.put_helper(later - 120)
+        v = self.read(later)
+        self.assertEqual(v.name, "stuck", v)
+        self.assertTrue(v.why.startswith("(d) the wake did not come"), v.why)
+
+    def test_the_order_puts_the_helper_before_idle(self):
+        from observer import watch
+        for order in (verdict.ORDER, watch.ORDER):
+            self.assertLess(order.index("waiting on a helper"), order.index("idle"))
+
+
+class TestStarting(kit.FixtureCase):
+    """nice-1 ruling 2: a state directory with no stamp yet, younger than the quiet window, reads busy
+    (starting), not unknown; older, the rules read it as before (unknown when a process carries the sid,
+    gone when none does). The live case, 2026-10-17: a session under a minute old read unknown for a tick."""
+    SID = "0a0b0c0d-0e0f-4a1b-8c2d-3e4f5a6b7c8d"
+
+    def read(self, seconds, joined=True):
+        folder = os.path.join(self.session_root, "sessions", self.SID)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "request.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cwd": os.path.join(self.tmp, "scratch"), "profile": "builder"}, fh)
+        at = NOW - seconds
+        for path in (os.path.join(folder, "request.json"), folder):
+            os.utime(path, (at, at))
+        ps_text = self.ps_text
+        if joined:
+            etime = "%02d:%02d" % divmod(seconds, 60)
+            ps_text += " 7001   913    %s claude --session-id %s --model opus\n" % (etime, self.SID)
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, ps_text, NOW)
+        session = next(s for s in sessions if s["sid"] == self.SID)
+        return verdict.decide(session, NOW)
+
+    def test_a_stampless_dir_40_s_old_reads_busy_starting(self):
+        v = self.read(40)
+        self.assertEqual(v.name, "busy", v)
+        self.assertEqual(v.why, "starting, no stamp yet (40 s)")
+        self.assertEqual(verdict.label(v), "busy")
+
+    def test_unjoined_and_40_s_old_it_is_read_not_gone(self):
+        v = self.read(40, joined=False)
+        self.assertEqual((v.name, v.why), ("busy", "starting, no stamp yet (40 s)"))
+
+    def test_a_stampless_dir_31_min_old_reads_as_before(self):
+        self.assertEqual(self.read(31 * 60).name, "unknown")
+
+    def test_unjoined_and_31_min_old_it_is_gone(self):
+        self.assertEqual(self.read(31 * 60, joined=False).name, "gone")
+
+    def test_a_dir_with_a_stamp_is_not_starting(self):
+        session = {"sid": self.SID, "born": NOW - 40, "started": NOW - 40,
+                   "activity": {"event": "PreToolUse", "tool": "Bash", "at": NOW - 40}}
+        self.assertIsNone(verdict.starting(session, NOW, verdict.config()))
 
 
 class TestWakeStoppedPastTheTail(kit.FixtureCase):

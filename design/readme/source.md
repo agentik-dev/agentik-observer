@@ -28,7 +28,7 @@ In version `0.5.0` all five work, and a band above each session's prompt shows t
 `status`, `report` and `watch` also take two test hooks: `--ps FILE` reads a saved `ps -axo pid,ppid,etime,command` listing instead of running `ps`, and `--now ISO` sets the clock.
 `watch` reads the `--ps` file again at every read, starts its clock at `--now` and moves it `--every` seconds per read, and takes a third hook, `--ticks N`, which stops it after N reads.
 
-Each session gets one verdict, the first rule that fires winning, in this order: `gone`, `limited: <error>`, `stuck: <why>` (rules a to f), `waiting on you: <what>`, `idle`, `waiting on a helper`, `busy`, `unknown: <evidence>`.
+Each session gets one verdict, the first rule that fires winning, in this order: `gone`, `limited: <error>`, `stuck: <why>` (rules a to f), `waiting on you: <what>`, `waiting on a helper`, `idle`, `busy`, `unknown: <evidence>`.
 Each verdict carries its evidence: the file or field, and its age.
 A sitting past 80% that still acts and a dirty tree are attributes on its line; an open question in a repo's `OPEN-QUESTIONS.md` is a move on the You line, not a verdict.
 The band is one line above every session's prompt, `Observer: 13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 open question; first: alpha/62a565e4`, drawn from `headline.json`, which `watch` writes after each read and `report` on every run (`status` writes nothing).
