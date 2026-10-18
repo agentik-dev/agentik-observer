@@ -537,6 +537,63 @@ class TestWakePending(kit.FixtureCase):
         self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
 
 
+def put_call(path, at, tool="Bash", returned=False, earlier=True):
+    """A transcript at `path` whose newest `tool` call was written at `at`, its result after it when
+    `returned`; an earlier call and its result before it when `earlier`."""
+    def row(kind, when, content):
+        return {"type": kind, "timestamp": sources.iso(when), "message": {"role": kind, "content": content}}
+    rows = []
+    if earlier:
+        rows += [row("assistant", at - 3, [{"type": "tool_use", "id": "toolu_prev", "name": tool, "input": {}}]),
+                 row("user", at - 1, [{"type": "tool_result", "tool_use_id": "toolu_prev", "content": "ok"}])]
+    rows.append(row("assistant", at, [{"type": "text", "text": "next"},
+                                      {"type": "tool_use", "id": "toolu_open", "name": tool, "input": {}}]))
+    if returned:
+        rows.append(row("user", at + 0.3, [{"type": "tool_result", "tool_use_id": "toolu_open", "content": "ok"}]))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+class TestOpenCallInTheBand(kit.FixtureCase):
+    """nice-1 ruling 4: a main-thread call open past the quiet window with the meter within a second of
+    its PreToolUse reads stuck (b), as it does with the meter further behind; the transcript tells it
+    from a call that returned in that second. The live case, 2026-10-17 at 21:27: a command open 30 min,
+    0.4 s after the meter, read `unknown: no rule fired`. On `stuck-open-call`'s stamps, its meter at 10:25."""
+    TS = sources.parse_iso("2026-10-16T10:25:00+00:00")
+
+    def put(self, returned=None):
+        at = self.TS + 0.4
+        with open(os.path.join(self.session_dir("stuck-open-call"), "activity.json"), "w", encoding="utf-8") as fh:
+            json.dump({"event": "PreToolUse", "tool": "Bash", "at": at}, fh)
+        if returned is not None:
+            put_call(os.path.join(self.repos, ".claude", "projects", "-opt-work-alpha",
+                                  kit.sid("stuck-open-call") + ".jsonl"), at - 0.2, returned=returned)
+        return at
+
+    def read(self, at):
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, self.ps_text, at)
+        return verdict.decide(next(s for s in sessions if s["sid"] == kit.sid("stuck-open-call")), at)
+
+    def test_open_0_4_s_after_the_meter_31_min_on_is_stuck_b(self):
+        v = self.read(self.put(returned=False) + 31 * 60)
+        self.assertEqual((v.name, v.why), ("stuck", "(b) a Bash call open since 10:25 (31 min)"))
+        self.assertIn("no result for the Bash call in the transcript", v.evidence[-1]["line"])
+
+    def test_the_same_call_returned_is_not_stuck_b(self):
+        v = self.read(self.put(returned=True) + 31 * 60)
+        self.assertFalse(v.name == "stuck" and v.why.startswith("(b)"), v)
+
+    def test_no_transcript_reads_as_before(self):
+        v = self.read(self.put() + 31 * 60)
+        self.assertFalse(v.name == "stuck" and v.why.startswith("(b)"), v)
+
+    def test_inside_the_quiet_window_it_is_not_stuck(self):
+        v = self.read(self.put(returned=False) + 29 * 60)
+        self.assertNotEqual(v.name, "stuck", v)
+
+
 class TestAsleepWithAHelper(kit.FixtureCase):
     """nice-1 ruling 3: a sitting asleep on its wake while a helper stamped within the quiet window waits
     on the helper, the wake in its why; stuck (d) still comes first. The live case, 2026-10-17 at 18:05:

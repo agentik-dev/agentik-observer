@@ -369,6 +369,22 @@ class TestWakePending(kit.FixtureCase):
         self.assertIsNone(sessions[kit.sid("waiting-you-noloop")]["wake_pending"])
 
 
+class TestCallReturned(kit.FixtureCase):
+    """nice-1 ruling 4: the newest call of a tool has its result, read backward from the end."""
+
+    def test_open_returned_and_unknown(self):
+        from tests.test_verdict import put_call
+        at = NOW - 600
+        path = put_call(os.path.join(self.tmp, "open.jsonl"), at)
+        self.assertIs(sources.call_returned(path, at, "Bash"), False)
+        path = put_call(os.path.join(self.tmp, "returned.jsonl"), at, returned=True)
+        self.assertIs(sources.call_returned(path, at, "Bash"), True)
+        self.assertIsNone(sources.call_returned(path, at, "Read"))
+        self.assertIsNone(sources.call_returned(path, at + sources.WAKE_SLACK + 60, "Bash"))
+        self.assertIsNone(sources.call_returned(os.path.join(self.tmp, "absent.jsonl"), at, "Bash"))
+        self.assertIsNone(sources.call_returned(None, at, "Bash"))
+
+
 class TestTranscriptTail(kit.FixtureCase):
     def test_the_untimed_lines_and_the_nested_timestamp_ignored(self):
         path = self.put_tail()

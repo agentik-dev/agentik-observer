@@ -691,6 +691,49 @@ def _newest_wake_cached(path, floor, ceiling):
     return at, given
 
 
+# The meter's `ts` is written to the second on the main thread's PostToolUse, so a PreToolUse within
+# a second of it may be a call that returned in that second or the next call, opened just after the
+# last one returned (nice-1 ruling 4): inside that band the transcript tells them apart.
+CALL_BAND = 1
+
+
+def call_returned(path, since, tool, ceiling=guard.BACK_CEILING):
+    """Whether the transcript's newest `tool` call has its result: True when a `tool_result` row for its
+    `tool_use` id follows it, False when none does, None when the file is absent or the read meets no
+    such call before a row older than `since - WAKE_SLACK` (`since` the PreToolUse stamp's time; the
+    call's row is stamped before the hook's) or the `ceiling`. Read backward through `guard.read_back`.
+    """
+    since = epoch(since)
+    if not path or since is None:
+        return None
+    floor, results = since - WAKE_SLACK, set()
+    lines = guard.read_back(path, ceiling)
+    try:
+        for line in lines:
+            row = _row(line)
+            if row is None:
+                continue
+            at = parse_iso(row.get("timestamp"))
+            if at is not None and at < floor:
+                return None
+            message = row.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            blocks = [b for b in content if isinstance(b, dict)]
+            if row.get("type") == "user":
+                results.update(b.get("tool_use_id") for b in blocks if b.get("type") == "tool_result")
+            elif row.get("type") == "assistant":
+                uses = [b for b in blocks if b.get("type") == "tool_use" and b.get("name") == tool]
+                if uses:
+                    return uses[-1].get("id") in results
+    except OSError:
+        return None
+    finally:
+        lines.close()
+    return None
+
+
 def wake_pending(path, now, ceiling=guard.BACK_CEILING):
     """The wake the transcript's newest ScheduleWakeup call armed, when it is still pending at `now`.
 
@@ -867,6 +910,12 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             wake_stop = wake_stopped(transcript_path, files["activity"].get("at"))
         elif _ended_after_activity(files):
             pending = wake_pending(transcript_path, now)
+        returned = None
+        activity, ts = files.get("activity") or {}, meter.get("ts_at")
+        ended = (files.get("turn_ended") or {}).get("at")
+        if activity.get("event") == "PreToolUse" and ts is not None and epoch(activity.get("at")) is not None \
+                and abs(activity["at"] - ts) <= CALL_BAND and (ended is None or ended < activity["at"]):
+            returned = call_returned(transcript_path, activity["at"], activity.get("tool"))
         night = nts.get(os.path.realpath(repo)) if repo else None
         if repo and repo not in questions:
             questions[repo] = open_questions(repo)
@@ -879,7 +928,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "profile": request.get("profile"), "model": model, "chain": chain,
             "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
             "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript, "wake_stop": wake_stop,
-            "wake_pending": pending,
+            "wake_pending": pending, "call_returned": returned,
             "ledger_rows": led["sessions"].get(sid, []), "ledger_path": led["path"],
             "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
             "stops": holds, "night": night,

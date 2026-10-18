@@ -19,7 +19,7 @@ import re
 import shlex
 import time
 
-from observer.sources import CLAUDE_VALUED, SID, WAKE_GRACE
+from observer.sources import CALL_BAND, CLAUDE_VALUED, SID, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
@@ -138,6 +138,11 @@ def _stamp_path(session, name):
     if name == "transcript":
         return session["transcript"]["path"]
     return _path(session, name)
+
+
+def _transcript_path(session):
+    return ((session.get("meter") or {}).get("transcript") or {}).get("path") \
+        or (session.get("request") or {}).get("transcript_path")
 
 
 def _stamp_ev(session, pair, now, what=None):
@@ -296,14 +301,17 @@ def rule_stuck_a(s, now, cfg):
 
 def rule_stuck_b(s, now, cfg):
     """A PreToolUse newer than the meter by more than 1 s, no turn end since, past the quiet window;
-    an Agent or Task call yields to a fresh helper sign (waiting on a helper)."""
+    or within a second of the meter with the transcript showing no result for the call (nice-1 ruling
+    4: `sources.call_returned` False). An Agent or Task call yields to a fresh helper sign (waiting on
+    a helper)."""
     activity = s.get("activity")
     ts = (s.get("meter") or {}).get("ts_at")
     if not activity or activity.get("event") != "PreToolUse" or ts is None:
         return None
     at = activity["at"]
     ended = _at(s.get("turn_ended"))
-    if at > ts + 1 and (ended is None or ended < at) and now - at > cfg["quiet"]:
+    in_band = abs(at - ts) <= CALL_BAND and s.get("call_returned") is False
+    if (at > ts + CALL_BAND or in_band) and (ended is None or ended < at) and now - at > cfg["quiet"]:
         tool = activity.get("tool", "?")
         if tool == ASK_TOOL and selector_open(s) is not None:
             return None
@@ -312,8 +320,10 @@ def rule_stuck_b(s, now, cfg):
             if calls or fresh:
                 return None
         why = "(b) %s %s call open since %s (%s)" % (article(tool), tool, hhmm(at), age(now, at))
-        return Verdict("stuck", why, S2, [_stamp_ev(s, ("activity.json", at), now),
-                                          _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))], [])
+        ev = [_stamp_ev(s, ("activity.json", at), now), _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))]
+        if at <= ts + CALL_BAND:
+            ev.append(_ev(_transcript_path(s), "no result for the %s call in the transcript" % tool))
+        return Verdict("stuck", why, S2, ev, [])
     return None
 
 
