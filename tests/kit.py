@@ -154,6 +154,44 @@ class FixtureCase(unittest.TestCase):
         shutil.copy(os.path.join(FIXTURES, "transcript-tail.jsonl"), target)
         return target
 
+    def put_stop_shape(self, given, request=70000, earlier=None):
+        """The live shape of sitting 10, tick 18 at the `idle` session's transcript path; returns the path.
+
+        The session's wake call, stamped 11:19:58 with `given` as its input (its activity stamp, the
+        hook's, is 11:20:00), then its result, a `request`-byte `api-request` row with no `message`, a
+        text row, two hook_success attachments and three system rows; the turn ends at 11:21. With
+        `earlier`, a wake call with that input at 11:18:30 comes first.
+        """
+        def row(kind, at, **rest):
+            return dict({"type": kind, "timestamp": "2026-10-16T%s.000Z" % at, "sessionId": sid("idle")}, **rest)
+
+        def wake(at, value, ident):
+            return row("assistant", at, message={"role": "assistant", "content": [
+                {"type": "tool_use", "id": ident, "name": "ScheduleWakeup", "input": value}]})
+        rows = [row("user", "11:15:00", message={"role": "user", "content": "tick"})]
+        if earlier is not None:
+            rows.append(wake("11:18:30", earlier, "toolu_early"))
+        rows += [
+            wake("11:19:58", given, "toolu_wake"),
+            row("user", "11:20:01", message={"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_wake", "content": "done"}]}),
+            row("api-request", "11:20:02", request={"model": "example-model", "body": "x" * request}),
+            row("assistant", "11:20:50", message={"role": "assistant", "content": [
+                {"type": "text", "text": "the loop ends here"}]}),
+            row("attachment", "11:20:59", attachment={"type": "hook_success", "hookEvent": "Stop",
+                                                      "content": "y" * 3000}),
+            row("attachment", "11:20:59", attachment={"type": "hook_success", "hookEvent": "Stop",
+                                                      "content": "y" * 3000}),
+            row("system", "11:21:00", subtype="stop_hook_summary", content="z" * 2000),
+            row("system", "11:21:00", subtype="turn_duration", durationMs=360000),
+            row("system", "11:21:00", subtype="away_summary", content="z" * 2000),
+        ]
+        target = os.path.join(self.repos, ".claude", "projects", "-opt-work-beacon", sid("idle") + ".jsonl")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in rows))
+        return target
+
     def fake_agents(self):
         path = os.path.join(self.bin, "agentik-agents")
         with open(path, "w", encoding="utf-8") as fh:
