@@ -161,6 +161,16 @@ def last_tool(session):
     return (session.get("activity") or {}).get("tool")
 
 
+def wake_stopped(session):
+    """The last wake call stopped the loop (`stop: true`, read from the transcript's tail)."""
+    return session.get("wake_stop") is not None
+
+
+def asleep(session):
+    """The last tool armed a wake and the turn ended after it."""
+    return last_tool(session) == WAKE_TOOL and not wake_stopped(session) and turn_ended_after_activity(session)
+
+
 def zone(session):
     return (session.get("meter") or {}).get("zone")
 
@@ -295,7 +305,7 @@ def rule_stuck_c(s, now, cfg):
 
 def rule_stuck_d(s, now, cfg):
     """ScheduleWakeup, the turn ended, no main stamp past the wake ceiling."""
-    if last_tool(s) != WAKE_TOOL or not turn_ended_after_activity(s):
+    if not asleep(s):
         return None
     top = newest(main_stamps(s))
     if top is None or now - top[1] <= cfg["wake_ceiling"]:
@@ -366,7 +376,7 @@ def rule_waiting_on_you(s, now, cfg):
                            S2, [_ev(path, next_act), _ev(s.get("ledger_path"), "line %d: stop" % lines[-1]["line"])], [])
     if next_act.startswith("STOPPED"):
         return Verdict("waiting on you", cut(next_act, WHY_CUT), S2, [_ev(path, next_act)], [])
-    if turn_ended_after_activity(s) and last_tool(s) != WAKE_TOOL:
+    if turn_ended_after_activity(s) and (last_tool(s) != WAKE_TOOL or wake_stopped(s)):
         ended = _at(s.get("turn_ended"))
         limited = s.get("limited")
         if limited and limited["at"] >= ended:
@@ -382,7 +392,7 @@ def rule_waiting_on_you(s, now, cfg):
 
 def rule_idle(s, now, cfg):
     """ScheduleWakeup, the turn ended after it, and the wake still due."""
-    if last_tool(s) != WAKE_TOOL or not turn_ended_after_activity(s):
+    if not asleep(s):
         return None
     top = newest(main_stamps(s))
     if top is None or now - top[1] > cfg["wake_ceiling"]:

@@ -558,6 +558,39 @@ def transcript_tail(path, cap=guard.TAIL_CAP):
     return None
 
 
+WAKE_TOOL = "ScheduleWakeup"
+
+
+def wake_stopped(path, cap=guard.TAIL_CAP):
+    """The time of the transcript's last ScheduleWakeup call when it was `stop: true`, in its last 64 KiB.
+
+    A sleeping sitting and a stopped loop leave the same stamp, the wake tool's
+    name; only the call's input tells them apart. None when the file is absent,
+    the tail holds no such call, or the last one armed a wake.
+    """
+    if not path:
+        return None
+    try:
+        lines = guard.read_tail(path, cap)
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "assistant":
+            continue
+        content = (row.get("message") or {}).get("content")
+        calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"
+                 and b.get("name") == WAKE_TOOL] if isinstance(content, list) else []
+        if calls:
+            if (calls[-1].get("input") or {}).get("stop") is True:
+                return parse_iso(row.get("timestamp"))
+            return None
+    return None
+
+
 def agents_status(since_minutes=30):
     """`agentik-agents status --json --since <minutes>`, parsed; None when the tool is absent.
 
@@ -695,6 +728,9 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             path = (meter.get("transcript") or {}).get("path") or request.get("transcript_path")
             at = transcript_tail(path)
             transcript = {"path": path, "at": at} if at is not None else None
+        wake_stop = None
+        if (files.get("activity") or {}).get("tool") == WAKE_TOOL:
+            wake_stop = wake_stopped((meter.get("transcript") or {}).get("path") or request.get("transcript_path"))
         night = nts.get(os.path.realpath(repo)) if repo else None
         if repo and repo not in questions:
             questions[repo] = open_questions(repo)
@@ -706,7 +742,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "sid": sid, "root_exists": root_exists, "process": process, "cwd": cwd,
             "profile": request.get("profile"), "model": model, "chain": chain,
             "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
-            "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript,
+            "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript, "wake_stop": wake_stop,
             "ledger_rows": led["sessions"].get(sid, []), "ledger_path": led["path"],
             "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
             "stops": holds, "night": night,

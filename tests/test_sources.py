@@ -171,6 +171,29 @@ class TestRepo(kit.FixtureCase):
         self.assertIsNone(sources.git_log_since(self.tmp))
 
 
+class TestWakeStopped(kit.FixtureCase):
+    def put(self, *inputs):
+        path = os.path.join(self.tmp, "wake.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            for i, given in enumerate(inputs):
+                call = {"type": "tool_use", "name": "ScheduleWakeup", "input": given}
+                fh.write(json.dumps({"type": "assistant", "timestamp": "2026-10-16T11:%02d:00Z" % (10 + i),
+                                     "message": {"content": [call]}}) + "\n")
+                fh.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+        return path
+
+    def test_the_last_call_a_stop(self):
+        path = self.put({"delaySeconds": 1800}, {"stop": True})
+        self.assertEqual(sources.wake_stopped(path), sources.parse_iso("2026-10-16T11:11:00Z"))
+
+    def test_the_last_call_an_armed_wake(self):
+        self.assertIsNone(sources.wake_stopped(self.put({"stop": True}, {"delaySeconds": 1800})))
+
+    def test_no_call_or_no_file(self):
+        self.assertIsNone(sources.wake_stopped(self.put()))
+        self.assertIsNone(sources.wake_stopped(os.path.join(self.tmp, "absent.jsonl")))
+
+
 class TestTranscriptTail(kit.FixtureCase):
     def test_the_untimed_lines_and_the_nested_timestamp_ignored(self):
         path = self.put_tail()

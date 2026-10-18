@@ -149,6 +149,16 @@ class TestVerdicts(kit.FixtureCase):
     def test_stuck_d_no_wake(self):
         self.assertVerdict("stuck-nowake", "stuck", "(d)")
 
+    def test_a_stopped_loop_waits_on_you_not_stuck(self):
+        def stopped(s):
+            s["wake_stop"] = verdict._at(s["activity"])
+        self.assertVerdict("stuck-nowake", "waiting on you", "no loop armed since", mutate=stopped)
+
+    def test_a_stopped_loop_is_not_idle(self):
+        def stopped(s):
+            s["wake_stop"] = verdict._at(s["activity"])
+        self.assertNotEqual(self.decide("idle", mutate=stopped).name, "idle")
+
     def test_stuck_f_running_night_dead_pid(self):
         self.assertVerdict("busy", "stuck", "(f) night 2026-10-16-1", ps_text=without(self.ps_text, 6001))
 
