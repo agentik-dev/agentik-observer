@@ -441,5 +441,84 @@ class TestReadTail(unittest.TestCase):
         self.assertEqual(guard.read_tail(path), lines)
 
 
+class TestReadBack(unittest.TestCase):
+    """`read_back`, the wake reader's backward read: newest line first, under its ceiling."""
+    setUp = TestReadTail.setUp
+    _file = TestReadTail._file
+
+    def counted_lines(self, path, **kwargs):
+        counted, real_open = [], guard._open
+
+        class Counting:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._fh.close()
+
+            def read(self, n=-1):
+                data = self._fh.read(n)
+                counted.append(len(data))
+                return data
+
+            def seek(self, *args):
+                return self._fh.seek(*args)
+
+            def tell(self):
+                return self._fh.tell()
+
+        with mock.patch.object(guard, "_open", side_effect=lambda *a, **k: Counting(real_open(*a, **k))):
+            got = list(guard.read_back(path, **kwargs))
+        return got, sum(counted)
+
+    def test_every_line_newest_first(self):
+        path, lines = self._file(300 * 1024)
+        got, read = self.counted_lines(path)
+        self.assertEqual(got, lines[::-1])
+        self.assertEqual(read, os.path.getsize(path))
+
+    def test_the_ceiling_bounds_the_read_and_drops_the_cut_line(self):
+        path, lines = self._file(1024 * 1024)
+        got, read = self.counted_lines(path, ceiling=100 * 1024, chunk=4096)
+        self.assertLessEqual(read, 100 * 1024)
+        self.assertEqual(got, lines[::-1][:len(got)])
+        self.assertEqual(len(got), 100 * 1024 // len(lines[0] + "\n"))
+
+    def test_a_line_longer_than_a_chunk_is_whole(self):
+        path = os.path.join(self.tmp.name, "long.jsonl")
+        lines = ["first", "y" * 10000, "last"]
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n\n")
+        self.assertEqual(list(guard.read_back(path, chunk=256)), lines[::-1])
+
+    def test_stopped_early_it_reads_one_chunk(self):
+        path, lines = self._file(1024 * 1024)
+        counted, real_open = [], guard._open
+
+        def opener(*args, **kwargs):
+            fh = real_open(*args, **kwargs)
+            read = fh.read
+
+            def counting(n=-1):
+                data = read(n)
+                counted.append(len(data))
+                return data
+            fh.read = counting
+            return fh
+        with mock.patch.object(guard, "_open", side_effect=opener):
+            back = guard.read_back(path)
+            self.assertEqual(next(back), lines[-1])
+            back.close()
+        self.assertEqual(sum(counted), guard.TAIL_CAP)
+
+    def test_an_absent_file_raises_at_the_first_line(self):
+        back = guard.read_back(os.path.join(self.tmp.name, "absent.jsonl"))
+        with self.assertRaises(OSError):
+            next(back)
+
+
 if __name__ == "__main__":
     unittest.main()

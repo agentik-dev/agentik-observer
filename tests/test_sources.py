@@ -194,6 +194,123 @@ class TestWakeStopped(kit.FixtureCase):
         self.assertIsNone(sources.wake_stopped(os.path.join(self.tmp, "absent.jsonl")))
 
 
+class TestWakePending(kit.FixtureCase):
+    """The newest wake call, read backward and bounded by time (sitting 9, tick 13)."""
+
+    def put(self, *rows, name="pending.jsonl"):
+        """rows: (minutes before NOW, wake input or None, padding rows of 1000 bytes after it)."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            for ago, given, pad in rows:
+                at = sources.iso(NOW - ago * 60)
+                content = [{"type": "tool_use", "name": "ScheduleWakeup", "input": given}] if given is not None \
+                    else "step"
+                fh.write(json.dumps({"type": "assistant", "timestamp": at, "message": {"content": content}}) + "\n")
+                fh.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+                for _ in range(pad):
+                    fh.write(json.dumps({"type": "user", "timestamp": at, "message": {"content": "x" * 1000}}) + "\n")
+        return path
+
+    def counting(self):
+        counted, real_open = [], guard._open
+
+        class Counting:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._fh.close()
+
+            def read(self, n=-1):
+                data = self._fh.read(n)
+                counted.append(len(data))
+                return data
+
+            def seek(self, *args):
+                return self._fh.seek(*args)
+
+            def tell(self):
+                return self._fh.tell()
+
+        return counted, mock.patch.object(guard, "_open", side_effect=lambda *a, **k: Counting(real_open(*a, **k)))
+
+    def test_an_armed_wake_beyond_the_tail_cap(self):
+        path = self.put((40, {"delaySeconds": 3180}, 700), (20, None, 0))
+        self.assertFalse(any("ScheduleWakeup" in line for line in guard.read_tail(path)))
+        got = sources.wake_pending(path, NOW)
+        self.assertEqual(got, {"at": NOW - 40 * 60, "due": NOW - 40 * 60 + 3180, "path": path})
+
+    def test_the_newest_call_wins_and_a_stop_reads_none(self):
+        self.assertIsNone(sources.wake_pending(self.put((40, {"delaySeconds": 3600}, 0), (30, {"stop": True}, 0)),
+                                               NOW))
+        got = sources.wake_pending(self.put((40, {"stop": True}, 0), (30, {"delaySeconds": 3600}, 0), name="b"), NOW)
+        self.assertEqual(got["at"], NOW - 30 * 60)
+
+    def test_the_delay_is_clamped(self):
+        self.assertEqual(sources.wake_pending(self.put((0.5, {"delaySeconds": 5}, 0)), NOW)["due"], NOW - 30 + 60)
+        got = sources.wake_pending(self.put((50, {"delaySeconds": 86400}, 0), name="b"), NOW)
+        self.assertEqual(got["due"], NOW - 50 * 60 + 3600)
+
+    def test_past_its_due_and_the_grace_it_reads_none(self):
+        path = self.put((40, {"delaySeconds": 1800}, 0))
+        self.assertIsNotNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 + sources.WAKE_GRACE - 1))
+        self.assertIsNone(sources.wake_pending(path, NOW - 40 * 60 + 1800 + sources.WAKE_GRACE))
+
+    def test_no_delay_no_call_or_no_file_reads_none(self):
+        self.assertIsNone(sources.wake_pending(self.put((10, {"reason": "no delay"}, 0)), NOW))
+        self.assertIsNone(sources.wake_pending(self.put((10, None, 0), name="b"), NOW))
+        self.assertIsNone(sources.wake_pending(os.path.join(self.tmp, "absent.jsonl"), NOW))
+        self.assertIsNone(sources.wake_pending(None, NOW))
+
+    def test_a_wake_older_than_the_hour_and_its_grace_is_not_scanned_for(self):
+        # An old wake behind a MiB of rows past the bound: the read stops at the first of them.
+        path = self.put((70, {"delaySeconds": 3600}, 0), (66, None, 1100), (10, None, 5))
+        self.assertGreater(os.path.getsize(path), 1024 * 1024)
+        counted, patch = self.counting()
+        with patch:
+            self.assertIsNone(sources.wake_pending(path, NOW))
+        self.assertLessEqual(sum(counted), 2 * guard.TAIL_CAP)
+
+    def test_the_ceiling_bounds_the_read(self):
+        path = self.put((40, {"delaySeconds": 3600}, 2100), (30, None, 0))
+        counted, patch = self.counting()
+        with patch:
+            self.assertIsNone(sources.wake_pending(path, NOW, ceiling=1024 * 1024))
+        self.assertLessEqual(sum(counted), 1024 * 1024)
+        self.assertIsNotNone(sources.wake_pending(path, NOW))
+
+    def test_one_read_per_file_state(self):
+        path = self.put((40, {"delaySeconds": 3600}, 0))
+        first = sources.wake_pending(path, NOW)
+        counted, patch = self.counting()
+        with patch:
+            self.assertEqual(sources.wake_pending(path, NOW + 60), first)
+        self.assertEqual(counted, [])
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "assistant", "timestamp": sources.iso(NOW),
+                                 "message": {"content": [{"type": "tool_use", "name": "ScheduleWakeup",
+                                                          "input": {"stop": True}}]}}) + "\n")
+        self.assertIsNone(sources.wake_pending(path, NOW + 60))
+
+    def test_gather_reads_it_only_where_no_loop_would_read(self):
+        seen = []
+        real = sources.wake_pending
+
+        def spy(path, now, *args):
+            seen.append(path)
+            return real(path, now, *args)
+        with mock.patch.object(sources, "wake_pending", side_effect=spy):
+            sessions, _meta = self.gather()
+        names = {os.path.basename(p or "") for p in seen}
+        self.assertIn(kit.sid("waiting-you-noloop") + ".jsonl", names)
+        for label in ("idle", "stuck-nowake", "busy"):
+            self.assertNotIn(kit.sid(label) + ".jsonl", names, label)
+        self.assertIsNone(sessions[kit.sid("waiting-you-noloop")]["wake_pending"])
+
+
 class TestTranscriptTail(kit.FixtureCase):
     def test_the_untimed_lines_and_the_nested_timestamp_ignored(self):
         path = self.put_tail()

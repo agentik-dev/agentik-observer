@@ -9,7 +9,7 @@ NOW is `2026-10-16T12:00:00Z`, epoch `1792152000`. Every age below is measured f
 ## Paths
 
 - `/opt/work/<repo>` stands for `repos/<repo>` here: `request.json`'s `cwd`, `charter.json`'s `path`, `respawn.json`'s `charter` and a night's `root` all use the `/opt/work` form. A test copies this tree to a temp dir and maps the prefix, or rewrites it.
-- Transcript paths are `/opt/work/.claude/projects/-opt-work-<repo>/<sid>.jsonl`. None exists; a test copies `transcript-tail.jsonl` to the `nostamps` session's path.
+- Transcript paths are `/opt/work/.claude/projects/-opt-work-<repo>/<sid>.jsonl`. None exists; a test copies `transcript-tail.jsonl` to the `nostamps` session's path, and `transcript-wake.jsonl` to the `waiting-you-noloop` session's.
 - `state/session/` is the session plugin's root, `state/relay/` the relay's, `state/relay-stopped/` a second relay root holding only the lock-moved night.
 - `repos/` holds no `.git`: tests run `git init` at runtime.
 
@@ -61,6 +61,7 @@ A night's stop time is its `status.json` mtime, and a STOP file holds a chain on
 - `repos/alpha/OPEN-QUESTIONS.md` has no open question; `repos/beacon/OPEN-QUESTIONS.md` has one, question 2, whose `**Your answer:**` is empty. Both keep the preamble's "No decision is open." sentence, which is never read.
 - `repos/*/history/sittings/`: alpha's orient charter (a normal act); beacon's `-3-` (`WAITING 3`), `-2-` (`RESPAWN:`), `-1-` (`STOPPED:`), and `2026-10-16-1-docs.md` (a normal act, for sessions in beacon that must not read as waiting).
 - `transcript-tail.jsonl`: 40 lines. `assistant`, `user` and `attachment` carry a top-level `timestamp`; `api-request-blob`, `last-prompt`, `mode`, `permission-mode`, `atis-latch`, `ai-title` and `file-history-snapshot` do not. The last timestamped line is an assistant line at 11:55; the last line is a `file-history-snapshot` whose nested `snapshot.timestamp` (11:59) must be ignored. Bodies are one word.
+- `transcript-wake.jsonl`: 14 lines, the live case of sitting 9's tick 13 laid on `waiting-you-noloop`'s stamps. An assistant line at 11:02 calls `ScheduleWakeup` with `delaySeconds` 3180 (due 11:55) and the turn ends; the owner's prompt at 11:05 runs a Bash call at 11:15, and that turn ends at 11:16 on text, with no wake call. Read at the turn's end plus 31 minutes (11:47) the session is idle, asleep since 11:02, wake due by 11:55; past 12:00 (the due and the 5 min grace) it waits on you, no loop armed. `tests/test_verdict.py::TestWakePending` places it, and pads it to put the wake call past the 64 KiB tail.
 
 ## Shapes worth knowing
 

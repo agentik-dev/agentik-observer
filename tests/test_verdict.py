@@ -4,7 +4,7 @@ import os
 import shlex
 import unittest
 
-from observer import record, verdict
+from observer import guard, record, sources, verdict
 from tests import kit
 
 NOW = kit.NOW
@@ -460,6 +460,81 @@ class TestTail(kit.FixtureCase):
         self.assertEqual(v.name, "busy")
         self.assertIn(".jsonl", v.evidence[0]["path"])
         self.assertIn("(5 min)", v.evidence[0]["line"])
+
+
+class TestWakePending(kit.FixtureCase):
+    """A wake armed in an earlier turn and still due reads idle (sitting 9, tick 13, a reproduced misverdict).
+
+    The live case on `waiting-you-noloop`'s stamps: its transcript, `transcript-wake.jsonl`, arms a
+    53 min wake at 11:02 (due 11:55); the owner's prompt at 11:05 runs a Bash call, and the turn
+    ends at 11:16 on text, with no wake call.
+    """
+    WAKE = sources.parse_iso("2026-10-16T11:02:00Z")
+    DUE = WAKE + 3180
+
+    def path(self):
+        return os.path.join(self.repos, ".claude", "projects", "-opt-work-alpha",
+                            kit.sid("waiting-you-noloop") + ".jsonl")
+
+    def put_wake(self, pad=0, given=None):
+        with open(os.path.join(kit.FIXTURES, "transcript-wake.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh]
+        wake = next(i for i, r in enumerate(rows) if '"ScheduleWakeup"' in json.dumps(r))
+        if given is not None:
+            rows[wake]["message"]["content"][0]["input"] = given
+        # padding between the wake and the turn's end, timed inside the hour, as the live 688 KiB was
+        rows[wake + 1:wake + 1] = [{"type": "assistant", "timestamp": "2026-10-16T11:10:00.000Z",
+                                    "message": {"role": "assistant", "content": "x" * 1000}}] * pad
+        path = self.path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in rows))
+        return path
+
+    def ended(self):
+        with open(os.path.join(self.session_dir("waiting-you-noloop"), "turn-ended.json"), encoding="utf-8") as fh:
+            return json.load(fh)["at"]
+
+    def read(self, at, decide_at=None):
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, self.ps_text, at)
+        session = next(s for s in sessions if s["sid"] == kit.sid("waiting-you-noloop"))
+        return verdict.decide(session, at if decide_at is None else decide_at)
+
+    def test_a_wake_armed_before_a_later_owner_turn_reads_idle(self):
+        path = self.put_wake()
+        v = self.read(self.ended() + 31 * 60)
+        self.assertEqual(v.name, "idle", v)
+        self.assertEqual(v.why, "asleep since 11:02, wake due by 11:55")
+        self.assertEqual(v.evidence[0]["path"], path)
+        self.assertIn("ScheduleWakeup at 11:02", v.evidence[0]["line"])
+        self.assertIn("turn ended at 11:16", v.evidence[1]["line"])
+
+    def test_past_its_due_and_the_grace_it_reads_no_loop_armed(self):
+        self.put_wake()
+        later = self.DUE + sources.WAKE_GRACE + 60
+        for v in (self.read(later), self.read(self.ended() + 31 * 60, decide_at=later)):
+            self.assertEqual(v.name, "waiting on you", v)
+            self.assertEqual(v.why, "no loop armed since 11:16")
+
+    def test_a_wake_beyond_64_kib_from_the_end_is_found(self):
+        path = self.put_wake(pad=700)
+        self.assertGreater(os.path.getsize(path), 700 * 1000)
+        self.assertFalse(any("ScheduleWakeup" in line for line in guard.read_tail(path)))
+        self.assertIsNone(sources.wake_stopped(path))
+        v = self.read(self.ended() + 31 * 60)
+        self.assertEqual(v.name, "idle", v)
+        self.assertEqual(v.why, "asleep since 11:02, wake due by 11:55")
+
+    def test_a_stopped_newest_wake_reads_no_loop_armed(self):
+        self.put_wake(given={"stop": True})
+        v = self.read(self.ended() + 31 * 60)
+        self.assertEqual(v.name, "waiting on you", v)
+        self.assertEqual(v.why, "no loop armed since 11:16")
+
+    def test_a_turn_inside_the_quiet_window_still_reads_busy(self):
+        # A pending wake takes only what the no-loop branch would have taken.
+        self.put_wake()
+        self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
 
 
 class TestProofs(kit.FixtureCase):
