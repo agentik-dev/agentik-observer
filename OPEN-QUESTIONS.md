@@ -18,6 +18,10 @@ These were reversible, so the sitting that met each one decided it and logged it
 - 2026-10-16, sitting 3: `watch` records a session when its verdict changes, not when an age in its reason moves: for busy, idle and waiting on a helper it compares the verdict name alone, and for stuck, limited, waiting on you and unknown the name and the reason with the ages masked (the slice-2 builder's fork and the refuter's F2, observer-r1 §3.7 "when any verdict changes").
 - 2026-10-16, sitting 3: `watch` keys a tool sighting on the tool, the what and its evidence paths, so two sessions' identical sightings are both recorded, §3.6's one line per sighting (the slice-2 refuter's F4).
 - 2026-10-17, sitting 6: a `report` keeps the `fresh_s` on disk while that file is fresh, whoever wrote it (slice-5 review F2), so reports closer together than a watch's period keep the band fresh after the watch stops; each report is itself a fresh read, so the line is never stale.
+- 2026-10-18, sitting 11, on the owner's word to fix the nice-to-have lines (packet nice-1): a stampless session younger than the quiet window reads `busy: starting`, not a new verdict
+- 2026-10-18, sitting 11: `waiting on a helper` comes before `idle`, so a sleeping sitting whose helper works reads as waiting on it
+- 2026-10-18, sitting 11: a main-thread call open past the quiet window reads `stuck` (b) whatever the meter's distance, as a permission prompt must never read `busy`
+- 2026-10-18, sitting 11: a turn that ended on an earlier, still-due wake reads `idle` until that wake is due
 
 ## Answered
 
