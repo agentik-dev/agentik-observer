@@ -162,7 +162,7 @@ def last_tool(session):
 
 
 def wake_stopped(session):
-    """The last wake call stopped the loop (`stop: true`, read from the transcript's tail)."""
+    """The last wake call stopped the loop (`stop: true`, read from the transcript back to the wake stamp's time)."""
     return session.get("wake_stop") is not None
 
 

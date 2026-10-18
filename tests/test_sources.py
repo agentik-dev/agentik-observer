@@ -194,6 +194,54 @@ class TestWakeStopped(kit.FixtureCase):
         self.assertIsNone(sources.wake_stopped(os.path.join(self.tmp, "absent.jsonl")))
 
 
+class TestWakeStoppedPastTheTail(kit.FixtureCase):
+    """A stop call 70 KiB and more from the end, read backward from the wake's own time (sitting 10, tick 18)."""
+    CALL = sources.parse_iso("2026-10-16T11:19:58Z")
+
+    def since(self):
+        with open(os.path.join(self.session_dir("idle"), "activity.json"), encoding="utf-8") as fh:
+            return json.load(fh)["at"]
+
+    def test_a_stop_behind_a_big_row_reads_stopped(self):
+        path = self.put_stop_shape({"stop": True, "reason": "the work is done"})
+        self.assertFalse(any("ScheduleWakeup" in line for line in guard.read_tail(path)))
+        self.assertGreater(os.path.getsize(path), 70000 + 10000)
+        self.assertEqual(sources.wake_stopped(path, self.since()), self.CALL)
+        # no `now` bounds it: the same answer however long ago the loop stopped
+        self.assertEqual(sources.wake_stopped(path), self.CALL)
+
+    def test_an_armed_delay_behind_a_big_row_reads_none(self):
+        path = self.put_stop_shape({"delaySeconds": 1800}, earlier={"stop": True})
+        self.assertFalse(any("ScheduleWakeup" in line for line in guard.read_tail(path)))
+        self.assertIsNone(sources.wake_stopped(path, self.since()))
+
+    def test_the_floor_is_the_stamp_less_the_slack(self):
+        path = self.put_stop_shape({"stop": True})
+        self.assertEqual(sources.wake_stopped(path, self.CALL + sources.WAKE_SLACK), self.CALL)
+        self.assertIsNone(sources.wake_stopped(path, self.CALL + sources.WAKE_SLACK + 1))
+
+    def test_one_read_per_file_state(self):
+        path = self.put_stop_shape({"stop": True})
+        self.assertEqual(sources.wake_stopped(path, self.since()), self.CALL)
+        counted, patch = TestWakePending.counting(self)
+        with patch:
+            self.assertEqual(sources.wake_stopped(path, self.since()), self.CALL)
+        self.assertEqual(counted, [])
+
+    def test_gather_passes_the_wake_stamps_time(self):
+        path = self.put_stop_shape({"stop": True})
+        seen = []
+        real = sources.wake_stopped
+
+        def spy(*args):
+            seen.append(args)
+            return real(*args)
+        with mock.patch.object(sources, "wake_stopped", side_effect=spy):
+            sessions, _meta = self.gather()
+        self.assertIn((path, self.since()), seen)
+        self.assertEqual(sessions[kit.sid("idle")]["wake_stop"], self.CALL)
+
+
 class TestWakePending(kit.FixtureCase):
     """The newest wake call, read backward and bounded by time (sitting 9, tick 13)."""
 

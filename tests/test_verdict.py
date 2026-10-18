@@ -537,6 +537,39 @@ class TestWakePending(kit.FixtureCase):
         self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
 
 
+class TestWakeStoppedPastTheTail(kit.FixtureCase):
+    """A loop stopped on purpose reads no loop armed, its stop call however far from the end (sitting 10,
+    tick 18, a reproduced misverdict).
+
+    The live case on `idle`'s stamps (`kit.put_stop_shape`): the 11:20 ScheduleWakeup is `stop: true`,
+    and a 70 KB `api-request` row, a text row, two hook attachments and three system rows follow it; the
+    turn ends at 11:21. On the 64 KiB tail it read "idle: asleep since 11:20", then "stuck: (d)".
+    """
+    def ended(self):
+        with open(os.path.join(self.session_dir("idle"), "turn-ended.json"), encoding="utf-8") as fh:
+            return json.load(fh)["at"]
+
+    def read(self, at):
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, self.ps_text, at)
+        session = next(s for s in sessions if s["sid"] == kit.sid("idle"))
+        return verdict.decide(session, at)
+
+    def test_a_stop_behind_a_big_row_reads_no_loop_armed(self):
+        path = self.put_stop_shape({"stop": True})
+        self.assertFalse(any("ScheduleWakeup" in line for line in guard.read_tail(path)))
+        for later in (31 * 60, 3 * 3600):
+            v = self.read(self.ended() + later)
+            self.assertEqual(v.name, "waiting on you", (later, v))
+            self.assertEqual(v.why, "no loop armed since 11:21")
+
+    def test_an_armed_delay_behind_a_big_row_still_reads_idle(self):
+        path = self.put_stop_shape({"delaySeconds": 1800}, earlier={"stop": True})
+        self.assertFalse(any("ScheduleWakeup" in line for line in guard.read_tail(path)))
+        v = self.read(self.ended() + 31 * 60)
+        self.assertEqual(v.name, "idle", v)
+        self.assertEqual(v.why, "asleep since 11:21, wake due by 12:26")
+
+
 class TestProofs(kit.FixtureCase):
     """observer-r1 section 7: each invariant one named test."""
 

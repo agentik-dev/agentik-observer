@@ -9,7 +9,7 @@ NOW is `2026-10-16T12:00:00Z`, epoch `1792152000`. Every age below is measured f
 ## Paths
 
 - `/opt/work/<repo>` stands for `repos/<repo>` here: `request.json`'s `cwd`, `charter.json`'s `path`, `respawn.json`'s `charter` and a night's `root` all use the `/opt/work` form. A test copies this tree to a temp dir and maps the prefix, or rewrites it.
-- Transcript paths are `/opt/work/.claude/projects/-opt-work-<repo>/<sid>.jsonl`. None exists; a test copies `transcript-tail.jsonl` to the `nostamps` session's path, and `transcript-wake.jsonl` to the `waiting-you-noloop` session's.
+- Transcript paths are `/opt/work/.claude/projects/-opt-work-<repo>/<sid>.jsonl`. None exists; a test copies `transcript-tail.jsonl` to the `nostamps` session's path, and `transcript-wake.jsonl` to the `waiting-you-noloop` session's; `kit.put_stop_shape` writes the `idle` session's at test time, its 70 KB `api-request` row too big to keep here.
 - `state/session/` is the session plugin's root, `state/relay/` the relay's, `state/relay-stopped/` a second relay root holding only the lock-moved night.
 - `repos/` holds no `.git`: tests run `git init` at runtime.
 

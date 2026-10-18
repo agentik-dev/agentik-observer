@@ -2,7 +2,7 @@
 
 Pure readers: each takes paths or text and returns dicts, and none decides a
 verdict. Every child goes through `guard.run`, every transcript read through
-`guard.read_tail` or, for a wake an earlier turn armed, `guard.read_back`;
+`guard.read_tail` or, for the newest wake call, `guard.read_back`;
 nothing here writes. `gather` joins the readers into one dict
 per session, the input `verdict.decide` reads.
 
@@ -562,27 +562,29 @@ def transcript_tail(path, cap=guard.TAIL_CAP):
 WAKE_TOOL = "ScheduleWakeup"
 
 
-def wake_stopped(path, cap=guard.TAIL_CAP):
-    """The time of the transcript's last ScheduleWakeup call when it was `stop: true`, in its last 64 KiB.
+def wake_stopped(path, since=None, ceiling=guard.BACK_CEILING):
+    """The time of the transcript's newest ScheduleWakeup call when it was `stop: true`.
 
     A sleeping sitting and a stopped loop leave the same stamp, the wake tool's
-    name; only the call's input tells them apart. None when the file is absent,
-    the tail holds no such call, or the last one armed a wake.
+    name; only the call's input tells them apart. `since` is that stamp's time,
+    the hook's record of the call. The read goes backward through
+    `guard.read_back`, under the `ceiling`, and stops at the first row older than
+    `since - WAKE_SLACK`: the slack because the transcript stamps the call's row
+    when the model's message is written, before the hook stamps its use. The
+    bound is the call's own time, not `now`, so a loop stopped hours ago still
+    reads stopped; and not the 64 KiB tail, which the rows after a stop call (a
+    70 KB `api-request` row, hook attachments, the turn's system rows) outgrow.
+    With no `since` only the ceiling bounds it. None when the file is absent,
+    holds no such call above the floor or within the ceiling, or the newest one
+    armed a wake. It shares wake_pending's one read per file state.
     """
     if not path:
         return None
-    try:
-        lines = guard.read_tail(path, cap)
-    except OSError:
+    since = epoch(since)
+    at, given = _newest_wake_cached(path, float("-inf") if since is None else since - WAKE_SLACK, ceiling)
+    if at is None or given.get("stop") is not True:
         return None
-    for line in reversed(lines):
-        row = _row(line)
-        given = _wake_input(row)
-        if given is not None:
-            if given.get("stop") is True:
-                return parse_iso(row.get("timestamp"))
-            return None
-    return None
+    return at
 
 
 def _row(line):
@@ -614,6 +616,10 @@ def _wake_input(row):
 # (65 min) adds to the clamp's hour. So no row older than WAKE_MAX + WAKE_GRACE can
 # hold a pending wake, and the backward read stops at the first such row.
 WAKE_MIN, WAKE_MAX, WAKE_GRACE = 60, 3600, 300
+# A call's transcript row is stamped when the model's message is written, and the hook stamps
+# the call's use after it, seconds later as a rule: the stop reader looks back WAKE_SLACK, 5 min,
+# before the hook's stamp for the call's row.
+WAKE_SLACK = 300
 _WAKE_CACHE = {}
 WAKE_CACHE_CAP = 64
 
@@ -642,6 +648,30 @@ def _newest_wake(path, floor, ceiling):
     return None, None
 
 
+def _newest_wake_cached(path, floor, ceiling):
+    """`_newest_wake`, one read per (path, inode, size, mtime, ceiling) serving every floor no older
+    than the read's; a call older than `floor` reads as none, and an absent file `(None, None)`."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    key = (path, st.st_ino, st.st_size, st.st_mtime_ns, ceiling)
+    cached = _WAKE_CACHE.get(key)
+    if cached is not None and cached[0] <= floor:
+        at, given = cached[1]
+    else:
+        try:
+            at, given = _newest_wake(path, floor, ceiling)
+        except OSError:
+            return None, None
+        if len(_WAKE_CACHE) >= WAKE_CACHE_CAP:
+            _WAKE_CACHE.clear()
+        _WAKE_CACHE[key] = (floor, (at, given))
+    if at is None or at < floor:
+        return None, None
+    return at, given
+
+
 def wake_pending(path, now, ceiling=guard.BACK_CEILING):
     """The wake the transcript's newest ScheduleWakeup call armed, when it is still pending at `now`.
 
@@ -656,23 +686,7 @@ def wake_pending(path, now, ceiling=guard.BACK_CEILING):
     """
     if not path:
         return None
-    floor = now - WAKE_MAX - WAKE_GRACE
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    key = (path, st.st_ino, st.st_size, st.st_mtime_ns, ceiling)
-    cached = _WAKE_CACHE.get(key)
-    if cached is not None and cached[0] <= floor:
-        at, given = cached[1]
-    else:
-        try:
-            at, given = _newest_wake(path, floor, ceiling)
-        except OSError:
-            return None
-        if len(_WAKE_CACHE) >= WAKE_CACHE_CAP:
-            _WAKE_CACHE.clear()
-        _WAKE_CACHE[key] = (floor, (at, given))
+    at, given = _newest_wake_cached(path, now - WAKE_MAX - WAKE_GRACE, ceiling)
     if at is None or given.get("stop") is True:
         return None
     delay = epoch(given.get("delaySeconds"))
@@ -831,7 +845,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
         wake_stop = pending = None
         transcript_path = (meter.get("transcript") or {}).get("path") or request.get("transcript_path")
         if (files.get("activity") or {}).get("tool") == WAKE_TOOL:
-            wake_stop = wake_stopped(transcript_path)
+            wake_stop = wake_stopped(transcript_path, files["activity"].get("at"))
         elif _ended_after_activity(files):
             pending = wake_pending(transcript_path, now)
         night = nts.get(os.path.realpath(repo)) if repo else None
