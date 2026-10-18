@@ -2,7 +2,8 @@
 
 Pure readers: each takes paths or text and returns dicts, and none decides a
 verdict. Every child goes through `guard.run`, every transcript read through
-`guard.read_tail`; nothing here writes. `gather` joins the readers into one dict
+`guard.read_tail` or, for a wake an earlier turn armed, `guard.read_back`;
+nothing here writes. `gather` joins the readers into one dict
 per session, the input `verdict.decide` reads.
 
 Times are epoch floats. A file that is absent reads None; a file that is present
@@ -575,20 +576,112 @@ def wake_stopped(path, cap=guard.TAIL_CAP):
     except OSError:
         return None
     for line in reversed(lines):
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict) or row.get("type") != "assistant":
-            continue
-        content = (row.get("message") or {}).get("content")
-        calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"
-                 and b.get("name") == WAKE_TOOL] if isinstance(content, list) else []
-        if calls:
-            if (calls[-1].get("input") or {}).get("stop") is True:
+        row = _row(line)
+        given = _wake_input(row)
+        if given is not None:
+            if given.get("stop") is True:
                 return parse_iso(row.get("timestamp"))
             return None
     return None
+
+
+def _row(line):
+    """A transcript line as a dict; None when it is not a JSON object."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _wake_input(row):
+    """The input of an `assistant` row's last ScheduleWakeup call, `{}` when it has none; None when
+    the row holds no such call."""
+    if not row or row.get("type") != "assistant":
+        return None
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"
+             and b.get("name") == WAKE_TOOL] if isinstance(content, list) else []
+    if not calls:
+        return None
+    given = calls[-1].get("input")
+    return given if isinstance(given, dict) else {}
+
+
+# The runtime clamps a wake's delaySeconds to [WAKE_MIN, WAKE_MAX]. A wake may fire a
+# little late: it stays pending WAKE_GRACE past its due, the 5 min the wake ceiling
+# (65 min) adds to the clamp's hour. So no row older than WAKE_MAX + WAKE_GRACE can
+# hold a pending wake, and the backward read stops at the first such row.
+WAKE_MIN, WAKE_MAX, WAKE_GRACE = 60, 3600, 300
+_WAKE_CACHE = {}
+WAKE_CACHE_CAP = 64
+
+
+def _newest_wake(path, floor, ceiling):
+    """`(at, input)` of the transcript's newest ScheduleWakeup call no older than `floor`;
+    `(None, None)` when there is none, or the call's row has no timestamp.
+
+    Read backward through `guard.read_back`, at most `ceiling` bytes; it stops at
+    the first row whose timestamp is older than `floor`. OSError passes up.
+    """
+    lines = guard.read_back(path, ceiling)
+    try:
+        for line in lines:
+            row = _row(line)
+            if row is None:
+                continue
+            at = parse_iso(row.get("timestamp"))
+            if at is not None and at < floor:
+                return None, None
+            given = _wake_input(row)
+            if given is not None:
+                return (at, given) if at is not None else (None, None)
+    finally:
+        lines.close()
+    return None, None
+
+
+def wake_pending(path, now, ceiling=guard.BACK_CEILING):
+    """The wake the transcript's newest ScheduleWakeup call armed, when it is still pending at `now`.
+
+    `{"at": W, "due": W + D, "path": path}`, D the call's `delaySeconds` clamped
+    to [WAKE_MIN, WAKE_MAX], while `now < W + D + WAKE_GRACE`. None when the file
+    is absent, holds no such call within the last WAKE_MAX + WAKE_GRACE seconds
+    or the `ceiling` bytes, or the newest one was `stop: true` or carries no
+    numeric delay. The stamps hold no wake record, so a wake armed in a turn
+    before the newest is read from the transcript, which may hold hundreds of KiB
+    after it: the read is bounded by time, not the 64 KiB tail. One read per
+    (path, inode, size, mtime) serves every later `now`.
+    """
+    if not path:
+        return None
+    floor = now - WAKE_MAX - WAKE_GRACE
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_ino, st.st_size, st.st_mtime_ns, ceiling)
+    cached = _WAKE_CACHE.get(key)
+    if cached is not None and cached[0] <= floor:
+        at, given = cached[1]
+    else:
+        try:
+            at, given = _newest_wake(path, floor, ceiling)
+        except OSError:
+            return None
+        if len(_WAKE_CACHE) >= WAKE_CACHE_CAP:
+            _WAKE_CACHE.clear()
+        _WAKE_CACHE[key] = (floor, (at, given))
+    if at is None or given.get("stop") is True:
+        return None
+    delay = epoch(given.get("delaySeconds"))
+    if delay is None:
+        return None
+    due = at + min(max(delay, WAKE_MIN), WAKE_MAX)
+    if now >= due + WAKE_GRACE:
+        return None
+    return {"at": at, "due": due, "path": path}
 
 
 def agents_status(since_minutes=30):
@@ -676,6 +769,13 @@ def _has_stamp_files(files):
     return any(files.get(k) for k in ("activity", "helper_activity", "turn_ended"))
 
 
+def _ended_after_activity(files):
+    """The turn ended at or after the newest activity stamp, as `verdict.turn_ended_after_activity`
+    reads it: the case the wake reader serves."""
+    ended, act = (files.get("turn_ended") or {}).get("at"), (files.get("activity") or {}).get("at")
+    return ended is not None and (act is None or ended >= act)
+
+
 def _recent(files, now, horizon):
     """Whether the meter or the request was written within the horizon."""
     for name in ("meter.json", "request.json"):
@@ -728,9 +828,12 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             path = (meter.get("transcript") or {}).get("path") or request.get("transcript_path")
             at = transcript_tail(path)
             transcript = {"path": path, "at": at} if at is not None else None
-        wake_stop = None
+        wake_stop = pending = None
+        transcript_path = (meter.get("transcript") or {}).get("path") or request.get("transcript_path")
         if (files.get("activity") or {}).get("tool") == WAKE_TOOL:
-            wake_stop = wake_stopped((meter.get("transcript") or {}).get("path") or request.get("transcript_path"))
+            wake_stop = wake_stopped(transcript_path)
+        elif _ended_after_activity(files):
+            pending = wake_pending(transcript_path, now)
         night = nts.get(os.path.realpath(repo)) if repo else None
         if repo and repo not in questions:
             questions[repo] = open_questions(repo)
@@ -743,6 +846,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "profile": request.get("profile"), "model": model, "chain": chain,
             "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
             "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript, "wake_stop": wake_stop,
+            "wake_pending": pending,
             "ledger_rows": led["sessions"].get(sid, []), "ledger_path": led["path"],
             "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
             "stops": holds, "night": night,

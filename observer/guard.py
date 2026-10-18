@@ -2,7 +2,8 @@
 
 `run` is the only path to a child process, `write` and `append` the only
 paths to a file write, and `make_dir` the only path to a new folder;
-`read_tail` reads a transcript's tail under a byte cap. The tests grep the
+`read_tail` reads a transcript's tail under a byte cap, and `read_back` reads
+one backward, newest line first, under a 16 MiB ceiling. The tests grep the
 package: the child-process module, a write-mode open, `os.open` and
 `os.replace` appear in this file alone.
 
@@ -272,6 +273,40 @@ def read_tail(path, cap=TAIL_CAP):
     if start > 0 and lines:
         lines = lines[1:]
     return lines
+
+
+BACK_CEILING = 16 * 1024 * 1024
+
+
+def read_back(path, ceiling=BACK_CEILING, chunk=TAIL_CAP):
+    """A file's lines from the last to the first, read backward `chunk` bytes at a time.
+
+    A generator: the caller stops it when its own bound is met (a time, for the
+    wake reader), and it never reads more than the last `ceiling` bytes. Each
+    line is decoded as UTF-8 with replacement and has no line end; an empty
+    line is skipped, and when the ceiling cuts a line, that line is dropped.
+    The file opens at the first line asked for; an absent file raises OSError there.
+    """
+    with _open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        floor = max(0, pos - ceiling)
+        carry = []  # the pieces, newest first, of the line whose start is not yet read
+        while pos > floor:
+            step = min(chunk, pos - floor)
+            pos -= step
+            fh.seek(pos)
+            parts = fh.read(step).split(b"\n")
+            if len(parts) == 1:
+                carry.append(parts[0])
+                continue
+            for line in [parts[-1] + b"".join(reversed(carry))] + parts[-2:0:-1]:
+                if line.strip():
+                    yield line.decode("utf-8", errors="replace")
+            carry = [parts[0]]
+        first = b"".join(reversed(carry))
+        if floor == 0 and first.strip():
+            yield first.decode("utf-8", errors="replace")
 
 
 def state_root():
