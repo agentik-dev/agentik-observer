@@ -537,6 +537,44 @@ class TestWakePending(kit.FixtureCase):
         self.assertEqual(self.read(self.ended() + 10 * 60).name, "busy")
 
 
+class TestAsleepWithAHelper(kit.FixtureCase):
+    """nice-1 ruling 3: a sitting asleep on its wake while a helper stamped within the quiet window waits
+    on the helper, the wake in its why; stuck (d) still comes first. The live case, 2026-10-17 at 18:05:
+    two sleeping sittings with a helper busy read idle. On `idle`'s stamps: the wake at 11:20, the turn
+    ended 11:21, so the wake is due by 12:26."""
+
+    def put_helper(self, at):
+        with open(os.path.join(self.session_dir("idle"), "helper-activity.json"), "w", encoding="utf-8") as fh:
+            json.dump({"event": "PostToolUse", "tool": "Bash", "at": at}, fh)
+
+    def read(self, at):
+        sessions, _meta = sources.gather(self.session_root, self.relay_root, self.ps_text, at)
+        return verdict.decide(next(s for s in sessions if s["sid"] == kit.sid("idle")), at)
+
+    def test_a_helper_2_min_old_waits_on_it_with_the_wake(self):
+        self.put_helper(NOW - 120)
+        v = self.read(NOW)
+        self.assertEqual(v.name, "waiting on a helper", v)
+        self.assertEqual(v.why, "helper activity 2 min; wake due by 12:26")
+
+    def test_helper_stamps_31_min_old_read_idle(self):
+        self.put_helper(NOW - 31 * 60)
+        v = self.read(NOW)
+        self.assertEqual((v.name, v.why), ("idle", "asleep since 11:21, wake due by 12:26"))
+
+    def test_a_wake_overdue_past_the_ceiling_is_stuck_d_whatever_the_helper(self):
+        later = NOW + 30 * 60
+        self.put_helper(later - 120)
+        v = self.read(later)
+        self.assertEqual(v.name, "stuck", v)
+        self.assertTrue(v.why.startswith("(d) the wake did not come"), v.why)
+
+    def test_the_order_puts_the_helper_before_idle(self):
+        from observer import watch
+        for order in (verdict.ORDER, watch.ORDER):
+            self.assertLess(order.index("waiting on a helper"), order.index("idle"))
+
+
 class TestStarting(kit.FixtureCase):
     """nice-1 ruling 2: a state directory with no stamp yet, younger than the quiet window, reads busy
     (starting), not unknown; older, the rules read it as before (unknown when a process carries the sid,

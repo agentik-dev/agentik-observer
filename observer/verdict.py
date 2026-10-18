@@ -3,7 +3,7 @@
 `decide(session, now, config)` reads one session dict from `sources.gather` and
 returns its Verdict: the first rule that fires, in this order, wins:
 
-    gone, limited, stuck (a) to (f), waiting on you, idle, waiting on a helper,
+    gone, limited, stuck (a) to (f), waiting on you, waiting on a helper, idle,
     busy, unknown
 
 Each rule is one function, the stuck rules with their letter in the name; each
@@ -38,7 +38,7 @@ LOOP_CUT = 120
 WHY_CUT = 80
 
 # The verdicts by name, in the table's order; the report's urgency follows it.
-ORDER = ("gone", "limited", "stuck", "waiting on you", "idle", "waiting on a helper", "busy", "unknown")
+ORDER = ("gone", "limited", "stuck", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
 COLON = ("limited", "stuck", "waiting on you", "unknown")
 
 Verdict = collections.namedtuple("Verdict", "name why level evidence attributes")
@@ -430,6 +430,21 @@ def quiet_after_turn(s, now, cfg):
     return None
 
 
+def wake_due(s, now, cfg):
+    """`(asleep since, due by)` of a sitting asleep on a wake still due, else None: the newest tool an
+    armed wake, the turn ended after it, and its newest main stamp within the wake ceiling (due by that
+    stamp and the ceiling); or a wake an earlier turn armed, still pending (due by its time and delay)."""
+    pending = wake_pending(s, now)
+    if pending is not None:
+        return pending["at"], pending["due"]
+    if not asleep(s):
+        return None
+    top = newest(main_stamps(s))
+    if top is None or now - top[1] > cfg["wake_ceiling"]:
+        return None
+    return top[1], top[1] + cfg["wake_ceiling"]
+
+
 def rule_idle(s, now, cfg):
     """ScheduleWakeup, the turn ended after it, and the wake still due; or a wake an earlier turn
     armed, still pending, where the quiet turn's end would otherwise read no loop armed."""
@@ -472,6 +487,11 @@ def rule_waiting_on_helper(s, now, cfg):
                             "helper %s" % (stamp.get("tool") or stamp.get("event") or "?")))
     n = len(s.get("calls") or [])
     why = "%d open call%s" % (n, "" if n == 1 else "s") if n else "helper activity %s" % age(now, helper)
+    # A sitting asleep on its wake while a helper works waits on the helper (nice-1 ruling 3); the
+    # wake rides in the why.
+    wake = wake_due(s, now, cfg)
+    if wake is not None:
+        why = "%s; wake due by %s" % (why, hhmm(wake[1]))
     return Verdict("waiting on a helper", why, "", ev, [])
 
 
@@ -505,8 +525,8 @@ def rule_unknown(s, now, cfg):
 
 
 RULES = (rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
-         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_idle,
-         rule_waiting_on_helper, rule_busy)
+         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_waiting_on_helper,
+         rule_idle, rule_busy)
 
 
 def attributes(s, now, cfg):

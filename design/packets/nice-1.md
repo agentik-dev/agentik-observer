@@ -7,7 +7,7 @@ The owner's word, 2026-10-18 at 11:00: fix the `NICE_TO_HAVE.md` lines now. Five
 | from | `NICE_TO_HAVE.md`'s five S4 lines at ebc17c6; the owner's word, 2026-10-18 at 11:00; `design/observer-r1.md` §3.3's verdict table and its notes |
 | pin | this repo's `main` at the packet's commit, ebc17c6; a worktree and a branch of the builder's own |
 | wall | writes only in the worktree; fixtures, never the live state roots or a live transcript; no network; no relay verb that changes state; never stop or restart a session or the owner's running watch; never push, never merge |
-| may touch | under `observer/`: `verdict.py`, `sources.py`, `watch.py`, `report.py`; under `tests/`: `test_verdict.py`, `test_sources.py`, `test_watch.py`, `test_report.py`, `kit.py`, `fixtures/README.md`; `design/observer-r1.md` (§3.3's table and dated notes); `design/packets/slice-5.md` (its acceptance row); `NICE_TO_HAVE.md` (the five lines); this packet's shape; the builder's charter |
+| may touch | under `observer/`: `verdict.py`, `sources.py`, `watch.py`, `report.py`; under `tests/`: `test_verdict.py`, `test_sources.py`, `test_watch.py`, `test_report.py`, `kit.py`, `fixtures/README.md`; `design/observer-r1.md` (§3.3's table and dated notes); `design/packets/slice-5.md` (its acceptance row); `NICE_TO_HAVE.md` (the five lines); `README.md`, `design/readme/source.md` and `design/readme/rendered.sha256` (the verdict order, ruling 3); this packet's shape; the builder's charter |
 | acceptance | A1 to A7, the table under §2 |
 | budget | about 90 tool calls, `claude-opus-5-5`, 180k context; one commit per ruling |
 | verify | `make check` on the branch; the hygiene scan; the caller's review, then the merge |
