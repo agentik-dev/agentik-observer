@@ -529,6 +529,15 @@ class TestWindowMode(WindowModeBase):
         _v, moves = self.read()
         self.assertTrue(moves[0]["text"].endswith("; band good to Sun 09:00"), moves[0]["text"])
 
+    def test_a_figure_or_band_name_it_cannot_print_is_left_out(self):
+        for p7 in (10 ** 400, float("nan"), float("inf"), True, "62"):
+            self.put_none(P7=p7)
+            v, _moves = self.read()
+            self.assertIn("week resets 13:00, band best to 20:00", [e["line"] for e in v.evidence], p7)
+        self.put_none(demand={"band": "\ud800", "until": "2026-10-16T20:00:00+00:00"})
+        _v, moves = self.read()
+        self.assertTrue(moves[0]["text"].endswith("(week resets 13:00) or a model switch"))
+
     def test_none_with_no_reset_names_the_week(self):
         self.put_none(resetsAt=None, until=None, demand=None, P7=None)
         v, moves = self.read()
