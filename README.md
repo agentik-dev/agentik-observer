@@ -15,7 +15,7 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.5.0` all five work, and a band above each session's prompt shows the watch's headline.
+In version `0.5.1` all five work, and a band above each session's prompt shows the watch's headline.
 
 | verb | what it does | writes |
 |---|---|---|
@@ -33,6 +33,8 @@ Each verdict carries its evidence: the file or field, and its age.
 A sitting past 80% that still acts and a dirty tree are attributes on its line; an open question in a repo's `OPEN-QUESTIONS.md` is a move on the You line, not a verdict.
 The band is one line above every session's prompt, `Observer: 13 sessions; 4 stuck, 1 limited, 3 wait on you, 1 open question; first: alpha/62a565e4`, drawn from `headline.json`, which `watch` writes after each read and `report` on every run (`status` writes nothing).
 Past 120 s it carries its age, `Observer (2 min ago): ...`; past the file's `fresh_s` (`watch`: max(180, 3 x `--every`); `report`: 300, or the `fresh_s` on disk while that file is fresh, whoever wrote it) it reads `Observer (47 min ago): stale; is watch running?`; past 24 h, or with no file, it draws nothing; a file it cannot read draws `Observer: headline.json unreadable`.
+Each session reads its own login's reset from `band.json`. A login with no five-hour window reads against the week: its limited move says `(week resets 13:00)` and, while `demand` holds one, `band best to Sun 20:00`, and its evidence adds the seven-day figure. A null five-hour figure is never read as 0%.
+
 A session whose newest stamp is an open `AskUserQuestion` call reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; its You line says to answer it in its terminal, with no paste line.
 
 ## Does it work?
@@ -93,7 +95,7 @@ It costs no tokens and never moves `report`'s cursor.
 
 ```
 $ agentik observer doctor
-agentik-observer 0.5.0
+agentik-observer 0.5.1
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -223,7 +225,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.0`, slice 5: the band above every session's prompt reads `headline.json`, which `watch` and `report` write; slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
+Status: version `0.5.1`, each session reading its own login's reset; slice 5: the band above every session's prompt reads `headline.json`, which `watch` and `report` write; slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
 
 | surface | state |
 |---|---|
