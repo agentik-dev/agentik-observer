@@ -19,13 +19,14 @@ import re
 import shlex
 import time
 
-from observer.sources import CALL_BAND, CLAUDE_VALUED, SID, WAKE_GRACE
+from observer.sources import CALL_BAND, CLAUDE_VALUED, NO_WINDOW, SID, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
 NOTICE = ("notice", "wind-down", "reserve", "exhausted")
 NIGHT_DONE = ("queue-empty", "count-reached", "until-reached", "owner-kill")
 NIGHT_LIMIT = "usage-limit"
+METER_WHY = ("limit", "rate_limit", NIGHT_LIMIT)  # a `why` the usage meter holds; a `server_error` is not one
 WAKE_TOOL = "ScheduleWakeup"
 HELPER_TOOLS = ("Agent", "Task")
 # The call that opens the selector for the owner: waiting on you at once (slice 4 ruling 1b).
@@ -36,6 +37,7 @@ S2 = "S2"
 ASK = "/decisions:ask"
 LOOP_CUT = 120
 WHY_CUT = 80
+DAY = 24 * 3600
 
 # The verdicts by name, in the table's order; the report's urgency follows it.
 ORDER = ("gone", "limited", "stuck", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
@@ -63,14 +65,19 @@ def cut(text, n=LOOP_CUT):
     return text if len(text) <= n else text[:n - 1] + "\u2026"
 
 
-def hhmm(epoch):
+def hhmm(epoch, form="%H:%M"):
     """The local `HH:MM` of an epoch; `?` without one or for one the clock cannot place."""
     if epoch is None:
         return "?"
     try:
-        return time.strftime("%H:%M", time.localtime(epoch))
+        return time.strftime(form, time.localtime(epoch))
     except (ValueError, OverflowError, OSError):
         return "?"
+
+
+def day_hhmm(epoch):
+    """The local `Ddd HH:MM` of an epoch: English names, since nothing here sets the locale."""
+    return hhmm(epoch, "%a %H:%M")
 
 
 def age(now, epoch):
@@ -263,18 +270,52 @@ def rule_gone(s, now, cfg):
     return None
 
 
+def no_window(band):
+    """Whether the session's login has no five-hour window: its limits read against the week."""
+    return bool(band) and band.get("window") == NO_WINDOW
+
+
+def band_part(band, now):
+    """`band best to 20:00` from a `none` entry's `demand`, `Sun 20:00` past 24 h of the band's own write;
+    None with no band or one whose end has passed, as the session line reads it."""
+    demand = band.get("demand")
+    if not demand or demand["until"] <= now:
+        return None
+    until = demand["until"]
+    base = band.get("at") if band.get("at") is not None else now
+    return "band %s to %s" % (demand["band"], hhmm(until) if until - base <= DAY else day_hhmm(until))
+
+
+def week_ev(band, now):
+    """A `none` band's evidence against the week: the reset, the seven-day figure and the band."""
+    parts = []
+    if band.get("resets_at"):
+        parts.append("week resets %s" % hhmm(band["resets_at"]))
+    if band.get("p7") is not None:
+        parts.append("7d %.0f%%" % band["p7"])
+    part = band_part(band, now)
+    if part:
+        parts.append(part)
+    return [_ev(band["path"], ", ".join(parts))] if parts else []
+
+
 def rule_limited(s, now, cfg):
     limited = s.get("limited")
+    band = s.get("band")
     if limited and all(limited["at"] > at for _n, at in stamps(s)):
         error = limited.get("error") or "limit"
         ev = [_ev(_path(s, "limited.json"), "%s at %s (%s)" % (error, hhmm(limited["at"]), age(now, limited["at"])))]
-        band = s.get("band")
-        if band and band.get("resets_at"):
+        if no_window(band):
+            ev.extend(week_ev(band, now))
+        elif band and band.get("resets_at"):
             ev.append(_ev(band["path"], "resetsAt %s" % hhmm(band["resets_at"])))
         return Verdict("limited", error, S2, ev, [])
     night = _night_stopped(s)
     if night and night["reason"] == NIGHT_LIMIT:
-        return Verdict("limited", NIGHT_LIMIT, S2, [_night_ev(night, now)], [])
+        ev = [_night_ev(night, now)]
+        if no_window(band):
+            ev.extend(week_ev(band, now))
+        return Verdict("limited", NIGHT_LIMIT, S2, ev, [])
     return None
 
 
@@ -752,8 +793,18 @@ def moves(session, verdict, name=None, now=None):
             text = "%s: %s" % (name, why)
     elif v == "limited":
         band = session.get("band") or {}
-        reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
-        text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
+        if not no_window(band):
+            reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
+            text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
+        elif why not in METER_WHY:
+            text = "%s hit %s, no usage limit; %s" % (name, why, _reenter(session))
+            paste = loop_line(session)
+        else:
+            reset = "the reset (week resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else "the week's reset"
+            text = "%s hit %s; it waits on %s or a model switch" % (name, why, reset)
+            part = band_part(band, now)
+            if part:
+                text += "; " + part
     elif v == "waiting on you":
         if why.startswith(SELECTOR):
             text = "%s: %s; answer it in its terminal" % (name, why)

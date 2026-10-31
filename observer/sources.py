@@ -13,6 +13,7 @@ but unreadable or misshapen reads None and adds `{path, what}` to the session's
 import datetime
 import glob
 import json
+import math
 import os
 import re
 
@@ -427,13 +428,69 @@ def stop_files(root):
     return out
 
 
+NO_WINDOW = "none"  # band.json's `window` on a login with no five-hour window
+
+
 def band(root):
-    """`admission/band.json`'s reset time, `{path, resets_at}`; None when absent."""
+    """`admission/band.json` as `{path, value}`; None when absent or not an object."""
     path = os.path.join(root, "admission", "band.json")
     value = read_json(path)
     if not isinstance(value, dict):
         return None
-    return {"path": path, "resets_at": parse_iso(value.get("resetsAt"))}
+    return {"path": path, "value": value}
+
+
+def _figure(value):
+    """A finite number a float holds, else None: a band's figure never reaches the verdict otherwise."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _printable(text):
+    """Whether a string encodes, since a lone surrogate from JSON would stop the report's print."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _demand(entry):
+    """A `none` entry's `demand` as `{band, until}`, `until` an epoch; None without a name and a time."""
+    demand = entry.get("demand")
+    if not isinstance(demand, dict):
+        return None
+    name, until = demand.get("band"), parse_iso(demand.get("until"))
+    if not isinstance(name, str) or not name or not _printable(name) or until is None:
+        return None
+    return {"band": name, "until": until}
+
+
+def session_band(bnd, sid):
+    """The band one session reads, `{path, resets_at}`; None with no band file. `accounts[sessions[sid]]`
+    when both are there and it is an object, else the top level, as the session plugin's `session_band`
+    reads it. An entry with no reset shows none: the top level is another login's. A `none` entry also
+    carries `window`, `p7`, `at` and `demand`, and its `until` comes first as on the session line; its
+    `P`, `peak` and `room` are null and nothing here reads them."""
+    if bnd is None:
+        return None
+    value = bnd["value"]
+    of, accounts = value.get("sessions"), value.get("accounts")
+    key = of.get(sid) if isinstance(of, dict) else None
+    entry = accounts.get(key) if isinstance(accounts, dict) and isinstance(key, str) else None
+    if not isinstance(entry, dict):
+        entry = value
+    out = {"path": bnd["path"], "resets_at": parse_iso(entry.get("resetsAt"))}
+    if entry.get("window") == NO_WINDOW:
+        until = parse_iso(entry.get("until"))
+        out.update({"window": NO_WINDOW, "resets_at": until if until is not None else out["resets_at"],
+                    "p7": _figure(entry.get("P7")),
+                    "at": parse_iso(entry.get("at")), "demand": _demand(entry)})
+    return out
 
 
 # ---- the relay's root ------------------------------------------------------
@@ -938,7 +995,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
             "stops": holds, "night": night,
             "night_pid_alive": (night["pid"] in live_pids) if night and isinstance(night.get("pid"), int) else None,
-            "band": bnd, "open_questions": questions.get(repo, []) if repo else [],
+            "band": session_band(bnd, sid), "open_questions": questions.get(repo, []) if repo else [],
             "seat": next((r for r in rows if r.get("id") == sid and not r.get("parent")), None),
             "helpers": [r for r in rows if r.get("parent") == sid], "dirty": None,
         })

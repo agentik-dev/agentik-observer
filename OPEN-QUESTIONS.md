@@ -22,6 +22,10 @@ These were reversible, so the sitting that met each one decided it and logged it
 - 2026-10-18, sitting 11: `waiting on a helper` comes before `idle`, so a sleeping sitting whose helper works reads as waiting on it
 - 2026-10-18, sitting 11: a main-thread call open past the quiet window reads `stuck` (b) whatever the meter's distance, as a permission prompt must never read `busy`
 - 2026-10-18, sitting 11: a turn that ended on an earlier, still-due wake reads `idle` until that wake is due
+- 2026-10-31, sitting 13: a session whose login entry holds no `resetsAt` shows no reset rather than the top level's, which is another login's
+- 2026-10-31, sitting 13: a session `band.json` does not map reads the top level, as the session plugin's own `session_band` reads it
+- 2026-10-31, sitting 13: on a login with no five-hour window a `server_error` is no meter wait, so its move says re-enter and names no reset
+- 2026-10-31, sitting 13: a charter's own `WAITING` line that names a five-hour wait is reported as written, since the session plugin's charter check refuses that line and the observer does not rewrite what a sitting said
 
 ## Answered
 

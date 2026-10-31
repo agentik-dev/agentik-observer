@@ -24,7 +24,8 @@ file or field, and its age):
 - `gone`: the ledger ended the session, or it has no process and nothing of it
   moved within the horizon (6 h).
 - `limited: <error>`: a usage limit ended its turn and no turn has followed; it
-  waits on the reset or a model switch.
+  waits on the reset or a model switch. On a login with no five-hour window the
+  reset is the week's, shown with the band; there a `server_error` is no usage limit.
 - `stuck: <why>`: (a) a respawn that never came, (b) a tool call open past the
   quiet window, (c) past its checkpoint with no stamp, (d) a wake that did not
   come, (e) its repo's night stopped on a failure, or (f) a night running with

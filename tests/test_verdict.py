@@ -452,6 +452,130 @@ class TestStuckE(kit.FixtureCase):
         self.assertEqual(verdict.label(v), "limited: usage-limit")
 
 
+class WindowModeBase(kit.FixtureCase):
+    """agentik-hq's ask of 2026-10-30: each session its own login's reset, and a `none` login's reading."""
+    WEEK = "2026-10-22T13:00:00+00:00"
+    NONE = {"P": None, "peak": None, "room": None, "P7": 62.0, "ceiling_7d": 97, "resetsAt": WEEK, "until": WEEK,
+            "bound": "seven_day", "running": 3, "mode": "observe", "at": kit.NOW_ISO, "window": "none",
+            "demand": {"band": "best", "until": "2026-10-16T20:00:00+00:00", "next": {}}}
+
+    def put_band(self, value):
+        with open(os.path.join(self.session_root, "admission", "band.json"), "w", encoding="utf-8") as fh:
+            json.dump(value, fh)
+
+    def put_none(self, **changes):
+        entry = dict(self.NONE, **changes)
+        self.put_band(dict(entry, accounts={"k-none": entry}, sessions={kit.sid("limited"): "k-none"}))
+
+    def read(self, label="limited"):
+        session = self.gather()[0][kit.sid(label)]
+        v = verdict.decide(session, NOW)
+        return v, verdict.moves(session, v, now=NOW)
+
+
+class TestWindowMode(WindowModeBase):
+    def test_each_session_reads_its_own_logins_reset(self):
+        self.put_band({"resetsAt": "2026-10-16T13:00:00+00:00",
+                       "accounts": {"a": {"resetsAt": "2026-10-16T13:00:00+00:00"},
+                                    "b": {"resetsAt": "2026-10-16T15:30:00+00:00"}},
+                       "sessions": {kit.sid("limited"): "b"}})
+        v, moves = self.read()
+        self.assertIn("(resets 15:30)", moves[0]["text"])
+        self.assertIn("resetsAt 15:30", [e["line"] for e in v.evidence])
+
+    def test_a_sparse_entry_shows_no_reset_and_never_the_top_levels(self):
+        self.put_band({"resetsAt": "2026-10-16T13:00:00+00:00", "accounts": {"b": {"window": "five_hour"}},
+                       "sessions": {kit.sid("limited"): "b"}})
+        v, moves = self.read()
+        self.assertTrue(moves[0]["text"].endswith("hit rate_limit; it waits on the reset or a model switch"))
+        self.assertEqual(len(v.evidence), 1)
+
+    def test_a_band_file_with_neither_reads_the_top_level(self):
+        self.put_band({"resetsAt": "2026-10-16T13:00:00+00:00"})
+        _v, moves = self.read()
+        self.assertIn("(resets 13:00)", moves[0]["text"])
+
+    def test_an_unmapped_session_reads_the_top_level(self):
+        self.put_band({"resetsAt": "2026-10-16T13:00:00+00:00", "accounts": {"b": {"resetsAt": "2026-10-16T15:30:00+00:00"}},
+                       "sessions": {"another": "b"}})
+        _v, moves = self.read()
+        self.assertIn("(resets 13:00)", moves[0]["text"])
+
+    def test_none_reads_against_the_week_with_the_band(self):
+        self.put_none()
+        v, moves = self.read()
+        self.assertEqual(verdict.label(v), "limited: rate_limit")
+        self.assertTrue(moves[0]["text"].endswith(
+            "hit rate_limit; it waits on the reset (week resets 13:00) or a model switch; band best to 20:00"))
+        self.assertIn("week resets 13:00, 7d 62%, band best to 20:00", [e["line"] for e in v.evidence])
+
+    def test_none_a_null_p_is_never_zero(self):
+        self.put_none()
+        v, moves = self.read()
+        words = json.dumps([moves, v.evidence])
+        self.assertNotIn("0%", words.replace("7d 62%", ""))
+        self.assertNotIn("resetsAt", words)
+        self.assertNotIn("5h", words)
+
+    def test_a_band_past_its_end_or_null_shows_none(self):
+        for until in ("2026-10-16T11:00:00+00:00", kit.NOW_ISO, None):
+            self.put_none(demand={"band": "best", "until": until})
+            v, moves = self.read()
+            self.assertTrue(moves[0]["text"].endswith("(week resets 13:00) or a model switch"), until)
+            self.assertIn("week resets 13:00, 7d 62%", [e["line"] for e in v.evidence])
+
+    def test_a_band_past_a_day_of_its_write_names_its_day(self):
+        self.put_none(demand={"band": "good", "until": "2026-10-18T09:00:00+00:00"})
+        _v, moves = self.read()
+        self.assertTrue(moves[0]["text"].endswith("; band good to Sun 09:00"), moves[0]["text"])
+
+    def test_a_figure_or_band_name_it_cannot_print_is_left_out(self):
+        for p7 in (10 ** 400, float("nan"), float("inf"), True, "62"):
+            self.put_none(P7=p7)
+            v, _moves = self.read()
+            self.assertIn("week resets 13:00, band best to 20:00", [e["line"] for e in v.evidence], p7)
+        self.put_none(demand={"band": "\ud800", "until": "2026-10-16T20:00:00+00:00"})
+        _v, moves = self.read()
+        self.assertTrue(moves[0]["text"].endswith("(week resets 13:00) or a model switch"))
+
+    def test_none_with_no_reset_names_the_week(self):
+        self.put_none(resetsAt=None, until=None, demand=None, P7=None)
+        v, moves = self.read()
+        self.assertTrue(moves[0]["text"].endswith("hit rate_limit; it waits on the week's reset or a model switch"))
+        self.assertEqual(len(v.evidence), 1)
+
+    def test_none_a_server_error_is_no_meter_wait(self):
+        self.put_none()
+        path = os.path.join(self.session_root, "sessions", kit.sid("limited"), "limited.json")
+        with open(path, encoding="utf-8") as fh:
+            limited = json.load(fh)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(dict(limited, error="server_error"), fh)
+        v, moves = self.read()
+        self.assertEqual(verdict.label(v), "limited: server_error")
+        self.assertIn("hit server_error, no usage limit; re-enter its loop", moves[0]["text"])
+        self.assertNotIn("waits on", moves[0]["text"])
+
+
+class TestWindowModeNight(WindowModeBase):
+    RELAY = "relay-stopped"
+
+    def test_none_a_stopped_night_reads_against_the_week(self):
+        status = os.path.join(self.relay_root, "nights", "2026-10-15-9", "status.json")
+        with open(status, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(status, "w", encoding="utf-8") as fh:
+            fh.write(text.replace("stopped:lock-moved", "stopped:usage-limit").replace('"lock-moved"', '"usage-limit"'))
+        at = sources.parse_iso("2026-10-16T10:20:00+00:00")
+        os.utime(status, (at, at))
+        entry = dict(self.NONE)
+        self.put_band(dict(entry, accounts={"k-none": entry}, sessions={kit.sid("busy"): "k-none"}))
+        v, moves = self.read("busy")
+        self.assertEqual(verdict.label(v), "limited: usage-limit")
+        self.assertIn("(week resets 13:00)", moves[0]["text"])
+        self.assertIn("week resets 13:00, 7d 62%, band best to 20:00", [e["line"] for e in v.evidence])
+
+
 class TestTail(kit.FixtureCase):
     TAIL = True
 
