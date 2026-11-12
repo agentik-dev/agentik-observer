@@ -8,7 +8,7 @@ No decision is open. `agentik decisions new` adds one, each with its recommended
 
 ## Decided without asking
 
-These were reversible, so the sitting that met each one decided it and logged it in one sentence. You may reverse any of them.
+These were reversible, so the sitting that met each one decided it and logged it. You may reverse any of them.
 
 - 2026-10-16, sitting 1: the observer reads the siblings' state files rather than running their verbs, except `agentik agents status --json` as an optional provider, because the relay binary is never run and a file read costs nothing (observer-r1 §9.1).
 - 2026-10-16, sitting 1: a tool defect the observer sees goes to a findings file in its own state directory, which agentik-hq reads; the observer writes in no repo (observer-r1 §3.6, §9.3).
