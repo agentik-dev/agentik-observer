@@ -8,3 +8,5 @@ Findings that block nothing.
 - S4 A relay night `paused:usage-limit` never reads `limited`, on any login: only a stopped night does. Repro: a night status of `paused:usage-limit` beside a quiet sitting.
 - S4 On a Max login a `server_error` still reads `it waits on the reset`, which is not what holds it: left as it is, since the Max reading stays byte for byte. Repro: `limited.json` with `error` `server_error` on a band with no `window`.
 
+- S4 `make check` runs neither `scripts/plugin-version-check` nor `scripts/plugin-description-bytes`, which the guide's section 5 names for a repo with a `plugin/`; the sync of 2026-11-12 vendored both. The first reads red until the next version, since the band's test changed under `plugin/` at 0.5.1 and a test's edit moved no version. Repro: `scripts/plugin-version-check`.
+- S4 `scripts/recordlint`, vendored by the same sync, skips `HANDOFF.md` and `NICE_TO_HAVE.md`, neither holding its canonical header row, and `make doclint` does not run it. Repro: `scripts/recordlint`.
