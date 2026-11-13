@@ -52,6 +52,13 @@ const start = async ($: any, on: any, surface: string, o: Setup = {}) => {
 
 const row = async (s: { draw: () => Promise<any> }): Promise<string> => texts(await s.draw())[0]
 
+// Nothing drawn: the engine's own node alone, with no text of the band's. Its `ref` is the
+// engine's to number (the props it holds for that drawing), so no test pins it.
+const nothing = (tree: any): void => {
+  expect(tree?.type).toBe('engine')
+  expect(texts(tree)).toEqual([])
+}
+
 const aged = (fields: Record<string, unknown>) => JSON.stringify({ ...JSON.parse(HEADLINE), ...fields })
 
 for (const surface of SURFACES) {
@@ -72,12 +79,12 @@ for (const surface of SURFACES) {
   })
 
   test(`25 h old, or no file: nothing drawn (${surface})`, { timeoutMs: 1000 }, async ($: any, on: any) => {
-    expect(await (await start($, on, surface, { ageS: 25 * 3600, beneath: ENGINE })).draw()).toEqual(ENGINE)
+    nothing(await (await start($, on, surface, { ageS: 25 * 3600, beneath: ENGINE })).draw())
   })
 
   test(`no file: nothing drawn (${surface})`, { timeoutMs: 1000 }, async ($: any, on: any) => {
     const s = await start($, on, surface, { files: {}, beneath: ENGINE })
-    expect(await s.draw()).toEqual(ENGINE)
+    nothing(await s.draw())
     expect(s.reads).toEqual([FILE])
   })
 
@@ -187,6 +194,6 @@ for (const surface of SURFACES) {
     const s = await start($, on, surface, { interactive: false, beneath: ENGINE })
     await s.clock.advance(90_000)
     expect(s.reads).toEqual([])
-    expect(await s.draw()).toEqual(ENGINE)
+    nothing(await s.draw())
   })
 }
