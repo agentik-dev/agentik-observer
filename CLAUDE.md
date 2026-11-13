@@ -5,8 +5,7 @@ agentik-observer watches open Claude Code sessions and reports their progress. I
 - Authority: `DECISIONS.md` holds this repo's decisions, and its `Every session` block is below. The suite's shared conventions are agentik-commons' `GUIDE.md`.
 - Open work is in `HANDOFF.md`, findings that block nothing in `NICE_TO_HAVE.md`, and the owner's open questions in `OPEN-QUESTIONS.md`.
 - A sitting's charter is `history/sittings/<date>-<n>-observer.md`; session briefs are in `history/sessions/`.
-- **This repo may go public.** Nothing private is committed: no hostnames, IP addresses, email addresses, people's names, account details, or the names and paths of the owner's private projects. Examples use made-up names. Private context lives outside this repo, in the suite's management repo, agentik-hq. The hygiene scan runs before every push.
-- Commit by explicit path (`git add <paths>`), never `-A` or `-u`.
+- This repo is open source, so no private metadata is stored in it; private context lives in the suite's management repo, agentik-hq.
 
 <!-- BEGIN GENERATED: decisions -->
 Generated from `DECISIONS.md` by `decisions render`; edit the ledger and rerun it, never this block.
