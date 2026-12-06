@@ -276,6 +276,74 @@ def _night_ev(night, now):
 
 # ---- the rules -------------------------------------------------------------
 
+def is_headless_coordinator(s):
+    """True for a detached top-level Antigravity coordinator (`respawn` successor, `/goal`, or `/swarm`)."""
+    if not is_agy(s) or s.get("parent_cid") is not None or s.get("process") is not None:
+        return False
+    if s.get("parked_for_predecessor"):
+        return False
+    meter = s.get("meter") or {}
+    tags = meter.get("tags") or ()
+    return bool(
+        s.get("is_goal")
+        or s.get("is_swarm_coordinator")
+        or meter.get("session_mode") == "unattended"
+        or "respawn" in tags
+        or s.get("predecessor_cid")
+    )
+
+
+def _agy_has_open_attention(s):
+    """True when an unattached Antigravity session holds an active blocker within the horizon."""
+    if not is_agy(s) or s.get("parked_for_predecessor"):
+        return False
+    meter = s.get("meter") or {}
+    tx = s.get("agy_transcript") or {}
+    state = (meter.get("agent_state") or "").lower()
+    return bool(
+        tx.get("open_ask_question") is not None
+        or meter.get("tool_confirmation_pending")
+        or tx.get("pending_approval") is not None
+        or tx.get("open_command") is not None
+        or tx.get("error") is not None
+        or state == "error"
+        or (zone(s) == "RESPAWN" and meter.get("handover_state") == "requested")
+    )
+
+
+def _agy_live_worker(s):
+    """True when an unkilled `/swarm` worker is actively working or asleep on the board."""
+    if not is_agy(s) or not s.get("parent_cid") or s.get("worker_killed"):
+        return False
+    if s.get("worker_role") != "swarm_worker":
+        return False
+    meter = s.get("meter") or {}
+    tx = s.get("agy_transcript") or {}
+    state = (meter.get("agent_state") or "").lower()
+    return bool(tx.get("swarm_waiting") is not None or state in AGY_BUSY_STATES or tx.get("open_command"))
+
+
+def rule_worker_done(s, now, cfg):
+    """A killed `/swarm` worker or a completed `invoke_subagent` child is `gone` unless `--all`."""
+    if not is_agy(s):
+        return None
+    tx = s.get("agy_transcript") or {}
+    meter = s.get("meter") or {}
+    if s.get("worker_killed"):
+        ev_path = tx.get("path") or (_path(s, "meter.json") if s.get("exists") else s.get("dir") or "")
+        return Verdict("gone", "swarm worker killed", "", [_ev(ev_path, "killed on swarm board")], [])
+    if s.get("parent_cid") and s.get("worker_role") == "subagent":
+        ended_at = tx.get("turn_ended_at")
+        if (ended_at is not None
+                and tx.get("open_ask_question") is None
+                and tx.get("pending_approval") is None
+                and not meter.get("tool_confirmation_pending")
+                and tx.get("error") is None):
+            return Verdict("gone", "subagent completed", "",
+                           [_ev(tx["path"], "turn ended at %s (%s)" % (hhmm(ended_at), age(now, ended_at)))], [])
+    return None
+
+
 def rule_gone(s, now, cfg):
     every = stamps(s)
     top = newest(every)
@@ -288,7 +356,13 @@ def rule_gone(s, now, cfg):
             return Verdict("gone", "the ledger ended it at %s" % hhmm(ended), "",
                            [_ev(s.get("ledger_path"), "a row for %s ended %s (%s)"
                                 % (s["sid"], hhmm(ended), age(now, ended)))], [])
-    if process is None and (top is None or now - top[1] > cfg["quiet"]) and starting(s, now, cfg) is None:
+    keep_headless = (
+        top is not None
+        and now - top[1] <= cfg["horizon"]
+        and (is_headless_coordinator(s) or _agy_has_open_attention(s) or _agy_live_worker(s))
+    )
+    if (process is None and not keep_headless
+            and (top is None or now - top[1] > cfg["quiet"]) and starting(s, now, cfg) is None):
         # Unjoined: no process carries the sid. Within the quiet window it may be one
         # of the claudes without a sid, so the rules read it; past it, it is gone.
         if top:
@@ -672,6 +746,8 @@ def rule_waiting_on_you(s, now, cfg):
     if next_act.startswith("STOPPED"):
         return Verdict("waiting on you", cut(next_act, WHY_CUT), S2, [_ev(path, next_act)], [])
     if is_agy(s):
+        if s.get("parent_cid") is not None:
+            return None
         meter = s.get("meter") or {}
         tx = s.get("agy_transcript") or {}
         state = (meter.get("agent_state") or "").lower()
@@ -679,13 +755,22 @@ def rule_waiting_on_you(s, now, cfg):
         if turn_at is None and state == "idle":
             act = _agy_activity_at(s)
             turn_at = act[1] if act else None
-        if (turn_at is not None and now - turn_at > cfg["quiet"]
-                and tx.get("swarm_waiting") is None
-                and not (meter.get("running_subagents") or 0)
-                and not tx.get("open_subagents")):
+        busy_children = bool(
+            tx.get("swarm_waiting") is not None
+            or (meter.get("running_subagents") or 0)
+            or tx.get("open_subagents")
+            or meter.get("swarm_active")
+            or s.get("has_active_children")
+        )
+        if turn_at is not None and not busy_children:
             ev_path = tx["path"] if tx.get("at") is not None else _path(s, "meter.json")
-            return Verdict("waiting on you", "idle at prompt since %s" % hhmm(turn_at), S2,
-                           [_ev(ev_path, "idle since %s (%s)" % (hhmm(turn_at), age(now, turn_at)))], [])
+            if is_headless_coordinator(s) and (tx.get("turn_ended_at") is not None or now - turn_at > cfg["quiet"]):
+                return Verdict("waiting on you", "headless coordinator finished at %s" % hhmm(turn_at), S2,
+                               [_ev(ev_path, "finished at %s (%s), no terminal attached"
+                                    % (hhmm(turn_at), age(now, turn_at)))], [])
+            if now - turn_at > cfg["quiet"]:
+                return Verdict("waiting on you", "idle at prompt since %s" % hhmm(turn_at), S2,
+                               [_ev(ev_path, "idle since %s (%s)" % (hhmm(turn_at), age(now, turn_at)))], [])
         return None
     ended = quiet_after_turn(s, now, cfg)
     if ended is not None and not wake_pending(s, now):
@@ -797,6 +882,12 @@ def rule_waiting_on_helper(s, now, cfg):
                 ev.append(_ev(tx["path"], "invoke_subagent open since %s (%s)"
                               % (hhmm(open_sub["at"]), age(now, open_sub["at"]))))
             return Verdict("waiting on a helper", "%d running subagent%s" % (n, "" if n == 1 else "s"), "", ev, [])
+        n_children = s.get("working_children_count") or 0
+        if n_children > 0 and tx.get("swarm_waiting") is None:
+            ev_path = (s.get("swarm") or {}).get("path") or _path(s, "meter.json")
+            return Verdict("waiting on a helper", "%d working child%s"
+                           % (n_children, "" if n_children == 1 else "ren"), "",
+                           [_ev(ev_path, "%d active worker%s" % (n_children, "" if n_children == 1 else "s"))], [])
         return None
     calls, fresh_helper = helper_signs(s, now, cfg)
     if not calls and not fresh_helper:
@@ -861,9 +952,9 @@ def rule_unknown(s, now, cfg):
     return Verdict("unknown", "no rule fired", "", ev, [])
 
 
-RULES = (rule_superseded, rule_handed_over, rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
-         rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_waiting_on_helper,
-         rule_idle, rule_busy)
+RULES = (rule_superseded, rule_worker_done, rule_handed_over, rule_gone, rule_limited, rule_selector,
+         rule_stuck_a, rule_stuck_b, rule_stuck_c, rule_stuck_d, rule_stuck_e, rule_stuck_f,
+         rule_waiting_on_you, rule_waiting_on_helper, rule_idle, rule_busy)
 
 
 def attributes(s, now, cfg):
@@ -1046,13 +1137,25 @@ def _move(rank, sid, repo, text, paste=None):
     return {"rank": rank, "sid": sid, "repo": repo, "text": text, "paste": paste}
 
 
+def _lineage_tag(session):
+    lin = session.get("lineage")
+    if not lin or not lin.get("label"):
+        return ""
+    hname = lin.get("handover_name")
+    return " (%s%s)" % (lin["label"], (", " + hname) if hname else "")
+
+
 def _agy_moves(session, verdict, name):
     v, why = verdict.name, verdict.why
     resume = agy_resume_line(session)
     text, paste = None, None
     succ = handed_over(session)
+    ltag = _lineage_tag(session)
     if v == "waiting on you" and succ and why.startswith(HANDED):
         # The predecessor is spent: point the owner at the successor, never back at it.
+        hpath = (session.get("meter") or {}).get("handover_path")
+        hbase = " (%s)" % os.path.basename(hpath) if hpath and ltag == "" and False else ""
+        _ = hbase
         text = "%s %s; attach terminal to successor" % (name, why)
         paste = agy_resume_line(dict(session, sid=succ["cid"]))
     elif v == "waiting on you" and why == UNSPAWNED:
@@ -1063,16 +1166,16 @@ def _agy_moves(session, verdict, name):
         if letter == "c" and zone(session) == "RESPAWN":
             pct = (session.get("meter") or {}).get("pct_context")
             if (session.get("meter") or {}).get("handover_state") == "requested":
-                text = "%s stalled at RESPAWN (%s%%): handover requested, no successor; resume and run agentik harness respawn" % (name, pct)
+                text = "%s%s stalled at RESPAWN (%s%%): handover requested, no successor; resume and run agentik harness respawn" % (name, ltag, pct)
             else:
-                text = "%s stalled at RESPAWN (%s%%); resume and hand over via charter" % (name, pct)
+                text = "%s%s stalled at RESPAWN (%s%%); resume and hand over via charter" % (name, ltag, pct)
             paste = resume
         elif letter == "c":
-            text = "%s is past its checkpoint and quiet; resume and update its charter" % name
+            text = "%s%s is past its checkpoint and quiet; resume and update its charter" % (name, ltag)
             paste = resume
         elif letter == "b":
             detail = why[4:] if why.startswith("(b) ") else why
-            text = "%s: %s; inspect or resume in its terminal" % (name, detail)
+            text = "%s%s: %s; inspect or resume in its terminal" % (name, ltag, detail)
             paste = resume
         elif letter == "e":
             night = session.get("night") or {}
@@ -1081,19 +1184,21 @@ def _agy_moves(session, verdict, name):
                                              "; ".join(res) or "the relay's status names its door")
             paste = res[0] if res else resume
         else:
-            text = "%s: %s" % (name, why)
+            text = "%s%s: %s" % (name, ltag, why)
             paste = resume
     elif v == "limited":
         band = session.get("band") or {}
         reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
-        text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
+        text = "%s%s hit %s; it waits on the reset%s or a model switch" % (name, ltag, why, reset)
     elif v == "waiting on you":
         if why.startswith(SELECTOR):
-            text = "%s: %s; answer it in its terminal" % (name, why)
+            text = "%s%s: %s; answer it in its terminal" % (name, ltag, why)
         elif why.startswith("tool approval"):
-            text = "%s: %s; approve or deny in its terminal" % (name, why)
+            text = "%s%s: %s; approve or deny in its terminal" % (name, ltag, why)
+        elif why.startswith("headless coordinator finished"):
+            text = "%s%s: %s; attach terminal" % (name, ltag, why)
         else:
-            text = "%s: %s; resume in its terminal" % (name, why)
+            text = "%s%s: %s; resume in its terminal" % (name, ltag, why)
         paste = resume
     if text is None:
         return []

@@ -15,7 +15,7 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The design gives five verbs.
-In version `0.5.1` all five work, and a band above each session's prompt shows the watch's headline.
+In version `0.6.0` all five work, and a band above each session's prompt shows the watch's headline.
 
 | verb | what it does | writes |
 |---|---|---|
@@ -36,11 +36,11 @@ Past 120 s it carries its age, `Observer (2 min ago): ...`; past the file's `fre
 Each session reads its own login's reset from `band.json`. A login with no five-hour window reads against the week: its limited move says `(week resets 13:00)` and, while `demand` holds one, `band best to Sun 20:00`, and its evidence adds the seven-day figure. A null five-hour figure is never read as 0%.
 
 A session whose newest stamp is an open `AskUserQuestion` call (or an open Antigravity `ask_question` call) reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; a Claude Code You line says to answer it in its terminal with no paste line, while an Antigravity session waiting on you or stalled at `RESPAWN` carries a paste-ready `cd <repo> && agy -r <cid>` line. A session that respawned into a successor (`successor_cid` in `meter.json`, design/46 section 4) is not resumed: its You line reads `handed over at RESPAWN (91%) to <successor>; attach terminal to successor` over `cd <repo> && agy -r <successor_cid>`, and a handover written but never spawned (`handover_state` `written_unspawned`) names `agy -i "Read <handover_path> and continue"`. Once the successor is active the predecessor reads `gone`, superseded: a live `agy` process carries it, or, with no process in the listing, an `unattended` successor stamped more than 120 s after `handed_over_at` or an `interactive` one (the default, so the paste line never vanishes while nobody has attached) holds a second user turn. A predecessor the owner went on using (a user prompt in its transcript more than 120 s after `handed_over_at`, or a tool approval pending; a system wakeup landing on it is not use) reads by the ordinary rules, so a selector or an approval on it is not hidden behind the handover.
-Antigravity sessions read live `agy` processes from `ps`, per-session `meter.json` (`OK`, `CHECKPOINT`, `RESPAWN` context zones, `agent_state`, `tool_confirmation_pending`, `running_subagents`, `handover_state`, `successor_cid`, `handed_over_at`, and `used_5h`/`used_7d`/`reset_5h`), `agy-usage.json`, and the bounded tail of `transcript.jsonl`, feeding the same unified `headline.json` that both Claude Code's band and `agentik harness statusline` display.
+Antigravity sessions read live `agy` processes from `ps` (correlating bare TUI tabs via `meter.json` `agy_pid`, `launches/*.json` and `lsof` `cwd`), per-session `meter.json` (`OK`, `CHECKPOINT`, `RESPAWN` context zones, `agent_state`, `tool_confirmation_pending`, `running_subagents`, `handover_state`, `predecessor_cid`, `successor_cid`, `handed_over_at`, `parent_cid`, `swarm_worker_names` and `used_5h`/`used_7d`/`reset_5h`), `agy-usage.json`, `.system_generated/swarm/` (`plan.json`, `members.json`, `board.jsonl`) and the bounded tail of `transcript.jsonl`, nesting `/swarm` workers and subagents under their Coordinator, grouping multi-repo project trees (`project` key) with their Designer first, rendering a multi-bucket `USAGE / QUOTA` block (`gemini`, `claude (agy)`, `claude (code)`) in `watch` and `report`, and feeding the same unified `headline.json` that both Claude Code's band and `agentik harness statusline` display.
 
 ## Does it work?
 
-The first three slices and Antigravity session tracking do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over synthesized Claude Code and Antigravity fixtures with one session per verdict, with 376 unittest cases.
+The first three slices and Antigravity session tracking do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over synthesized Claude Code and Antigravity fixtures with one session per verdict, with 389 unittest cases.
 `report --peek` over those fixtures, abridged:
 
 ```
@@ -96,7 +96,7 @@ It costs no tokens and never moves `report`'s cursor.
 
 ```
 $ agentik observer doctor
-agentik-observer 0.5.1
+agentik-observer 0.6.0
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -159,7 +159,7 @@ The config is `${XDG_CONFIG_HOME:-~/.config}/agentik/observer/config.yaml`; this
 ## The guard
 
 The safety contract is code in `observer/guard.py`, and two tests hold it there: a grep of the package and a walk of every other module's syntax tree.
-`guard.run` is the only path to a child process: `ps`, `git` (`log`, `status` with `--no-optional-locks` and `--porcelain`, `worktree list`, `rev-parse`; no `-c`) and `agentik-agents status`, anything else refused before it starts.
+`guard.run` is the only path to a child process: `ps`, `lsof` (`-a -p <pids> -d cwd -Fn`), `git` (`log`, `status` with `--no-optional-locks` and `--porcelain`, `worktree list`, `rev-parse`; no `-c`), `agentik-agents status`, and non-blocking `agentik-harness band --refresh --json` / `agy usage --json` quota refreshes during `watch`, anything else refused before it starts.
 `guard.write` is the only path to a write: inside the observer's own state root, a symlink that leads out refused, written to a temporary file and moved into place with `os.replace`.
 `guard.read_tail` reads at most the last 64 KiB of a transcript.
 Never `claude`, never a relay binary, never `tmux`, never a signal, never a write in a repo, a worktree or another tool's state root.
@@ -188,6 +188,7 @@ Stdlib `unittest`, from `tests/`, with no network and no live state:
 | `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings`, an append that never truncates, two writers of 200 lines that lose none |
 | `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a busy session's moving stamp, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run, an out-of-range stamp, a failed first read, the five blocks on a pipe, a paste line whole where the You line is cut, a narrow width, CHANGES from this run alone, `NO_COLOR`, the default of 60, and `screen` pure |
 | `tests/test_agy.py` | Antigravity `ps` parsing, `meter.json` and `agy-usage.json`, bounded `transcript.jsonl` tail (`ask_question`, tool approval, subagents, stalled commands vs background tasks, `RESPAWN` stall, handed-over predecessors and their successors, quota limits), mixed Claude Code + Antigravity `status`, `report --peek` with `cd <repo> && agy -r <cid>` pastes, `watch --ticks 1` writing unified `headline.json`, `doctor` with `harness` present and absent, and read-only purity |
+| `tests/test_swarm_quota.py` | dotdir/temp workspace filtering, headless brain discovery, `/swarm` and subagent parent nesting, bare `agy` PID correlation (`agy_pid`, `launches/*.json`, `lsof`), `RESPAWN` lineage and headless Coordinator `YOU:` attach commands, project-tree grouping (`project`), multi-bucket `USAGE / QUOTA` (`gemini`, `claude (agy)`, `claude (code)`) and non-blocking `watch` quota refresh |
 | `tests/test_hygiene.py` | agentik-commons' own tests of the vendored `scripts/hygiene`, a byte-identical copy: the counts per group, the allowlist, binaries, the exits, the renamed names, a file that cannot be read, the private list read from outside the repo, `--commits` over a range, and no matched text or private regex ever printed |
 
 The tests copy `tests/fixtures/` to a temporary folder per test (`tests/kit.py`), make its two repos git repositories at test time, set the clock to the fixtures' NOW and fake `agentik-agents` on a PATH of their own.
@@ -230,7 +231,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.1`, watching both Claude Code and Antigravity (`agy`) sessions with unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
+Status: version `0.6.0`, watching both Claude Code and Antigravity (`agy`) sessions with headless `/swarm` hierarchy, PID-to-CID correlation, project-tree grouping, multi-bucket `USAGE / QUOTA` gauges, unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
 
 | surface | state |
 |---|---|

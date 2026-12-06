@@ -7,16 +7,16 @@ one backward, newest line first, under a 16 MiB ceiling. The tests grep the
 package: the child-process module, a write-mode open, `os.open` and
 `os.replace` appear in this file alone.
 
-`run` refuses any program but `ps`, `git` and `agentik-agents`, named bare and
-found on PATH. Of git it allows the verbs `log`, `status` (with
+`run` refuses any program but `ps`, `git`, `agentik-agents`, `lsof`,
+`agentik-harness` and `agy`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
 `--no-optional-locks` before it and `--porcelain` after it), `worktree list` and
 `rev-parse`, each with the options listed below; before the verb only `-C <dir>`,
 `--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program; and
 every git child runs with `core.fsmonitor` set false in its environment
 (`GIT_ENV`), so a watched repo's config cannot start its fsmonitor program. Of
-`agentik-agents` and `ps` it allows exactly the argv forms `sources` runs, the
-table `ALLOWED_ARGV`: an extra, missing or reordered argument is refused, and
-`MINUTES` stands for a count of minutes. A child gets no stdin and a timeout;
+the remaining programs it allows only the exact read/usage argv forms `sources`
+runs (`ALLOWED_ARGV`): an extra, missing or reordered argument is refused,
+`MINUTES` stands for a count of minutes, and `PIDS` for one or more PIDs. A child gets no stdin and a timeout;
 on the timeout `subprocess` ends that child, the one signal this package ever
 causes, and only to a child it started.
 
@@ -31,7 +31,7 @@ import tempfile
 
 from observer import roots
 
-PROGRAMS = ("ps", "git", "agentik-agents")
+PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy")
 TIMEOUT = 20
 TAIL_CAP = 65536
 
@@ -49,11 +49,15 @@ STATUS_OPTIONS = ("--porcelain", "-z", "--branch", "-b", "--untracked-files", "-
                   "--ahead-behind", "--no-ahead-behind")
 WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
 # The exact argv forms of the programs whose every run `sources` names (slice 4 ruling 5);
-# `MINUTES` stands for one argument of digits alone.
+# `MINUTES` stands for one argument of digits alone, `PIDS` for comma-separated PIDs.
 MINUTES = "<minutes>"
+PIDS = "<pids>"
 ALLOWED_ARGV = {
     "ps": [["ps", "-axo", "pid,ppid,etime,command"]],
+    "lsof": [["lsof", "-a", "-p", PIDS, "-d", "cwd", "-Fn"]],
     "agentik-agents": [["agentik-agents", "status", "--json", "--since", MINUTES]],
+    "agentik-harness": [["agentik-harness", "band", "--refresh", "--json"]],
+    "agy": [["agy", "usage", "--json"]],
 }
 # a git child's config from the environment, over every config file: no fsmonitor program, no
 # signature display (which would start the gpg program a repo's config names), and a gpg
@@ -93,12 +97,28 @@ def check(argv):
     return argv
 
 
+def _valid_pids(text):
+    """Whether `text` is one or more ASCII decimal PIDs joined by commas."""
+    if not text or not text.isascii():
+        return False
+    parts = text.split(",")
+    return all(part.isdigit() and int(part) > 0 for part in parts)
+
+
 def _fits(argv, form):
-    """Whether the argv is the form word for word, `MINUTES` one argument of digits."""
+    """Whether the argv is the form word for word, `MINUTES` digits and `PIDS` comma-separated PIDs."""
     if len(argv) != len(form):
         return False
-    return all((arg.isdigit() and arg.isascii()) if want == MINUTES else arg == want
-               for arg, want in zip(argv, form))
+    for arg, want in zip(argv, form):
+        if want == MINUTES:
+            if not (arg.isdigit() and arg.isascii()):
+                return False
+        elif want == PIDS:
+            if not _valid_pids(arg):
+                return False
+        elif arg != want:
+            return False
+    return True
 
 
 def _check_git(args):
