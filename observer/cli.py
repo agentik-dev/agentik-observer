@@ -59,7 +59,7 @@ def _hooks(parser):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog=PROG,
-        description="A lightweight watcher over open Claude Code sessions: what each did, "
+        description="A lightweight watcher over open Claude Code and Antigravity sessions: what each did, "
                     "what it waits on, and whether it is stuck. It reads; it never acts "
                     "on a watched session.")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -155,14 +155,16 @@ def _read_root(resolved, child):
 def doctor_facts():
     session = _read_root(roots.resolve_session(), "sessions")
     relay = _read_root(roots.resolve_relay(), "nights")
+    harness = _read_root(roots.resolve_harness(), "sessions")
     observer_path, observer_how = roots.resolve_observer()
     agents = shutil.which(AGENTS)
     config = config_path()
     return {
         "version": __version__,
-        "ok": session["readable"],
+        "ok": session["readable"] or harness["readable"],
         "session": session,
         "relay": relay,
+        "harness": harness,
         "observer": {"path": observer_path, "found_by": observer_how,
                      "exists": os.path.isdir(observer_path),
                      "writable": _creatable(observer_path)},
@@ -206,6 +208,7 @@ def doctor_table(facts):
         ("root", "state", "path"),
         ("session", _root_state(facts["session"], "sessions"), facts["session"]["path"]),
         ("relay", _root_state(facts["relay"], "nights"), facts["relay"]["path"]),
+        ("harness", _root_state(facts["harness"], "sessions"), facts["harness"]["path"]),
         ("observer", observer_state + _how(observer["found_by"]), observer["path"]),
         ("agents", "on PATH" if agents["on_path"] else "not on PATH: helpers as a count",
          agents["path"] or agents["name"]),
@@ -217,7 +220,10 @@ def doctor_table(facts):
     for name, state, path in rows:
         lines.append("%-*s  %-*s  %s" % (widths[0], name, widths[1], state, _tilde(path)))
     if facts["ok"]:
-        lines.append("doctor: ok, the session state root is readable")
+        if facts["session"]["readable"]:
+            lines.append("doctor: ok, the session state root is readable")
+        else:
+            lines.append("doctor: ok, the harness state root is readable")
     return "\n".join(lines)
 
 
@@ -281,15 +287,17 @@ def _ps_text(args):
 
 
 def look(args, now):
-    """One read of every source: (sessions, verdicts by sid, meta); None when the session root is unreadable."""
+    """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable."""
     session_root = roots.session_root()
-    if not _readable(session_root):
+    harness_root = roots.harness_root()
+    if not _readable(session_root) and not _readable(harness_root):
         print("observer: the session state root is not readable: %s" % session_root, file=sys.stderr)
         return None
     cfg = verdict.config()
     ps_text = _ps_text(args)
     agents = sources.agents_status(cfg["quiet"] // 60)
-    sessions, meta = sources.gather(session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents)
+    sessions, meta = sources.gather(session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents,
+                                    harness_root=harness_root, agy_data_dir=roots.agy_data_dir())
     dirty = {}
     for s in sessions:
         if s.get("repo"):
@@ -310,8 +318,12 @@ def _moves(live, verdicts, now=None):
 
 def footer(live, sessions, now, meta):
     """`status`'s last line, which `watch` prints under each table too."""
-    return "status: %d live of %d known at %s; %d claude process%s without a sid" % (
+    text = "status: %d live of %d known at %s; %d claude process%s without a sid" % (
         len(live), len(sessions), report.clock(now), meta["anonymous"], "" if meta["anonymous"] == 1 else "es")
+    agys = meta.get("anonymous_agys") or 0
+    if agys:
+        text += "; %d agy process%s without a cid" % (agys, "" if agys == 1 else "es")
+    return text
 
 
 def status(args):
@@ -331,7 +343,8 @@ def status(args):
                "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
                          for m in sorted(_moves(live, verdicts, now), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
-               "known": len(sessions), "anonymous_claudes": meta["anonymous"], "agents": meta["agents"]}
+               "known": len(sessions), "anonymous_claudes": meta["anonymous"],
+               "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     for line in report.table(shown, verdicts, now, meta["agents"]):

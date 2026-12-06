@@ -281,7 +281,8 @@ def session_json(s, v, now):
     process = s.get("process") or {}
     meter = s.get("meter") or {}
     return {
-        "sid": s["sid"], "repo": s.get("repo_name"), "repo_path": s.get("repo"), "cwd": s.get("cwd"),
+        "sid": s["sid"], "host": s.get("host", "claude"),
+        "repo": s.get("repo_name"), "repo_path": s.get("repo"), "cwd": s.get("cwd"),
         "chain": s.get("chain"), "model": s.get("model"), "zone": meter.get("zone"),
         "pct_context": meter.get("pct_context"), "pct_turns": meter.get("pct_turns"),
         "verdict": verdicts.label(v), "name": v.name, "why": v.why, "level": v.level,

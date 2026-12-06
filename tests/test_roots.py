@@ -10,9 +10,10 @@ from observer import roots
 ROOTS = (
     (roots.session_root, roots.SESSION_ENV, roots.SESSION_NAME, roots.SESSION_OLD),
     (roots.relay_root, roots.RELAY_ENV, roots.RELAY_NAME, roots.RELAY_OLD),
+    (roots.harness_root, roots.HARNESS_ENV, roots.HARNESS_NAME, None),
     (roots.observer_root, roots.OBSERVER_ENV, roots.OBSERVER_NAME, None),
 )
-OVERRIDES = (roots.SESSION_ENV, roots.RELAY_ENV, roots.OBSERVER_ENV)
+OVERRIDES = (roots.SESSION_ENV, roots.RELAY_ENV, roots.HARNESS_ENV, roots.OBSERVER_ENV)
 
 
 class TestRoots(unittest.TestCase):
@@ -77,6 +78,18 @@ class TestRoots(unittest.TestCase):
             self.assertEqual(roots.state_home(), os.path.join(self.tmp.name, ".local", "state"))
             self.assertEqual(roots.observer_root(),
                              os.path.join(self.tmp.name, ".local", "state", roots.OBSERVER_NAME))
+
+    def test_agy_data_dir_override_and_default(self):
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}, clear=False):
+            os.environ.pop(roots.AGY_DATA_ENV, None)
+            self.assertEqual(roots.agy_data_dir(),
+                             os.path.join(self.tmp.name, ".gemini", "antigravity-cli"))
+            custom = os.path.join(self.tmp.name, "custom-agy")
+            with mock.patch.dict(os.environ, {roots.AGY_DATA_ENV: custom}):
+                self.assertEqual(roots.agy_data_dir(), custom)
+            with mock.patch.dict(os.environ, {roots.AGY_DATA_ENV: ""}):
+                self.assertEqual(roots.agy_data_dir(),
+                                 os.path.join(self.tmp.name, ".gemini", "antigravity-cli"))
 
     def test_nothing_is_created(self):
         for resolver, *_ in ROOTS:

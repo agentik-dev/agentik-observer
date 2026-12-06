@@ -1,14 +1,14 @@
 # agentik-observer
 
-agentik-observer is a stdlib Python tool, `agentik-observer`, plus a Claude Code plugin, `observer@agentik`, that watches your open Claude Code sessions.
+agentik-observer is a stdlib Python tool, `agentik-observer`, plus a Claude Code plugin, `observer@agentik`, that watches your open Claude Code and Antigravity (`agy`) sessions.
 For each session it will say what it did since you last looked, what it waits on, and whether it is stuck, with your own moves first.
 It reads; it never acts on a watched session.
 
 ## Why it exists
 
-One owner runs several long Claude Code sessions at once: self-paced `/loop` sittings under agentik-session's respawn launcher, each with helpers, some driving agentik-relay nights.
+One owner runs several long Claude Code and Antigravity sessions at once: self-paced `/loop` sittings under agentik-session's respawn launcher, Antigravity CLI tabs under agentik-harness, each with helpers, some driving agentik-relay nights.
 Knowing whether each one makes progress took a model session open around the clock, waking every three hours and spending tens of thousands of tokens per check-in.
-Most of what that session measured is now on disk: agentik-session stamps every session's activity, meter, charter and respawn mark; `agentik agents status` lists every live seat and helper; the relay publishes each night's status.
+Most of what that session measured is now on disk: agentik-session stamps every Claude Code session's activity, meter, charter and respawn mark; agentik-harness writes each Antigravity session's `meter.json` and `agy-usage.json` alongside Antigravity's `transcript.jsonl`; `agentik agents status` lists every live seat and helper; the relay publishes each night's status.
 No tool joins those facts into one verdict per session.
 agentik-observer does, deterministically, with no model and no tokens.
 
@@ -35,11 +35,12 @@ The band is one line above every session's prompt, `Observer: 13 sessions; 4 stu
 Past 120 s it carries its age, `Observer (2 min ago): ...`; past the file's `fresh_s` (`watch`: max(180, 3 x `--every`); `report`: 300, or the `fresh_s` on disk while that file is fresh, whoever wrote it) it reads `Observer (47 min ago): stale; is watch running?`; past 24 h, or with no file, it draws nothing; a file it cannot read draws `Observer: headline.json unreadable`.
 Each session reads its own login's reset from `band.json`. A login with no five-hour window reads against the week: its limited move says `(week resets 13:00)` and, while `demand` holds one, `band best to Sun 20:00`, and its evidence adds the seven-day figure. A null five-hour figure is never read as 0%.
 
-A session whose newest stamp is an open `AskUserQuestion` call reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; its You line says to answer it in its terminal, with no paste line.
+A session whose newest stamp is an open `AskUserQuestion` call (or an open Antigravity `ask_question` call) reads `waiting on you: a question in the selector (N min)` at once, inside or past the quiet window; a Claude Code You line says to answer it in its terminal with no paste line, while an Antigravity session waiting on you or stalled at `RESPAWN` carries a paste-ready `cd <repo> && agy -r <cid>` line.
+Antigravity sessions read live `agy` processes from `ps`, per-session `meter.json` (`OK`, `CHECKPOINT`, `RESPAWN` context zones, `agent_state`, `tool_confirmation_pending`, `running_subagents`, and `used_5h`/`used_7d`/`reset_5h`), `agy-usage.json`, and the bounded tail of `transcript.jsonl`, feeding the same unified `headline.json` that both Claude Code's band and `agentik harness statusline` display.
 
 ## Does it work?
 
-The first three slices do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over a synthesized fixture state root with one session per verdict, with 176 unittest cases.
+The first three slices and Antigravity session tracking do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over synthesized Claude Code and Antigravity fixtures with one session per verdict, with 359 unittest cases.
 `report --peek` over those fixtures, abridged:
 
 ```
@@ -99,13 +100,14 @@ agentik-observer 0.5.1
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
+harness   readable, 4 sessions   ~/.local/state/agentik-harness
 observer  absent, creatable      ~/.local/state/agentik-observer
 agents    on PATH                ~/.local/bin/agentik-agents
 config    absent: the defaults   ~/.config/agentik/observer/config.yaml
 doctor: ok, the session state root is readable
 ```
 
-It exits 0 when the session state root is readable and 2 when it is not.
+It exits 0 when the session or harness state root is readable (reporting `harness` as an optional root alongside `relay`, without failing when absent) and 2 when neither is readable.
 
 ## Install
 
@@ -144,10 +146,11 @@ The plugin has no agents and no gating hook, so it cannot refuse, rewrite or sta
 |---|---|---|
 | session | `$AGENTIK_SESSION_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-session` | per session `sessions/<sid>/`: activity, meter, charter, respawn mark; the ledger of ended sessions |
 | relay | `$AGENTIK_RELAY_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-relay` | `nights/<night>/status.json` |
+| harness | `$AGENTIK_HARNESS_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-harness` | optional: Antigravity per-session `sessions/<cid>/meter.json` (`OK`, `CHECKPOINT`, `RESPAWN`) and `agy-usage.json` |
 | observer | `$AGENTIK_OBSERVER_STATE`, else `${XDG_STATE_HOME:-~/.local/state}/agentik-observer` | its own: the cursor `last-look.json`, the record `record.jsonl` and the band's `headline.json` |
 
 The session and relay roots fall back to their folder's name before the agentik rename while only that folder exists.
-Beside the roots it reads the live `ps` listing, each watched repo's charter and `OPEN-QUESTIONS.md`, three git reads (`log` since the cursor on `HEAD`, `status --porcelain`, `worktree list`), a transcript's last 64 KiB for a session with no stamp, and `agentik-agents status --json` when it is on PATH.
+Beside the roots it reads the live `ps` listing (for `claude` and `agy` processes), each watched repo's charter and `OPEN-QUESTIONS.md`, three git reads (`log` since the cursor on `HEAD`, `status --porcelain`, `worktree list`), a transcript's last 64 KiB for a Claude Code session with no stamp or an Antigravity session under `${AGY_DATA_DIR:-~/.gemini/antigravity-cli}/brain/<cid>/.system_generated/logs/transcript.jsonl`, and `agentik-agents status --json` when it is on PATH.
 
 The record, `record.jsonl`, is append-only and kept for agentik-hq: `report` adds one session line per live session (`{"ts", "kind": "session", "session": {"sid", "chain", "repo"}, "verdict", "why", "level", "evidence": [{"path", "line"}]}`) and one tool line per sighting of a tool misbehaving (`{"ts", "kind": "tool", "tool", "what", "evidence"}`); `status` never writes.
 The band's file, `headline.json`, holds six keys, `{"v": 1, "at", "fresh_s", "writer", "line", "waits"}`, and is replaced whole through the guard's write; a failed read writes nothing.
@@ -184,6 +187,7 @@ Stdlib `unittest`, from `tests/`, with no network and no live state:
 | `tests/test_cursor.py` | the first look, the next look's commits and Done-ness, `--since` |
 | `tests/test_record.py` | a session line's keys, a tool line's keys, `status` writes nothing, `findings`, an append that never truncates, two writers of 200 lines that lose none |
 | `tests/test_watch.py` | the ticks and the clock, the baseline, a quiet second read, a verdict's change, a busy session's moving stamp, a session gone, a new sighting, Ctrl-C, a TTY cleared and a pipe not, a failed read mid-run, an out-of-range stamp, a failed first read, the five blocks on a pipe, a paste line whole where the You line is cut, a narrow width, CHANGES from this run alone, `NO_COLOR`, the default of 60, and `screen` pure |
+| `tests/test_agy.py` | Antigravity `ps` parsing, `meter.json` and `agy-usage.json`, bounded `transcript.jsonl` tail (`ask_question`, tool approval, subagents, stalled commands vs background tasks, `RESPAWN` stall, quota limits), mixed Claude Code + Antigravity `status`, `report --peek` with `cd <repo> && agy -r <cid>` pastes, `watch --ticks 1` writing unified `headline.json`, `doctor` with `harness` present and absent, and read-only purity |
 | `tests/test_hygiene.py` | agentik-commons' own tests of the vendored `scripts/hygiene`, a byte-identical copy: the counts per group, the allowlist, binaries, the exits, the renamed names, a file that cannot be read, the private list read from outside the repo, `--commits` over a range, and no matched text or private regex ever printed |
 
 The tests copy `tests/fixtures/` to a temporary folder per test (`tests/kit.py`), make its two repos git repositories at test time, set the clock to the fixtures' NOW and fake `agentik-agents` on a PATH of their own.
@@ -226,7 +230,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.1`, each session reading its own login's reset; slice 5: the band above every session's prompt reads `headline.json`, which `watch` and `report` write; slice 4: `status`, `report`, `findings` and `watch` work over the fixtures, the record is append-only, `watch` draws the live screen and each move carries its paste line, and slice 4 swept the nice-to-have findings.
+Status: version `0.5.1`, watching both Claude Code and Antigravity (`agy`) sessions with unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
 
 | surface | state |
 |---|---|

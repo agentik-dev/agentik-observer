@@ -12,7 +12,7 @@ from unittest import mock
 from observer import __version__, cli
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOCTOR_KEYS = {"version", "ok", "session", "relay", "observer", "agents", "config"}
+DOCTOR_KEYS = {"version", "ok", "session", "relay", "harness", "observer", "agents", "config"}
 
 
 def call(*argv):
@@ -74,10 +74,12 @@ class TestDoctor(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.session = os.path.join(self.tmp.name, "session")
         self.relay = os.path.join(self.tmp.name, "relay")
+        self.harness = os.path.join(self.tmp.name, "harness")
         self.observer = os.path.join(self.tmp.name, "observer")
         env = mock.patch.dict(os.environ, {
             "AGENTIK_SESSION_STATE": self.session,
             "AGENTIK_RELAY_STATE": self.relay,
+            "AGENTIK_HARNESS_STATE": self.harness,
             "AGENTIK_OBSERVER_STATE": self.observer,
             "XDG_CONFIG_HOME": os.path.join(self.tmp.name, "config"),
             "HOME": self.tmp.name,
@@ -113,6 +115,8 @@ class TestDoctor(unittest.TestCase):
         self.assertTrue(facts["ok"])
         self.assertEqual(facts["session"]["sessions"], 1)
         self.assertEqual(facts["relay"]["nights"], 1)
+        self.assertFalse(facts["harness"]["exists"])
+        self.assertEqual(facts["harness"]["sessions"], 0)
         self.assertEqual(facts["session"]["path"], self.session)
         self.assertNotIn("~", out)
         self.assertIn("on_path", facts["agents"])
@@ -123,6 +127,20 @@ class TestDoctor(unittest.TestCase):
         code, out, _err = call("doctor", "--json")
         self.assertEqual(code, 2)
         self.assertFalse(json.loads(out)["ok"])
+
+    def test_doctor_harness_present_and_optional(self):
+        os.makedirs(os.path.join(self.harness, "sessions", "11111111-2222-4333-8444-555555555555"))
+        code, out, err = call("doctor")
+        self.assertEqual(code, 0, err)
+        self.assertIn("harness", out)
+        self.assertIn("readable, 1 sessions", out)
+        self.assertIn("doctor: ok", out)
+        code, out, _err = call("doctor", "--json")
+        self.assertEqual(code, 0)
+        facts = json.loads(out)
+        self.assertTrue(facts["ok"])
+        self.assertTrue(facts["harness"]["readable"])
+        self.assertEqual(facts["harness"]["sessions"], 1)
 
     def test_doctor_writes_nothing(self):
         self.fixture()

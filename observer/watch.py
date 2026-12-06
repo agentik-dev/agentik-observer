@@ -277,7 +277,8 @@ def tick(args, now, previous, run=None):
     """
     run = run if run is not None else {"reads": 1, "every": getattr(args, "every", 60), "earlier": []}
     root = roots.session_root()
-    if not cli._readable(root):
+    harness_root = roots.harness_root()
+    if not cli._readable(root) and not cli._readable(harness_root):
         raise ReadFailed("the session state root is not readable: %s" % root)
     seen = cli.look(args, now)
     if seen is None:
