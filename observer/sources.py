@@ -41,6 +41,7 @@ AGY_WAITING_STATUSES = ("WAITING", "WAITING_FOR_USER", "WAITING_APPROVAL", "PEND
 AGY_APPROVAL_STATUSES = ("WAITING_FOR_USER", "WAITING_APPROVAL", "PENDING_APPROVAL")
 AGY_RATE_LIMIT_RE = re.compile(r"rate[_\s-]?limit|quota|429|resource[_\s-]?exhausted|usage[_\s-]?limit",
                                re.IGNORECASE)
+AGY_CLAUDE_BUCKET_RE = re.compile(r"claude|opus|sonnet|haiku|gpt|3p|\bo[134](?:-|\b)", re.IGNORECASE)
 SID = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 GLOB_WORD = re.compile(r"\S*\*\S*")
 
@@ -922,8 +923,32 @@ def agy_session_ids(harness_root):
         return []
 
 
+def agy_bucket_for_model(model):
+    """Which Antigravity quota bucket a model draws from: `claude` (`3p-*`) or `gemini` (`gemini-*`)."""
+    if isinstance(model, str) and AGY_CLAUDE_BUCKET_RE.search(model):
+        return "claude"
+    return "gemini"
+
+
+def _parse_agy_usage_bucket(by_id, id_5h, id_7d):
+    g5, gw = by_id.get(id_5h), by_id.get(id_7d)
+    if not g5 and not gw:
+        return None
+    rem_5h = _figure(g5.get("remaining_fraction")) if g5 else None
+    rem_7d = _figure(gw.get("remaining_fraction")) if gw else None
+    used_5h = round(max(0.0, min(1.0, 1.0 - rem_5h)), 4) if rem_5h is not None else None
+    used_7d = round(max(0.0, min(1.0, 1.0 - rem_7d)), 4) if rem_7d is not None else None
+    reset_5h = parse_iso(g5.get("reset_time")) if g5 else None
+    reset_7d = parse_iso(gw.get("reset_time")) if gw else None
+    if reset_5h is not None and reset_5h <= 0:
+        reset_5h = None
+    if reset_7d is not None and reset_7d <= 0:
+        reset_7d = None
+    return {"used_5h": used_5h, "used_7d": used_7d, "reset_5h": reset_5h, "reset_7d": reset_7d}
+
+
 def agy_usage(harness_root):
-    """`<harness_root>/agy-usage.json`, normalized; None when absent or not an object."""
+    """`<harness_root>/agy-usage.json`, normalized per bucket (`gemini`, `claude`); None when absent."""
     if not harness_root:
         return None
     path = os.path.join(harness_root, "agy-usage.json")
@@ -942,22 +967,19 @@ def agy_usage(harness_root):
         for b in g.get("buckets") or []:
             if isinstance(b, dict) and b.get("id"):
                 by_id[str(b["id"])] = b
-    g5, gw = by_id.get("gemini-5h"), by_id.get("gemini-weekly")
-    if not g5 and not gw:
+    buckets = {}
+    gem = _parse_agy_usage_bucket(by_id, "gemini-5h", "gemini-weekly")
+    if gem is not None:
+        buckets["gemini"] = gem
+    cl = _parse_agy_usage_bucket(by_id, "3p-5h", "3p-weekly")
+    if cl is not None:
+        buckets["claude"] = cl
+    if not buckets:
         return None
-    rem_5h = _figure(g5.get("remaining_fraction")) if g5 else None
-    rem_7d = _figure(gw.get("remaining_fraction")) if gw else None
-    used_5h = round(max(0.0, min(1.0, 1.0 - rem_5h)), 4) if rem_5h is not None else None
-    used_7d = round(max(0.0, min(1.0, 1.0 - rem_7d)), 4) if rem_7d is not None else None
-    reset_5h = parse_iso(g5.get("reset_time")) if g5 else None
-    reset_7d = parse_iso(gw.get("reset_time")) if gw else None
-    if reset_5h is not None and reset_5h <= 0:
-        reset_5h = None
-    if reset_7d is not None and reset_7d <= 0:
-        reset_7d = None
-    return {"path": path, "mtime": _mtime(path),
-            "used_5h": used_5h, "used_7d": used_7d,
-            "reset_5h": reset_5h, "reset_7d": reset_7d}
+    default = buckets.get("gemini") or buckets.get("claude")
+    return {"path": path, "mtime": _mtime(path), "buckets": buckets,
+            "used_5h": default["used_5h"], "used_7d": default["used_7d"],
+            "reset_5h": default["reset_5h"], "reset_7d": default["reset_7d"]}
 
 
 def _agy_mark(mark, ratio):
@@ -1032,6 +1054,7 @@ def agy_session_dir(harness_root, cid):
             "mark": mark,
             "zone": mark,
             "band": raw.get("band") if isinstance(raw.get("band"), str) else None,
+            "quota_bucket": raw.get("quota_bucket") if raw.get("quota_bucket") in ("claude", "gemini") else None,
             "used_5h": _figure(raw.get("used_5h")),
             "used_7d": _figure(raw.get("used_7d")),
             "reset_5h_at": reset_5h,
@@ -1237,18 +1260,27 @@ def _recent(files, now, horizon):
     return False
 
 
-def _agy_band(meter, usage, files):
-    """Merge per-session `meter.json` quota fields with `<harness_root>/agy-usage.json`."""
-    used_5h = meter.get("used_5h") if meter.get("used_5h") is not None else (usage or {}).get("used_5h")
-    used_7d = meter.get("used_7d") if meter.get("used_7d") is not None else (usage or {}).get("used_7d")
-    reset_5h = meter.get("reset_5h_at") if meter.get("reset_5h_at") is not None else (usage or {}).get("reset_5h")
-    reset_7d = (usage or {}).get("reset_7d")
+def _agy_band(meter, usage, files, model=None):
+    """Merge per-session `meter.json` quota fields with the model's bucket in `<harness_root>/agy-usage.json`."""
+    bucket_name = meter.get("quota_bucket") or agy_bucket_for_model(model)
+    u = None
+    if usage:
+        buckets = usage.get("buckets")
+        if isinstance(buckets, dict):
+            u = buckets.get(bucket_name)
+        else:
+            u = usage
+    used_5h = meter.get("used_5h") if meter.get("used_5h") is not None else (u or {}).get("used_5h")
+    used_7d = meter.get("used_7d") if meter.get("used_7d") is not None else (u or {}).get("used_7d")
+    reset_5h = meter.get("reset_5h_at") if meter.get("reset_5h_at") is not None else (u or {}).get("reset_5h")
+    reset_7d = (u or {}).get("reset_7d")
     band_name = meter.get("band")
     if all(v is None for v in (used_5h, used_7d, reset_5h, reset_7d, band_name)):
         return None
     meter_path = os.path.join(files["dir"], "meter.json") if files.get("meter") and files.get("dir") else None
-    path = (usage or {}).get("path") or meter_path
-    return {"path": path, "resets_at": reset_5h if reset_5h is not None else reset_7d,
+    path = (usage or {}).get("path") if u else (meter_path or (usage or {}).get("path"))
+    return {"path": path, "bucket": bucket_name,
+            "resets_at": reset_5h if reset_5h is not None else reset_7d,
             "reset_5h": reset_5h, "reset_7d": reset_7d,
             "used_5h": used_5h, "used_7d": used_7d, "band": band_name}
 
@@ -1303,7 +1335,7 @@ def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, que
             "ledger_rows": [], "ledger_path": None, "chain_lines": [],
             "stops": [], "night": night,
             "night_pid_alive": (night["pid"] in live_pids) if night and isinstance(night.get("pid"), int) else None,
-            "band": _agy_band(meter, usage, files),
+            "band": _agy_band(meter, usage, files, model=model),
             "open_questions": questions.get(repo, []) if repo else [],
             "seat": None, "helpers": [], "dirty": None,
         })

@@ -63,18 +63,25 @@ class AgyFixtureMixin:
             json.dump(doc, fh, indent=2)
         return path
 
-    def write_usage(self, rem_5h=0.75, rem_7d=0.90, reset_5h_offset=3600, reset_7d_offset=86400):
+    def write_usage(self, rem_5h=0.75, rem_7d=0.90, reset_5h_offset=3600, reset_7d_offset=86400,
+                    rem_3p_5h=None, rem_3p_7d=None, reset_3p_5h_offset=2700, reset_3p_7d_offset=86400):
+        buckets = [
+            {"id": "gemini-5h", "remaining_fraction": rem_5h,
+             "reset_time": _iso_offset(reset_5h_offset)},
+            {"id": "gemini-weekly", "remaining_fraction": rem_7d,
+             "reset_time": _iso_offset(reset_7d_offset)},
+        ]
+        if rem_3p_5h is not None or rem_3p_7d is not None:
+            buckets.append({"id": "3p-5h", "remaining_fraction": 1.0 if rem_3p_5h is None else rem_3p_5h,
+                            "reset_time": _iso_offset(reset_3p_5h_offset)})
+            buckets.append({"id": "3p-weekly", "remaining_fraction": 1.0 if rem_3p_7d is None else rem_3p_7d,
+                            "reset_time": _iso_offset(reset_3p_7d_offset)})
         doc = {
             "command": {
                 "data": {
                     "groups": [{
                         "name": "Antigravity",
-                        "buckets": [
-                            {"id": "gemini-5h", "remaining_fraction": rem_5h,
-                             "reset_time": _iso_offset(reset_5h_offset)},
-                            {"id": "gemini-weekly", "remaining_fraction": rem_7d,
-                             "reset_time": _iso_offset(reset_7d_offset)},
-                        ],
+                        "buckets": buckets,
                     }]
                 }
             }
@@ -330,6 +337,42 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
         _s, v3 = self.decide_agy(CID_LIMITED)
         self.assertEqual(v3.name, "limited")
         self.assertEqual(v3.why, "rate_limit")
+
+    def test_claude_and_gpt_on_agy_use_3p_quota_bucket(self):
+        for model in ("Claude Opus 5.5 (Medium)", "claude-sonnet-5-5-high", "haiku", "gpt-5", "o3-mini", "3p"):
+            self.assertEqual(sources.agy_bucket_for_model(model), "claude", model)
+        for model in ("Gemini 4 Carbon (High)", "gemini-4-neon-high", "auto", None):
+            self.assertEqual(sources.agy_bucket_for_model(model), "gemini", model)
+
+        # Gemini exhausted, 3p healthy: Claude-on-agy (from meter model) is NOT limited; Gemini IS limited
+        self.write_usage(rem_5h=0.0, rem_7d=0.40, reset_5h_offset=1800,
+                         rem_3p_5h=0.96, rem_3p_7d=0.98, reset_3p_5h_offset=2700)
+        self.write_meter(CID_BUSY, model="Claude Opus 5.5 (Medium)", agent_state="working",
+                         used_5h=None, used_7d=None, reset_5h=None, updated_at_epoch=NOW - 60)
+        self.write_meter(CID_LIMITED, model="Gemini 4 Carbon (High)", agent_state="working",
+                         used_5h=None, used_7d=None, reset_5h=None, updated_at_epoch=NOW - 60)
+        sessions, _ = self.gather_agy()
+        self.assertEqual(sessions[CID_BUSY]["band"]["bucket"], "claude")
+        self.assertAlmostEqual(sessions[CID_BUSY]["band"]["used_5h"], 0.04)
+        self.assertAlmostEqual(sessions[CID_BUSY]["band"]["used_7d"], 0.02)
+        self.assertEqual(verdict.decide(sessions[CID_BUSY], NOW).name, "busy")
+        self.assertEqual(sessions[CID_LIMITED]["band"]["bucket"], "gemini")
+        self.assertEqual(verdict.decide(sessions[CID_LIMITED], NOW).name, "limited")
+
+        # 3p exhausted, Gemini healthy: Claude-on-agy (via ps --model with meter model=auto) IS limited; Gemini is busy
+        self.write_usage(rem_5h=0.85, rem_7d=0.90, reset_5h_offset=3600,
+                         rem_3p_5h=0.0, rem_3p_7d=0.80, reset_3p_5h_offset=2700)
+        self.write_meter(CID_BUSY, model="auto", agent_state="idle",
+                         used_5h=None, used_7d=None, reset_5h=None, updated_at_epoch=NOW - 60)
+        self.write_meter(CID_LIMITED, model="Gemini 4 Carbon (High)", agent_state="working",
+                         used_5h=None, used_7d=None, reset_5h=None, updated_at_epoch=NOW - 60)
+        sessions2, _ = self.gather_agy([" 8120 1 10:00 agy -r %s --model claude-sonnet-5-5" % CID_BUSY])
+        v_cl = verdict.decide(sessions2[CID_BUSY], NOW)
+        self.assertEqual(sessions2[CID_BUSY]["band"]["bucket"], "claude")
+        self.assertEqual(v_cl.name, "limited")
+        moves = verdict.moves(sessions2[CID_BUSY], v_cl, now=NOW)
+        self.assertIn("resets 12:45", moves[0]["text"])
+        self.assertEqual(verdict.decide(sessions2[CID_LIMITED], NOW).name, "busy")
 
     def test_unjoined_stale_agy_session_is_gone(self):
         self.write_meter(CID_GONE, agent_state="idle", updated_at_epoch=NOW - 3600)

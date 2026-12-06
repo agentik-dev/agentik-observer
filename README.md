@@ -40,7 +40,7 @@ Antigravity sessions read live `agy` processes from `ps`, per-session `meter.jso
 
 ## Does it work?
 
-The first three slices and Antigravity session tracking do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over synthesized Claude Code and Antigravity fixtures with one session per verdict, with 358 unittest cases.
+The first three slices and Antigravity session tracking do: the sources, the verdicts, `status`, `report`, the cursor, the record, `findings` and `watch`, over synthesized Claude Code and Antigravity fixtures with one session per verdict, with 359 unittest cases.
 `report --peek` over those fixtures, abridged:
 
 ```
