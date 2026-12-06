@@ -304,6 +304,65 @@ def rule_gone(s, now, cfg):
     return None
 
 
+# An Antigravity session that respawned into a fresh conversation (design/46 section 4): its
+# meter.json names the `successor_cid`; the predecessor's own state is no longer the owner's to resume.
+HANDED = "handed over"
+UNSPAWNED = "handover written, no successor spawned"
+
+
+def handed_over(s):
+    """The successor dict (`sources._link_successors`) of an Antigravity session whose meter names a
+    `successor_cid`; None otherwise."""
+    return (s.get("successor") or None) if is_agy(s) else None
+
+
+def _handed_phrase(s, succ):
+    """`handed over at RESPAWN (91%) to a1b2c3d4`: the zone and the context share when the meter has them."""
+    meter = s.get("meter") or {}
+    pct = meter.get("pct_context")
+    mark = zone(s)
+    where = ""
+    if mark and mark != "OK":
+        where = " at %s" % mark
+    if pct is not None:
+        where += " (%.0f%%)" % pct if where else " (%.0f%% context)" % pct
+    return "%s%s to %s" % (HANDED, where, succ["cid"][:8])
+
+
+def rule_superseded(s, now, cfg):
+    """A predecessor whose successor is active (a live process carries it, or it has stamps of its own
+    past the handover) is gone: the successor is the session now (design/46 section 4.2 row 4)."""
+    succ = handed_over(s)
+    if not succ or not succ["active"]:
+        return None
+    how = "a live agy process carries it" if succ["attached"] else "its own stamp at %s" % hhmm(succ["at"])
+    return Verdict("gone", "superseded by %s" % succ["cid"][:8], "",
+                   [_ev(_path(s, "meter.json"), "successor_cid %s, %s" % (succ["cid"], how))], [])
+
+
+def rule_handed_over(s, now, cfg):
+    """A predecessor whose successor is not yet attached waits on you to attach it. It reads so past the
+    quiet window and with no process of its own, where `rule_gone` would drop it, so the owner still
+    finds the successor; the horizon bounds it. A handover written but never spawned reads the same, with
+    the launch line for the written file."""
+    if not is_agy(s):
+        return None
+    meter = s.get("meter") or {}
+    state = meter.get("handover_state")
+    succ = handed_over(s)
+    if succ is not None:
+        why, what = _handed_phrase(s, succ), "successor_cid %s, not attached" % succ["cid"]
+    elif state == "written_unspawned" and meter.get("handover_path"):
+        why, what = UNSPAWNED, "handover_state written_unspawned, handover %s" % meter["handover_path"]
+    else:
+        return None
+    act = _agy_activity_at(s)
+    basis = [t for t in (meter.get("handed_over_at"), act[1] if act else None) if t is not None]
+    if basis and now - max(basis) > cfg["horizon"]:
+        return None
+    return Verdict("waiting on you", why, S2, [_ev(_path(s, "meter.json"), what)], [])
+
+
 def no_window(band):
     """Whether the session's login has no five-hour window: its limits read against the week."""
     return bool(band) and band.get("window") == NO_WINDOW
@@ -783,7 +842,7 @@ def rule_unknown(s, now, cfg):
     return Verdict("unknown", "no rule fired", "", ev, [])
 
 
-RULES = (rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
+RULES = (rule_superseded, rule_handed_over, rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c,
          rule_stuck_d, rule_stuck_e, rule_stuck_f, rule_waiting_on_you, rule_waiting_on_helper,
          rule_idle, rule_busy)
 
@@ -953,6 +1012,17 @@ def agy_resume_line(session):
     return "agy -r %s" % shlex.quote(cid)
 
 
+def unspawned_line(session):
+    """`cd <repo> && agy -i "Read <handover> and continue"` for a handover written but never spawned; None
+    without the written file."""
+    path = (session.get("meter") or {}).get("handover_path")
+    if not path:
+        return None
+    prompt = shlex.quote("Read %s and continue" % path)
+    repo = repo_path(session)
+    return "cd %s && agy -i %s" % (shlex.quote(repo), prompt) if repo else "agy -i %s" % prompt
+
+
 def _move(rank, sid, repo, text, paste=None):
     return {"rank": rank, "sid": sid, "repo": repo, "text": text, "paste": paste}
 
@@ -961,11 +1031,22 @@ def _agy_moves(session, verdict, name):
     v, why = verdict.name, verdict.why
     resume = agy_resume_line(session)
     text, paste = None, None
-    if v == "stuck":
+    succ = handed_over(session)
+    if v == "waiting on you" and succ and why.startswith(HANDED):
+        # The predecessor is spent: point the owner at the successor, never back at it.
+        text = "%s %s; attach terminal to successor" % (name, why)
+        paste = agy_resume_line(dict(session, sid=succ["cid"]))
+    elif v == "waiting on you" and why == UNSPAWNED:
+        text = "%s: %s; launch it from the written file" % (name, why)
+        paste = unspawned_line(session)
+    elif v == "stuck":
         letter = why[1] if why.startswith("(") else ""
         if letter == "c" and zone(session) == "RESPAWN":
             pct = (session.get("meter") or {}).get("pct_context")
-            text = "%s stalled at RESPAWN (%s%%); resume and hand over via charter" % (name, pct)
+            if (session.get("meter") or {}).get("handover_state") == "requested":
+                text = "%s stalled at RESPAWN (%s%%): handover requested, no successor; resume and run agentik harness respawn" % (name, pct)
+            else:
+                text = "%s stalled at RESPAWN (%s%%); resume and hand over via charter" % (name, pct)
             paste = resume
         elif letter == "c":
             text = "%s is past its checkpoint and quiet; resume and update its charter" % name

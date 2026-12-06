@@ -7,5 +7,7 @@
 
 4. The window mode (agentik-hq's ask of 2026-10-30, its design/02 §5 and §8 item 7): done, merged 2026-10-31 (789380e), version 0.5.1: each session reads its own login's reset, and a login with no five-hour window reads against the week. A single Max login reads byte for byte as before. Live: 0.5.1 installed and the owner's watch restarted, both on 2026-10-31 at 09:20.
 
+5. The successor paste line (`ob2-successor-paste`, agentik-hq's design/46 §4.2 row 4): done on branch `ob2-successor-paste`, awaiting the owner's merge. `sources.py` reads `handover_state`, `successor_cid`, `predecessor_cid`, `handover_path`, `handed_over_at` and `handover_requested_at` from an Antigravity `meter.json` and links each session to its successor; `verdict.py` reads a handed-over predecessor as `waiting on you` with the You line `handed over at RESPAWN (91%) to <successor>; attach terminal to successor` over `cd <repo> && agy -r <successor_cid>`, a `written_unspawned` handover as `agy -i "Read <handover_path> and continue"`, a `requested` latch without a successor as stalled at RESPAWN, and a predecessor whose successor is active (a live `agy` process, or its own stamp 120 s past `handed_over_at`) as `gone`, superseded. Tests: `tests/test_agy.py`, 370 unittest cases in all.
+
 ## After the takeover
 `NICE_TO_HAVE.md`, by level, on the owner's word. The takeover day's five lines landed as packet nice-1 (merged 2026-10-18, b81f39a); the owner's running `watch` has read them since the reinstall and restart of 2026-10-31. No decision is open in `OPEN-QUESTIONS.md`.

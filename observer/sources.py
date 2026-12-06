@@ -993,6 +993,20 @@ def _agy_mark(mark, ratio):
     return "OK"
 
 
+def _cid(value, own):
+    """A conversation id of the sid shape other than the session's own; None otherwise."""
+    if isinstance(value, str) and SID.match(value) and value != own:
+        return value
+    return None
+
+
+def _abs_path(value):
+    """An absolute path string that prints; None otherwise."""
+    if isinstance(value, str) and value.startswith("/") and _printable(value):
+        return value
+    return None
+
+
 def agy_session_dir(harness_root, cid):
     """One Antigravity session's harness state directory (`meter.json`), read-only."""
     path = os.path.join(harness_root, "sessions", cid) if harness_root else ""
@@ -1039,6 +1053,12 @@ def agy_session_dir(harness_root, cid):
                 cwd = val
                 break
         out["meter"] = {
+            "handover_state": raw.get("handover_state") if isinstance(raw.get("handover_state"), str) else None,
+            "successor_cid": _cid(raw.get("successor_cid"), cid),
+            "predecessor_cid": _cid(raw.get("predecessor_cid"), cid),
+            "handover_path": _abs_path(raw.get("handover_path")),
+            "handed_over_at": epoch(raw.get("handed_over_at")),
+            "handover_requested_at": epoch(raw.get("handover_requested_at")),
             "conversation_id": raw.get("conversation_id") or cid,
             "workspace": raw.get("workspace") if isinstance(raw.get("workspace"), str) else None,
             "repo": raw.get("repo") if isinstance(raw.get("repo"), str) else None,
@@ -1285,6 +1305,43 @@ def _agy_band(meter, usage, files, model=None):
             "used_5h": used_5h, "used_7d": used_7d, "band": band_name}
 
 
+# A successor's own stamp counts as use only this long after the handover: its orient-and-park turn
+# writes the first stamps (design/46 section 4, ~15 s), so only later activity is the owner's.
+SUCCESSOR_SETTLE = 120
+
+
+def _newest_at(session):
+    """The newest meter or transcript stamp of a joined session dict; None without one."""
+    if not session:
+        return None
+    times = [t for t in ((session.get("meter") or {}).get("ts_at"),
+                         (session.get("agy_transcript") or {}).get("at")) if t is not None]
+    return max(times) if times else None
+
+
+def _link_successors(out, agys):
+    """Set each session's `successor`: None without a `successor_cid`, else `{cid, exists, attached, active, at}`.
+
+    `attached` is a live `agy` process carrying the successor's cid. `active` is attached, or a stamp of
+    the successor's own later than the handover by SUCCESSOR_SETTLE: the owner has taken it over, and the
+    predecessor is superseded (design/46 section 4.2 row 4).
+    """
+    by_cid = {s["sid"]: s for s in out}
+    for session in out:
+        session["successor"] = None
+        meter = session.get("meter") or {}
+        cid = meter.get("successor_cid")
+        if not cid:
+            continue
+        other = by_cid.get(cid)
+        at = _newest_at(other)
+        handed = meter.get("handed_over_at")
+        attached = cid in agys
+        fresher = at is not None and handed is not None and at > handed + SUCCESSOR_SETTLE
+        session["successor"] = {"cid": cid, "exists": other is not None, "attached": attached,
+                                "active": attached or fresher, "at": at}
+
+
 def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, questions, now):
     """Build joined session dicts for Antigravity (`agy`) sessions."""
     usage = agy_usage(harness_root) if harness_root else None
@@ -1340,6 +1397,7 @@ def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, que
             "seat": None, "helpers": [], "dirty": None,
         })
         out.append(session)
+    _link_successors(out, agys)
     return out
 
 
