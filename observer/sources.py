@@ -1000,6 +1000,11 @@ def _cid(value, own):
     return None
 
 
+def _mode(value):
+    """`interactive` or `unattended`; None otherwise."""
+    return value if value in ("interactive", "unattended") else None
+
+
 def _abs_path(value):
     """An absolute path string that prints; None otherwise."""
     if isinstance(value, str) and value.startswith("/") and _printable(value):
@@ -1059,6 +1064,8 @@ def agy_session_dir(harness_root, cid):
             "handover_path": _abs_path(raw.get("handover_path")),
             "handed_over_at": epoch(raw.get("handed_over_at")),
             "handover_requested_at": epoch(raw.get("handover_requested_at")),
+            "handover_mode": _mode(raw.get("handover_mode")),
+            "session_mode": _mode(raw.get("session_mode")),
             "conversation_id": raw.get("conversation_id") or cid,
             "workspace": raw.get("workspace") if isinstance(raw.get("workspace"), str) else None,
             "repo": raw.get("repo") if isinstance(raw.get("repo"), str) else None,
@@ -1115,6 +1122,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     tokens = None
     last_planner = None  # (idx, at, status, calls)
     last_user_idx = -1
+    user_turns = 0  # USER_INPUT rows within the tail: a lower bound on a long transcript
     last_system_idx = -1
     generic_done = 0
     generic_running = []
@@ -1157,6 +1165,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                 last_error = {"at": at or last_at, "message": msg[:120],
                               "rate_limit": bool(AGY_RATE_LIMIT_RE.search(msg))}
         elif rtype == "USER_INPUT":
+            user_turns += 1
             last_user_idx = i
             last_error = None
             direct_ask = None
@@ -1240,6 +1249,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         "open_command": open_command,
         "turn_ended_at": turn_ended_at,
         "error": last_error,
+        "user_turns": user_turns,
     }
 
 
@@ -1305,8 +1315,9 @@ def _agy_band(meter, usage, files, model=None):
             "used_5h": used_5h, "used_7d": used_7d, "band": band_name}
 
 
-# A successor's own stamp counts as use only this long after the handover: its orient-and-park turn
-# writes the first stamps (design/46 section 4, ~15 s), so only later activity is the owner's.
+# An unattended successor's own stamp counts as use only this long after the handover, and the owner's
+# step in a predecessor only this long after it: the handover turn's tail (design/46 section 4, ~15 s)
+# writes the first stamps of both.
 SUCCESSOR_SETTLE = 120
 
 
@@ -1322,9 +1333,12 @@ def _newest_at(session):
 def _link_successors(out, agys):
     """Set each session's `successor`: None without a `successor_cid`, else `{cid, exists, attached, active, at}`.
 
-    `attached` is a live `agy` process carrying the successor's cid. `active` is attached, or a stamp of
-    the successor's own later than the handover by SUCCESSOR_SETTLE: the owner has taken it over, and the
-    predecessor is superseded (design/46 section 4.2 row 4).
+    `attached` is a live `agy` process carrying the successor's cid. `active` is attached, or the owner has
+    taken it over without a process the listing shows, and the predecessor is superseded (design/46
+    section 4.2 row 4). An `unattended` successor (its meter's `session_mode`, else the predecessor's
+    `handover_mode`) works at once, so a stamp of its own later than the handover by SUCCESSOR_SETTLE is
+    use. Any other successor is parked by its orient-and-park turn, which may run long, and a later hook
+    stamp is not the owner: it is active only attached or after a second user turn in its transcript.
     """
     by_cid = {s["sid"]: s for s in out}
     for session in out:
@@ -1337,9 +1351,15 @@ def _link_successors(out, agys):
         at = _newest_at(other)
         handed = meter.get("handed_over_at")
         attached = cid in agys
-        fresher = at is not None and handed is not None and at > handed + SUCCESSOR_SETTLE
+        mode = ((other or {}).get("meter") or {}).get("session_mode") or meter.get("handover_mode")
+        turns = ((other or {}).get("agy_transcript") or {}).get("user_turns") or 0
+        if mode == "unattended":
+            used = at is not None and handed is not None and at > handed + SUCCESSOR_SETTLE
+        else:
+            used = turns >= 2
         session["successor"] = {"cid": cid, "exists": other is not None, "attached": attached,
-                                "active": attached or fresher, "at": at}
+                                "active": attached or used, "at": at, "mode": mode or "interactive",
+                                "turns": turns}
 
 
 def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, questions, now):

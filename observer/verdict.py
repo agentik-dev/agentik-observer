@@ -19,7 +19,7 @@ import re
 import shlex
 import time
 
-from observer.sources import CALL_BAND, CLAUDE_VALUED, NO_WINDOW, SID, WAKE_GRACE
+from observer.sources import CALL_BAND, CLAUDE_VALUED, NO_WINDOW, SID, SUCCESSOR_SETTLE, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
@@ -335,9 +335,24 @@ def rule_superseded(s, now, cfg):
     succ = handed_over(s)
     if not succ or not succ["active"]:
         return None
-    how = "a live agy process carries it" if succ["attached"] else "its own stamp at %s" % hhmm(succ["at"])
+    how = ("a live agy process carries it" if succ["attached"]
+           else "its own stamp at %s" % hhmm(succ["at"]) if succ["mode"] == "unattended"
+           else "%d user turns of its own" % succ["turns"])
     return Verdict("gone", "superseded by %s" % succ["cid"][:8], "",
                    [_ev(_path(s, "meter.json"), "successor_cid %s, %s" % (succ["cid"], how))], [])
+
+
+def _kept_using(s):
+    """Whether the owner went on in the predecessor itself after the handover: a transcript step more than
+    SUCCESSOR_SETTLE past it (the handover turn's own tail is inside that), or a tool approval pending.
+    The meter's stamp is no sign of it: an open tab's statusline keeps rewriting the meter. Such a session
+    reads by the other rules, so a selector or an approval on it is not hidden behind the handover."""
+    meter = s.get("meter") or {}
+    if meter.get("tool_confirmation_pending"):
+        return True
+    since = meter.get("handed_over_at") or meter.get("handover_requested_at")
+    at = (s.get("agy_transcript") or {}).get("at")
+    return since is not None and at is not None and at > since + SUCCESSOR_SETTLE
 
 
 def rule_handed_over(s, now, cfg):
@@ -350,6 +365,8 @@ def rule_handed_over(s, now, cfg):
     meter = s.get("meter") or {}
     state = meter.get("handover_state")
     succ = handed_over(s)
+    if _kept_using(s):
+        return None
     if succ is not None:
         why, what = _handed_phrase(s, succ), "successor_cid %s, not attached" % succ["cid"]
     elif state == "written_unspawned" and meter.get("handover_path"):
