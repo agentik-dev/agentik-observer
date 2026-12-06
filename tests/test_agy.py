@@ -594,5 +594,314 @@ class TestMixedClaudeAndAgyCLI(AgyFixtureMixin, kit.FixtureCase):
             self.assertTrue(out_rep.splitlines()[0].startswith("Observer 12:00 UTC: 4 sessions;"))
 
 
+CID_PRED = "b1111111-1111-4111-8111-111111111111"
+CID_SUCC = "b2222222-2222-4222-8222-222222222222"
+
+
+class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
+    """design/46 section 4.2 row 4: a handed-over predecessor points the owner at its successor."""
+
+    def setUp(self):
+        super().setUp()
+        self.setup_agy_roots()
+        self.write_usage()
+        self.beacon = os.path.join(self.repos, "beacon")
+
+    def pred(self, **fields):
+        base = dict(workspace=self.beacon, agent_state="idle", mark="RESPAWN", estimated_tokens=318500,
+                    ratio=0.91, handover_state="completed", successor_cid=CID_SUCC,
+                    handed_over_at=NOW - 2400, updated_at_epoch=NOW - 2400)
+        base.update(fields)
+        return self.write_meter(CID_PRED, **base)
+
+    def succ(self, **fields):
+        base = dict(workspace=self.beacon, agent_state="idle", mark="OK", estimated_tokens=18000,
+                    ratio=0.05, predecessor_cid=CID_PRED, updated_at_epoch=NOW - 2380)
+        base.update(fields)
+        return self.write_meter(CID_SUCC, **base)
+
+    def gather_agy(self, ps_lines=()):
+        ps_text = self.ps_text + "\n" + "\n".join(ps_lines)
+        sessions, meta = sources.gather(self.session_root, self.relay_root, ps_text, NOW,
+                                        harness_root=self.harness_root, agy_data_dir=self.agy_data)
+        return {s["sid"]: s for s in sessions if s.get("host") == "agy"}, meta
+
+    def look(self, ps_lines=()):
+        sessions, _meta = self.gather_agy(ps_lines)
+        return sessions, {sid: verdict.decide(s, NOW) for sid, s in sessions.items()}
+
+    def test_meter_fields_are_read_and_misshapen_ones_dropped(self):
+        self.pred(handover_path="/state/p/handover.md", handover_requested_at=NOW - 2410)
+        sessions, _ = self.gather_agy()
+        meter = sessions[CID_PRED]["meter"]
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertEqual(meter["successor_cid"], CID_SUCC)
+        self.assertEqual(meter["handover_path"], "/state/p/handover.md")
+        self.assertEqual(meter["handed_over_at"], NOW - 2400)
+        self.assertEqual(meter["handover_requested_at"], NOW - 2410)
+        self.assertEqual(sessions[CID_PRED]["successor"]["cid"], CID_SUCC)
+        self.assertFalse(sessions[CID_PRED]["successor"]["exists"])
+
+        self.pred(successor_cid="not-a-cid", predecessor_cid=CID_PRED, handover_path="relative.md",
+                  handed_over_at="yesterday", handover_state=7)
+        sessions, _ = self.gather_agy()
+        meter = sessions[CID_PRED]["meter"]
+        self.assertIsNone(meter["successor_cid"])
+        self.assertIsNone(meter["predecessor_cid"])
+        self.assertIsNone(meter["handover_path"])
+        self.assertIsNone(meter["handed_over_at"])
+        self.assertIsNone(meter["handover_state"])
+        self.assertIsNone(sessions[CID_PRED]["successor"])
+
+        self.pred(successor_cid=CID_PRED)  # a session is never its own successor
+        sessions, _ = self.gather_agy()
+        self.assertIsNone(sessions[CID_PRED]["successor"])
+
+    def test_respawn_stalled_without_successor_stays_stuck_and_names_the_requested_latch(self):
+        self.pred(handover_state="none", successor_cid=None)
+        s, vs = self.look([" 8301 1 50:00 agy -r %s" % CID_PRED])
+        self.assertEqual(vs[CID_PRED].name, "stuck")
+        moves = verdict.moves(s[CID_PRED], vs[CID_PRED], now=NOW)
+        self.assertIn("resume and hand over via charter", moves[0]["text"])
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
+
+        self.pred(handover_state="requested", successor_cid=None, handover_requested_at=NOW - 2410)
+        s, v = self.look([" 8301 1 50:00 agy -r %s" % CID_PRED])
+        self.assertEqual(v[CID_PRED].name, "stuck")
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertIn("handover requested, no successor", moves[0]["text"])
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
+
+    def test_completed_handover_with_unattached_successor_points_you_at_the_successor(self):
+        self.pred()
+        self.succ()
+        s, v = self.look([" 8302 1 50:00 agy -r %s" % CID_PRED])
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+        self.assertEqual(v[CID_PRED].why, "handed over at RESPAWN (91%%) to %s" % CID_SUCC[:8])
+        self.assertFalse(s[CID_PRED]["successor"]["active"])
+        self.assertTrue(s[CID_PRED]["successor"]["exists"])
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["text"], "beacon handed over at RESPAWN (91%%) to %s; attach terminal to successor"
+                         % CID_SUCC[:8])
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
+        self.assertEqual(moves[0]["rank"], verdict.RANK["waiting on you"])
+        self.assertNotIn(CID_PRED, moves[0]["paste"])
+
+    def test_unattached_successor_surfaces_after_the_predecessor_tab_closed(self):
+        self.pred()  # no process carries the predecessor and its stamps are past the quiet window
+        s, v = self.look()
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
+        self.assertEqual(moves[0]["paste"].count("agy -r"), 1)
+
+    def test_handover_past_the_horizon_is_gone(self):
+        self.pred(handed_over_at=NOW - 8 * 3600, updated_at_epoch=NOW - 8 * 3600)
+        _s, v = self.look()
+        self.assertEqual(v[CID_PRED].name, "gone")
+
+    def test_attached_successor_supersedes_the_predecessor(self):
+        self.pred()
+        self.succ()
+        s, v = self.look([" 8303 1 50:00 agy -r %s" % CID_PRED, " 8304 1 05:00 agy -r %s" % CID_SUCC])
+        self.assertTrue(s[CID_PRED]["successor"]["attached"])
+        self.assertTrue(s[CID_PRED]["successor"]["active"])
+        self.assertEqual(v[CID_PRED].name, "gone")
+        self.assertEqual(v[CID_PRED].why, "superseded by %s" % CID_SUCC[:8])
+        self.assertIn("a live agy process carries it", v[CID_PRED].evidence[0]["line"])
+        self.assertNotEqual(v[CID_SUCC].name, "gone")
+        self.assertEqual(verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW), [])  # a gone session asks nothing
+
+    def test_unattended_successor_with_later_stamp_supersedes_and_one_inside_the_settle_does_not(self):
+        self.pred()
+        self.succ(session_mode="unattended", updated_at_epoch=NOW - 2400 + sources.SUCCESSOR_SETTLE)
+        s, v = self.look()
+        self.assertFalse(s[CID_PRED]["successor"]["active"])
+        self.assertEqual(s[CID_PRED]["successor"]["mode"], "unattended")
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+
+        self.succ(session_mode="unattended", updated_at_epoch=NOW - 600)  # it has worked on its own since
+        s, v = self.look()
+        self.assertTrue(s[CID_PRED]["successor"]["active"])
+        self.assertFalse(s[CID_PRED]["successor"]["attached"])
+        self.assertEqual(v[CID_PRED].name, "gone")
+        self.assertIn("its own stamp at", v[CID_PRED].evidence[0]["line"])
+
+    def test_unattended_mode_falls_back_to_the_predecessors_handover_mode(self):
+        self.pred(handover_mode="unattended")
+        self.succ(updated_at_epoch=NOW - 600)
+        s, v = self.look()
+        self.assertEqual(s[CID_PRED]["successor"]["mode"], "unattended")
+        self.assertEqual(v[CID_PRED].name, "gone")
+
+    def user_rows(self, cid, n, start=-2300):
+        self.write_transcript(cid, [
+            {"step_index": 2 * i, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(start + 100 * i)}
+            if i % 2 == 0 else
+            {"step_index": 2 * i, "type": "PLANNER_RESPONSE", "status": "DONE",
+             "created_at": _iso_offset(start + 100 * i), "content": "Ready."}
+            for i in range(2 * n)])
+
+    def test_interactive_successor_stays_unattached_on_stamps_alone(self):
+        self.pred()
+        for mode in ("interactive", None):  # an unknown mode reads as interactive
+            self.succ(session_mode=mode, updated_at_epoch=NOW - 90)  # a late hook stamp, long past the handover
+            s, v = self.look()
+            self.assertFalse(s[CID_PRED]["successor"]["active"], mode)
+            self.assertEqual(s[CID_PRED]["successor"]["mode"], "interactive")
+            self.assertEqual(v[CID_PRED].name, "waiting on you")
+            moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+            self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
+
+    def test_interactive_successor_is_active_after_a_second_user_turn(self):
+        self.pred()
+        self.succ(session_mode="interactive", updated_at_epoch=NOW - 90)
+        self.user_rows(CID_SUCC, 1)  # the orient-and-park prompt alone
+        s, v = self.look()
+        self.assertEqual(s[CID_PRED]["successor"]["turns"], 1)
+        self.assertFalse(s[CID_PRED]["successor"]["active"])
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+
+        self.user_rows(CID_SUCC, 2)  # and the owner's own prompt
+        s, v = self.look()
+        self.assertEqual(s[CID_PRED]["successor"]["turns"], 2)
+        self.assertTrue(s[CID_PRED]["successor"]["active"])
+        self.assertEqual(v[CID_PRED].name, "gone")
+        self.assertIn("2 user turns of its own", v[CID_PRED].evidence[0]["line"])
+
+    def test_successor_stamp_without_a_handed_over_time_is_not_use(self):
+        self.pred(handed_over_at=None)
+        self.succ(session_mode="unattended", updated_at_epoch=NOW - 60)
+        s, v = self.look()
+        self.assertFalse(s[CID_PRED]["successor"]["active"])
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+
+    def ask_rows(self, at, user=True):
+        rows = [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(at - 5)}] if user else []
+        self.write_transcript(CID_PRED, rows + [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(at),
+             "tool_calls": [{"name": "ask_question", "args": {"questions": []}}]}])
+
+    def test_predecessor_the_owner_kept_using_reads_by_its_other_rules(self):
+        self.pred(updated_at_epoch=NOW - 60)
+        self.succ()
+        ps = [" 8306 1 50:00 agy -r %s" % CID_PRED]
+        # The handover turn's own tail, inside the settle: still the handover.
+        self.ask_rows(-2400 + sources.SUCCESSOR_SETTLE + 5)
+        _s, v = self.look(ps)
+        self.assertEqual(v[CID_PRED].why[:11], verdict.HANDED)
+        # An open tab's statusline keeps rewriting the meter: not a sign of use.
+        self.write_transcript(CID_PRED, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(-2400),
+             "content": "Handed over."}])
+        s, v = self.look(ps)
+        self.assertEqual(v[CID_PRED].why[:11], verdict.HANDED)
+        # A question the owner's later prompt raised in the predecessor is not hidden behind the handover.
+        self.ask_rows(-300)
+        s, v = self.look(ps)
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+        self.assertTrue(v[CID_PRED].why.startswith(verdict.SELECTOR), v[CID_PRED].why)
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
+
+    def test_system_wakeups_on_the_predecessor_are_not_use_but_a_user_prompt_is(self):
+        self.pred(updated_at_epoch=NOW - 60)
+        self.succ()
+        ps = [" 8308 1 50:00 agy -r %s" % CID_PRED]
+        handover = {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": _iso_offset(-2400), "content": "Handed over."}
+        # A stale schedule timer, a task notification and a board message land 10 minutes later.
+        self.write_transcript(CID_PRED, [handover] + [
+            {"step_index": 1 + i, "type": "SYSTEM_MESSAGE", "status": "DONE",
+             "created_at": _iso_offset(-1800 + 30 * i), "content": text}
+            for i, text in enumerate(("[scheduled] wake", "task finished", "[swarm] new board message #9"))])
+        s, v = self.look(ps)
+        self.assertIsNone(s[CID_PRED]["agy_transcript"]["last_user_at"])
+        self.assertEqual(v[CID_PRED].why[:11], verdict.HANDED)
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
+
+        # The owner's own prompt 10 minutes after the handover yields to the other rules.
+        self.write_transcript(CID_PRED, [handover,
+            {"step_index": 1, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(-1800)},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(-60),
+             "content": "Working on it."}])
+        s, v = self.look(ps)
+        self.assertEqual(s[CID_PRED]["agy_transcript"]["last_user_at"], NOW - 1800)
+        self.assertNotEqual(v[CID_PRED].why[:11], verdict.HANDED)
+
+    def test_predecessor_with_a_pending_approval_or_busy_reads_by_its_other_rules(self):
+        self.pred(tool_confirmation_pending=True, updated_at_epoch=NOW - 60)
+        _s, v = self.look([" 8307 1 50:00 agy -r %s" % CID_PRED])
+        self.assertIn("tool approval pending", v[CID_PRED].why)
+
+        self.pred(agent_state="working", updated_at_epoch=NOW - 60)
+        self.write_transcript(CID_PRED, [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(-90)},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(-60),
+             "content": "Working on a new prompt."}])
+        _s, v = self.look([" 8307 1 50:00 agy -r %s" % CID_PRED])
+        self.assertEqual(v[CID_PRED].name, "busy")
+
+    def test_written_unspawned_handover_names_the_launch_line(self):
+        path = "/state/agentik-harness/sessions/%s/handover.md" % CID_PRED
+        self.pred(handover_state="written_unspawned", successor_cid=None, handover_path=path)
+        s, v = self.look([" 8305 1 50:00 agy -r %s" % CID_PRED])
+        self.assertEqual(v[CID_PRED].name, "waiting on you")
+        self.assertEqual(v[CID_PRED].why, verdict.UNSPAWNED)
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -i 'Read %s and continue'" % (self.beacon, path))
+
+        self.pred(handover_state="written_unspawned", successor_cid=None, handover_path=None)  # nothing written
+        _s, v = self.look([" 8305 1 50:00 agy -r %s" % CID_PRED])
+        self.assertNotEqual(v[CID_PRED].why, verdict.UNSPAWNED)
+
+    def test_awkward_repo_path_is_quoted_in_the_paste_line(self):
+        odd = os.path.join(self.repos, "my repo")
+        os.makedirs(odd, exist_ok=True)
+        self.pred(workspace=odd)
+        s, v = self.look()
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(moves[0]["paste"], "cd '%s' && agy -r %s" % (odd, CID_SUCC))
+
+    def test_cli_status_and_report_surface_the_successor_read_only(self):
+        self.pred()
+        self.succ()
+        with open(self.ps_path, "a", encoding="utf-8") as fh:
+            fh.write(" 9101     1       50:00 agy -r %s\n" % CID_PRED)
+        before = sorted((p, os.stat(p).st_mtime_ns) for d, _n, fs in os.walk(self.harness_root)
+                        for p in (os.path.join(d, f) for f in fs))
+        code, out, err = self.cli("report", "--peek", *self.hooks())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("cd %s && agy -r %s" % (self.beacon, CID_PRED), out)  # the text report is capped
+
+        code, out_json, err = self.cli("report", "--peek", "--json", *self.hooks())
+        self.assertEqual(code, 0, err)
+        mine = [m for m in json.loads(out_json)["you"] if m.get("sid") == CID_PRED]
+        self.assertEqual([m["paste"] for m in mine], ["cd %s && agy -r %s" % (self.beacon, CID_SUCC)])
+        self.assertEqual(mine[0]["text"], "beacon/%s handed over at RESPAWN (91%%) to %s; attach terminal to successor"
+                         % (CID_PRED[:8], CID_SUCC[:8]))
+
+        code, out_json, err = self.cli("status", "--json", *self.hooks())
+        self.assertEqual(code, 0, err)
+        facts = json.loads(out_json)
+        by_sid = {r["sid"]: r for r in facts["sessions"]}
+        self.assertEqual(by_sid[CID_PRED]["name"], "waiting on you")
+        self.assertTrue(all("paste" not in m for m in facts["moves"]))
+
+        # Once the owner attaches the successor, the predecessor drops out of the live view.
+        with open(self.ps_path, "a", encoding="utf-8") as fh:
+            fh.write(" 9102     1       01:00 agy -r %s\n" % CID_SUCC)
+        code, out_json, err = self.cli("status", "--json", *self.hooks())
+        self.assertEqual(code, 0, err)
+        by_sid = {r["sid"]: r for r in json.loads(out_json)["sessions"]}
+        self.assertNotIn(CID_PRED, by_sid)
+        self.assertIn(CID_SUCC, by_sid)
+        after = sorted((p, os.stat(p).st_mtime_ns) for d, _n, fs in os.walk(self.harness_root)
+                       for p in (os.path.join(d, f) for f in fs))
+        self.assertEqual(before, after)
+
+
 if __name__ == "__main__":
     unittest.main()
