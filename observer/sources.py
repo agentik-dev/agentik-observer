@@ -1123,6 +1123,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     last_planner = None  # (idx, at, status, calls)
     last_user_idx = -1
     user_turns = 0  # USER_INPUT rows within the tail: a lower bound on a long transcript
+    last_user_at = None  # the newest USER_INPUT's time: the owner's own input, never a system wakeup
     last_system_idx = -1
     generic_done = 0
     generic_running = []
@@ -1166,6 +1167,8 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                               "rate_limit": bool(AGY_RATE_LIMIT_RE.search(msg))}
         elif rtype == "USER_INPUT":
             user_turns += 1
+            if at is not None:
+                last_user_at = at
             last_user_idx = i
             last_error = None
             direct_ask = None
@@ -1250,6 +1253,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         "turn_ended_at": turn_ended_at,
         "error": last_error,
         "user_turns": user_turns,
+        "last_user_at": last_user_at,
     }
 
 

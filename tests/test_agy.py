@@ -777,8 +777,9 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         self.assertFalse(s[CID_PRED]["successor"]["active"])
         self.assertEqual(v[CID_PRED].name, "waiting on you")
 
-    def ask_rows(self, at):
-        self.write_transcript(CID_PRED, [
+    def ask_rows(self, at, user=True):
+        rows = [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(at - 5)}] if user else []
+        self.write_transcript(CID_PRED, rows + [
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(at),
              "tool_calls": [{"name": "ask_question", "args": {"questions": []}}]}])
 
@@ -787,7 +788,7 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         self.succ()
         ps = [" 8306 1 50:00 agy -r %s" % CID_PRED]
         # The handover turn's own tail, inside the settle: still the handover.
-        self.ask_rows(-2400 + sources.SUCCESSOR_SETTLE)
+        self.ask_rows(-2400 + sources.SUCCESSOR_SETTLE + 5)
         _s, v = self.look(ps)
         self.assertEqual(v[CID_PRED].why[:11], verdict.HANDED)
         # An open tab's statusline keeps rewriting the meter: not a sign of use.
@@ -804,6 +805,32 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
         self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
 
+    def test_system_wakeups_on_the_predecessor_are_not_use_but_a_user_prompt_is(self):
+        self.pred(updated_at_epoch=NOW - 60)
+        self.succ()
+        ps = [" 8308 1 50:00 agy -r %s" % CID_PRED]
+        handover = {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": _iso_offset(-2400), "content": "Handed over."}
+        # A stale schedule timer, a task notification and a board message land 10 minutes later.
+        self.write_transcript(CID_PRED, [handover] + [
+            {"step_index": 1 + i, "type": "SYSTEM_MESSAGE", "status": "DONE",
+             "created_at": _iso_offset(-1800 + 30 * i), "content": text}
+            for i, text in enumerate(("[scheduled] wake", "task finished", "[swarm] new board message #9"))])
+        s, v = self.look(ps)
+        self.assertIsNone(s[CID_PRED]["agy_transcript"]["last_user_at"])
+        self.assertEqual(v[CID_PRED].why[:11], verdict.HANDED)
+        moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
+        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
+
+        # The owner's own prompt 10 minutes after the handover yields to the other rules.
+        self.write_transcript(CID_PRED, [handover,
+            {"step_index": 1, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(-1800)},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(-60),
+             "content": "Working on it."}])
+        s, v = self.look(ps)
+        self.assertEqual(s[CID_PRED]["agy_transcript"]["last_user_at"], NOW - 1800)
+        self.assertNotEqual(v[CID_PRED].why[:11], verdict.HANDED)
+
     def test_predecessor_with_a_pending_approval_or_busy_reads_by_its_other_rules(self):
         self.pred(tool_confirmation_pending=True, updated_at_epoch=NOW - 60)
         _s, v = self.look([" 8307 1 50:00 agy -r %s" % CID_PRED])
@@ -811,6 +838,7 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
 
         self.pred(agent_state="working", updated_at_epoch=NOW - 60)
         self.write_transcript(CID_PRED, [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": _iso_offset(-90)},
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": _iso_offset(-60),
              "content": "Working on a new prompt."}])
         _s, v = self.look([" 8307 1 50:00 agy -r %s" % CID_PRED])

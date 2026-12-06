@@ -343,15 +343,17 @@ def rule_superseded(s, now, cfg):
 
 
 def _kept_using(s):
-    """Whether the owner went on in the predecessor itself after the handover: a transcript step more than
+    """Whether the owner went on in the predecessor itself after the handover: a USER_INPUT more than
     SUCCESSOR_SETTLE past it (the handover turn's own tail is inside that), or a tool approval pending.
-    The meter's stamp is no sign of it: an open tab's statusline keeps rewriting the meter. Such a session
-    reads by the other rules, so a selector or an approval on it is not hidden behind the handover."""
+    Only the owner's input counts: the transcript's newest record may be a system wakeup (a leftover
+    schedule timer, a task notification, a board message), and the meter's stamp is rewritten by an open
+    tab's statusline; neither is use. Such a session reads by the other rules, so a selector or an
+    approval on it is not hidden behind the handover."""
     meter = s.get("meter") or {}
     if meter.get("tool_confirmation_pending"):
         return True
     since = meter.get("handed_over_at") or meter.get("handover_requested_at")
-    at = (s.get("agy_transcript") or {}).get("at")
+    at = (s.get("agy_transcript") or {}).get("last_user_at")
     return since is not None and at is not None and at > since + SUCCESSOR_SETTLE
 
 
