@@ -24,6 +24,7 @@ from observer import guard, roots, sources
 NAME = "record.jsonl"
 SESSION_TOOL = "agentik-session"
 RELAY_TOOL = "agentik-relay"
+HARNESS_TOOL = "agentik-harness"
 METER_LAG = 600
 _torn = False  # an append failed partway: the next one starts with a newline
 
@@ -107,11 +108,12 @@ def sightings(sessions, verdict_by_sid, now):
             nights_seen.add(night["path"])
             out.append(tool_line(RELAY_TOOL, "night %s stopped on %s" % (night["night"], night.get("reason") or "no reason"),
                                  v.evidence, now))
-        if s.get("process") and not s.get("exists") and s.get("root_exists"):
+        tool = HARNESS_TOOL if s.get("host") == "agy" else SESSION_TOOL
+        if s.get("host", "claude") == "claude" and s.get("process") and not s.get("exists") and s.get("root_exists"):
             out.append(tool_line(SESSION_TOOL, "a live claude (pid %s) with no state directory" % s["process"]["pid"],
                                  [{"path": s.get("dir"), "line": "absent for sid %s" % s["sid"]}], now))
         for error in s.get("errors") or []:
-            out.append(tool_line(SESSION_TOOL, "%s %s" % (os.path.basename(error["path"]), error["what"]),
+            out.append(tool_line(tool, "%s %s" % (os.path.basename(error["path"]), error["what"]),
                                  [{"path": error["path"], "line": error["what"]}], now))
         activity = s.get("activity")
         ts = (s.get("meter") or {}).get("ts_at")

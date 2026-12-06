@@ -23,7 +23,9 @@ from observer.sources import CALL_BAND, CLAUDE_VALUED, NO_WINDOW, SID, WAKE_GRAC
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
 RESPAWN_FLOOR, RESPAWN_SETTLE, RESPAWN_SLACK = 600, 60, 600
-NOTICE = ("notice", "wind-down", "reserve", "exhausted")
+NOTICE = ("notice", "wind-down", "reserve", "exhausted", "CHECKPOINT", "RESPAWN")
+AGY_BUSY_STATES = ("working", "tool_use", "reviewing", "initializing")
+AGY_LIMITED_STATES = ("limited", "rate_limited", "quota_exceeded")
 NIGHT_DONE = ("queue-empty", "count-reached", "until-reached", "owner-kill")
 NIGHT_LIMIT = "usage-limit"
 METER_WHY = ("limit", "rate_limit", NIGHT_LIMIT)  # a `why` the usage meter holds; a `server_error` is not one
@@ -123,8 +125,33 @@ def _ev(path, line):
     return {"path": path, "line": line}
 
 
+def is_agy(session):
+    """Whether the session is an Antigravity (`agy`) session."""
+    return session.get("host") == "agy"
+
+
+def _agy_activity_at(session):
+    """The primary turn-activity stamp for an Antigravity session: transcript tail when present, else meter."""
+    tx = session.get("agy_transcript") or {}
+    if tx.get("at") is not None:
+        return ("transcript.jsonl", tx["at"])
+    ts = (session.get("meter") or {}).get("ts_at")
+    if ts is not None:
+        return ("meter.json", ts)
+    return None
+
+
 def stamps(session):
     """`[(file, at)]` for the stamps present; the transcript tail when there is none."""
+    if is_agy(session):
+        out = []
+        ts = (session.get("meter") or {}).get("ts_at")
+        if ts is not None:
+            out.append(("meter.json", ts))
+        tx = session.get("agy_transcript") or {}
+        if tx.get("at") is not None:
+            out.append(("transcript.jsonl", tx["at"]))
+        return out
     out = [(name, _at(session.get(key))) for name, key in
            (("activity.json", "activity"), ("helper-activity.json", "helper_activity"),
             ("turn-ended.json", "turn_ended")) if _at(session.get(key)) is not None]
@@ -144,6 +171,8 @@ def newest(pairs):
 def _stamp_path(session, name):
     if name == "transcript":
         return session["transcript"]["path"]
+    if name == "transcript.jsonl" and session.get("agy_transcript"):
+        return session["agy_transcript"]["path"]
     return _path(session, name)
 
 
@@ -159,6 +188,11 @@ def _stamp_ev(session, pair, now, what=None):
         what = "%s %s" % (activity.get("event", "?"), activity.get("tool", "?"))
     elif what is None and name == "transcript":
         what = "the transcript's last timed line"
+    elif what is None and name == "transcript.jsonl":
+        what = "transcript activity"
+    elif what is None and name == "meter.json":
+        state = (session.get("meter") or {}).get("agent_state")
+        what = "agent_state %s" % state if state else "meter updated"
     elif what is None:
         what = name.replace(".json", "")
     return _ev(_stamp_path(session, name), "%s at %s (%s)" % (what, hhmm(at), age(now, at)))
@@ -299,7 +333,50 @@ def week_ev(band, now):
     return [_ev(band["path"], ", ".join(parts))] if parts else []
 
 
+def _agy_limited(s, now):
+    """Antigravity quota/rate-limit verdict, or None."""
+    meter = s.get("meter") or {}
+    tx = s.get("agy_transcript") or {}
+    band = s.get("band") or {}
+    agent_state = (meter.get("agent_state") or "").lower()
+    used_5h, used_7d = band.get("used_5h"), band.get("used_7d")
+    reset_5h, reset_7d = band.get("reset_5h"), band.get("reset_7d")
+    active_5h = used_5h is not None and (reset_5h is None or reset_5h > now)
+    active_7d = used_7d is not None and (reset_7d is None or reset_7d > now)
+    err = tx.get("error")
+    tx_limited = bool(err and err.get("rate_limit"))
+    state_limited = agent_state in AGY_LIMITED_STATES
+    hard_exhausted = (active_5h and used_5h >= 1.0) or (active_7d and used_7d >= 1.0)
+    reserve_parked = (band.get("band") == "reserve" and agent_state not in AGY_BUSY_STATES
+                      and ((active_5h and used_5h >= 0.92) or (active_7d and used_7d >= 0.95)))
+    if not (tx_limited or state_limited or hard_exhausted or reserve_parked):
+        return None
+    why = "rate_limit" if (tx_limited or agent_state == "rate_limited") else NIGHT_LIMIT
+    ev = []
+    if tx_limited:
+        ev.append(_ev(tx["path"], "rate limit error at %s (%s)" % (hhmm(err["at"]), age(now, err["at"]))))
+    if state_limited:
+        ev.append(_ev(_path(s, "meter.json"), "agent_state %s at %s (%s)"
+                      % (meter.get("agent_state"), hhmm(meter.get("ts_at")), age(now, meter.get("ts_at")))))
+    parts = []
+    if used_5h is not None:
+        parts.append("5h %.0f%%" % (used_5h * 100.0))
+    if used_7d is not None:
+        parts.append("7d %.0f%%" % (used_7d * 100.0))
+    if band.get("resets_at"):
+        parts.append("resets %s" % hhmm(band["resets_at"]))
+    if parts and band.get("path"):
+        ev.append(_ev(band["path"], ", ".join(parts)))
+    if not ev:
+        ev.append(_ev(_path(s, "meter.json"), "quota limit"))
+    return Verdict("limited", why, S2, ev, [])
+
+
 def rule_limited(s, now, cfg):
+    if is_agy(s):
+        got = _agy_limited(s, now)
+        if got is not None:
+            return got
     limited = s.get("limited")
     band = s.get("band")
     if limited and all(limited["at"] > at for _n, at in stamps(s)):
@@ -344,7 +421,35 @@ def rule_stuck_b(s, now, cfg):
     """A PreToolUse newer than the meter by more than 1 s, no turn end since, past the quiet window;
     or within a second of the meter with the transcript showing no result for the call (nice-1 ruling
     4: `sources.call_returned` False). An Agent or Task call yields to a fresh helper sign (waiting on
-    a helper)."""
+    a helper). For Antigravity: an open command past quiet, a working state past quiet, or an error state."""
+    if is_agy(s):
+        tx = s.get("agy_transcript") or {}
+        meter = s.get("meter") or {}
+        open_cmd = tx.get("open_command")
+        if open_cmd and open_cmd.get("at") is not None and now - open_cmd["at"] > cfg["quiet"]:
+            tool = open_cmd.get("tool") or "run_command"
+            at = open_cmd["at"]
+            why = "(b) %s %s call open since %s (%s)" % (article(tool), tool, hhmm(at), age(now, at))
+            return Verdict("stuck", why, S2, [_ev(tx["path"], "%s open since %s (%s)"
+                                                  % (tool, hhmm(at), age(now, at)))], [])
+        state = (meter.get("agent_state") or "").lower()
+        if state in AGY_BUSY_STATES:
+            act = _agy_activity_at(s)
+            if act is not None and now - act[1] > cfg["quiet"]:
+                why = "(b) %s with no progress since %s (%s)" % (meter.get("agent_state"), hhmm(act[1]), age(now, act[1]))
+                return Verdict("stuck", why, S2, [_stamp_ev(s, act, now)], [])
+        err = tx.get("error")
+        if state == "error" or (err and not err.get("rate_limit")):
+            at = (err or {}).get("at") or meter.get("ts_at")
+            why = "(b) error state since %s (%s)" % (hhmm(at), age(now, at)) if at is not None else "(b) error state"
+            ev = []
+            if err:
+                ev.append(_ev(tx["path"], "error at %s (%s)" % (hhmm(err["at"]), age(now, err["at"]))))
+            if state == "error":
+                ev.append(_ev(_path(s, "meter.json"), "agent_state error at %s (%s)"
+                              % (hhmm(meter.get("ts_at")), age(now, meter.get("ts_at")))))
+            return Verdict("stuck", why, S2, ev, [])
+        return None
     activity = s.get("activity")
     ts = (s.get("meter") or {}).get("ts_at")
     if not activity or activity.get("event") != "PreToolUse" or ts is None:
@@ -372,7 +477,7 @@ def rule_stuck_c(s, now, cfg):
     """The meter at notice or beyond and no stamp within the quiet window."""
     if zone(s) not in NOTICE:
         return None
-    top = newest(stamps(s))
+    top = _agy_activity_at(s) if is_agy(s) else newest(stamps(s))
     if top is not None and now - top[1] <= cfg["quiet"]:
         return None
     meter = s.get("meter") or {}
@@ -439,8 +544,30 @@ def selector_open(s):
 
 
 def rule_selector(s, now, cfg):
-    """An open `AskUserQuestion` call waits on you at once, ahead of the stuck rules: a question is in
-    the selector whatever the quiet window, the meter's zone or the RESPAWN mark say (slice 4 ruling 1b)."""
+    """An open `AskUserQuestion` call (or Antigravity `ask_question` / pending tool approval) waits on
+    you at once, ahead of the stuck rules: a question is in the selector whatever the quiet window, the
+    meter's zone or the RESPAWN mark say (slice 4 ruling 1b)."""
+    if is_agy(s):
+        tx = s.get("agy_transcript") or {}
+        meter = s.get("meter") or {}
+        asked = tx.get("open_ask_question")
+        if asked is not None:
+            return Verdict("waiting on you", "%s (%s)" % (SELECTOR, age(now, asked)), S2,
+                           [_ev(tx["path"], "ask_question at %s (%s)" % (hhmm(asked), age(now, asked)))], [])
+        pending = tx.get("pending_approval")
+        if meter.get("tool_confirmation_pending") or pending:
+            at = (pending or {}).get("at") or meter.get("ts_at")
+            why = "tool approval pending (%s)" % age(now, at) if at is not None else "tool approval pending"
+            ev = []
+            if meter.get("tool_confirmation_pending"):
+                ev.append(_ev(_path(s, "meter.json"), "tool_confirmation_pending at %s (%s)"
+                              % (hhmm(meter.get("ts_at")), age(now, meter.get("ts_at")))))
+            if pending:
+                tool = pending.get("tool")
+                ev.append(_ev(tx["path"], "approval pending%s at %s (%s)"
+                              % ((" for " + tool) if tool else "", hhmm(pending["at"]), age(now, pending["at"]))))
+            return Verdict("waiting on you", why, S2, ev, [])
+        return None
     asked = selector_open(s)
     if asked is None:
         return None
@@ -466,6 +593,22 @@ def rule_waiting_on_you(s, now, cfg):
                            S2, [_ev(path, next_act), _ev(s.get("ledger_path"), "line %d: stop" % lines[-1]["line"])], [])
     if next_act.startswith("STOPPED"):
         return Verdict("waiting on you", cut(next_act, WHY_CUT), S2, [_ev(path, next_act)], [])
+    if is_agy(s):
+        meter = s.get("meter") or {}
+        tx = s.get("agy_transcript") or {}
+        state = (meter.get("agent_state") or "").lower()
+        turn_at = tx.get("turn_ended_at")
+        if turn_at is None and state == "idle":
+            act = _agy_activity_at(s)
+            turn_at = act[1] if act else None
+        if (turn_at is not None and now - turn_at > cfg["quiet"]
+                and tx.get("swarm_waiting") is None
+                and not (meter.get("running_subagents") or 0)
+                and not tx.get("open_subagents")):
+            ev_path = tx["path"] if tx.get("at") is not None else _path(s, "meter.json")
+            return Verdict("waiting on you", "idle at prompt since %s" % hhmm(turn_at), S2,
+                           [_ev(ev_path, "idle since %s (%s)" % (hhmm(turn_at), age(now, turn_at)))], [])
+        return None
     ended = quiet_after_turn(s, now, cfg)
     if ended is not None and not wake_pending(s, now):
         return Verdict("waiting on you", "no loop armed since %s" % hhmm(ended), S2,
@@ -508,7 +651,30 @@ def wake_due(s, now, cfg):
 
 def rule_idle(s, now, cfg):
     """ScheduleWakeup, the turn ended after it, and the wake still due; or a wake an earlier turn
-    armed, still due by its time, delay and the grace, from the turn's end on (nice-1 ruling 5)."""
+    armed, still due by its time, delay and the grace, from the turn's end on (nice-1 ruling 5).
+    For Antigravity: sleeping on swarm_wait/schedule, or ready at prompt within the quiet window."""
+    if is_agy(s):
+        meter = s.get("meter") or {}
+        tx = s.get("agy_transcript") or {}
+        state = (meter.get("agent_state") or "").lower()
+        if tx.get("swarm_waiting") is not None:
+            at = tx["swarm_waiting"]
+            return Verdict("idle", "asleep on board since %s" % hhmm(at), "",
+                           [_ev(tx["path"], "swarm_wait at %s (%s)" % (hhmm(at), age(now, at)))], [])
+        if state == "idle" and not tx.get("open_command"):
+            act = _agy_activity_at(s)
+            at = act[1] if act else meter.get("ts_at")
+            if at is not None and now - at <= cfg["quiet"]:
+                ev = [_ev(_path(s, "meter.json"), "agent_state idle at %s (%s)"
+                          % (hhmm(meter.get("ts_at")), age(now, meter.get("ts_at"))))]
+                if tx.get("at") is not None:
+                    ev.append(_ev(tx["path"], "last step at %s (%s)" % (hhmm(tx["at"]), age(now, tx["at"]))))
+                return Verdict("idle", "ready at prompt %s" % age(now, at), "", ev, [])
+        if not state and tx.get("turn_ended_at") is not None and now - tx["turn_ended_at"] <= cfg["quiet"]:
+            at = tx["turn_ended_at"]
+            return Verdict("idle", "ready at prompt %s" % age(now, at), "",
+                           [_ev(tx["path"], "turn ended at %s (%s)" % (hhmm(at), age(now, at)))], [])
+        return None
     pending = wake_pending(s, now)
     if pending is not None:
         ended = _at(s.get("turn_ended"))
@@ -535,6 +701,25 @@ def helper_name(call):
 
 
 def rule_waiting_on_helper(s, now, cfg):
+    if is_agy(s):
+        meter = s.get("meter") or {}
+        tx = s.get("agy_transcript") or {}
+        n_meter = meter.get("running_subagents") or 0
+        open_sub = tx.get("open_subagents")
+        fresh_meter = meter.get("ts_at") is not None and now - meter["ts_at"] <= cfg["quiet"]
+        fresh_sub = open_sub is not None and open_sub.get("at") is not None and now - open_sub["at"] <= cfg["quiet"]
+        if (n_meter > 0 and fresh_meter) or fresh_sub:
+            n = max(n_meter if fresh_meter else 0, open_sub["count"] if fresh_sub else 0)
+            ev = []
+            if n_meter > 0 and fresh_meter:
+                ev.append(_ev(_path(s, "meter.json"), "%d running subagent%s at %s (%s)"
+                              % (n_meter, "" if n_meter == 1 else "s",
+                                 hhmm(meter["ts_at"]), age(now, meter["ts_at"]))))
+            if fresh_sub:
+                ev.append(_ev(tx["path"], "invoke_subagent open since %s (%s)"
+                              % (hhmm(open_sub["at"]), age(now, open_sub["at"]))))
+            return Verdict("waiting on a helper", "%d running subagent%s" % (n, "" if n == 1 else "s"), "", ev, [])
+        return None
     calls, fresh_helper = helper_signs(s, now, cfg)
     if not calls and not fresh_helper:
         return None
@@ -562,8 +747,21 @@ def rule_busy(s, now, cfg):
     if young is not None:
         return Verdict("busy", "starting, no stamp yet (%d s)" % young, "",
                        [_ev(s.get("dir"), "no stamp yet; the directory %d s old" % young)], [])
+    if is_agy(s):
+        meter = s.get("meter") or {}
+        tx = s.get("agy_transcript") or {}
+        open_cmd = tx.get("open_command")
+        if open_cmd and open_cmd.get("at") is not None and now - open_cmd["at"] <= cfg["quiet"]:
+            tool = open_cmd.get("tool") or "run_command"
+            at = open_cmd["at"]
+            return Verdict("busy", "running %s %s" % (tool, age(now, at)), "",
+                           [_ev(tx["path"], "%s open since %s (%s)" % (tool, hhmm(at), age(now, at)))], [])
+        state = (meter.get("agent_state") or "").lower()
+        act = _agy_activity_at(s)
+        if state in AGY_BUSY_STATES and act is not None and now - act[1] <= cfg["quiet"]:
+            return Verdict("busy", "%s %s" % (state, age(now, act[1])), "", [_stamp_ev(s, act, now)], [])
     if top is not None and now - top[1] <= cfg["quiet"]:
-        return Verdict("busy", "%s %s" % (top[0].replace(".json", ""), age(now, top[1])), "",
+        return Verdict("busy", "%s %s" % (top[0].replace(".jsonl", "").replace(".json", ""), age(now, top[1])), "",
                        [_stamp_ev(s, top, now)], [])
     night = s.get("night")
     if night and night.get("state") == "running" and s.get("night_pid_alive"):
@@ -592,7 +790,7 @@ RULES = (rule_gone, rule_limited, rule_selector, rule_stuck_a, rule_stuck_b, rul
 
 def attributes(s, now, cfg):
     out = []
-    top = newest(stamps(s))
+    top = _agy_activity_at(s) if is_agy(s) else newest(stamps(s))
     if zone(s) in NOTICE and top is not None and now - top[1] <= cfg["quiet"]:
         out.append("past 80%")
     if s.get("dirty"):
@@ -744,8 +942,62 @@ def restart_line(session):
     return _restart(session)[0]
 
 
+def agy_resume_line(session):
+    """Paste-ready `cd <repo> && agy -r <cid>` for an Antigravity session, or `agy -r <cid>` without a path."""
+    cid = session.get("sid")
+    if not cid:
+        return None
+    repo = repo_path(session)
+    if repo:
+        return "cd %s && agy -r %s" % (shlex.quote(repo), shlex.quote(cid))
+    return "agy -r %s" % shlex.quote(cid)
+
+
 def _move(rank, sid, repo, text, paste=None):
     return {"rank": rank, "sid": sid, "repo": repo, "text": text, "paste": paste}
+
+
+def _agy_moves(session, verdict, name):
+    v, why = verdict.name, verdict.why
+    resume = agy_resume_line(session)
+    text, paste = None, None
+    if v == "stuck":
+        letter = why[1] if why.startswith("(") else ""
+        if letter == "c" and zone(session) == "RESPAWN":
+            pct = (session.get("meter") or {}).get("pct_context")
+            text = "%s stalled at RESPAWN (%s%%); resume and hand over via charter" % (name, pct)
+            paste = resume
+        elif letter == "c":
+            text = "%s is past its checkpoint and quiet; resume and update its charter" % name
+            paste = resume
+        elif letter == "b":
+            detail = why[4:] if why.startswith("(b) ") else why
+            text = "%s: %s; inspect or resume in its terminal" % (name, detail)
+            paste = resume
+        elif letter == "e":
+            night = session.get("night") or {}
+            res = night.get("resume") or []
+            text = "%s: night %s %s; %s" % (name, night.get("night"), night.get("state"),
+                                             "; ".join(res) or "the relay's status names its door")
+            paste = res[0] if res else resume
+        else:
+            text = "%s: %s" % (name, why)
+            paste = resume
+    elif v == "limited":
+        band = session.get("band") or {}
+        reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
+        text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
+    elif v == "waiting on you":
+        if why.startswith(SELECTOR):
+            text = "%s: %s; answer it in its terminal" % (name, why)
+        elif why.startswith("tool approval"):
+            text = "%s: %s; approve or deny in its terminal" % (name, why)
+        else:
+            text = "%s: %s; resume in its terminal" % (name, why)
+        paste = resume
+    if text is None:
+        return []
+    return [_move(RANK[v], session["sid"], session.get("repo_name"), text, paste)]
 
 
 def moves(session, verdict, name=None, now=None):
@@ -756,6 +1008,8 @@ def moves(session, verdict, name=None, now=None):
     """
     now = time.time() if now is None else now
     name = name or session.get("repo_name") or session["sid"][:8]
+    if is_agy(session):
+        return _agy_moves(session, verdict, name)
     v, why = verdict.name, verdict.why
     text, paste = None, None
     if v == "stuck":

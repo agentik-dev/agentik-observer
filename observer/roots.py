@@ -22,6 +22,11 @@ RELAY_OLD = "agent-relay"
 OBSERVER_ENV = "AGENTIK_OBSERVER_STATE"
 OBSERVER_NAME = "agentik-observer"
 
+HARNESS_ENV = "AGENTIK_HARNESS_STATE"
+HARNESS_NAME = "agentik-harness"
+
+AGY_DATA_ENV = "AGY_DATA_DIR"
+
 # How a root was found, as `resolve` reports it.
 BY_ENV = "env"
 BY_NAME = "name"
@@ -65,6 +70,10 @@ def resolve_observer():
     return resolve(OBSERVER_ENV, OBSERVER_NAME)
 
 
+def resolve_harness():
+    return resolve(HARNESS_ENV, HARNESS_NAME)
+
+
 def session_root():
     """The session plugin's state root, read only."""
     return resolve_session()[0]
@@ -75,6 +84,19 @@ def relay_root():
     return resolve_relay()[0]
 
 
+def harness_root():
+    """The harness's state root (Antigravity session meters and usage), read only."""
+    return resolve_harness()[0]
+
+
 def observer_root():
     """The observer's own state root, the one place it writes."""
     return resolve_observer()[0]
+
+
+def agy_data_dir():
+    """`$AGY_DATA_DIR` when set and not empty, else `~/.gemini/antigravity-cli`."""
+    override = os.environ.get(AGY_DATA_ENV)
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
