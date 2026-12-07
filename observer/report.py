@@ -239,9 +239,179 @@ def _urgency(v):
     return URGENCY.index(v.name) if v.name in URGENCY else len(URGENCY)
 
 
+TREE_BRANCH = "\u251c\u2500"
+TREE_LAST = "\u2514\u2500"
+
+
+def _top_ancestor(session, by_sid):
+    """Nearest top-level ancestor sid in `by_sid` when `session` has `parent_cid`; None otherwise."""
+    cur = session.get("parent_cid")
+    seen = {session["sid"]}
+    best = None
+    while cur and cur not in seen and cur in by_sid:
+        seen.add(cur)
+        best = cur
+        cur = by_sid[cur].get("parent_cid")
+    return best
+
+
+def child_counts(children, verdict_by_sid):
+    """Aggregate `{working, waiting, attention, done}` counts over `children`."""
+    counts = {"working": 0, "waiting": 0, "attention": 0, "done": 0}
+    for c in children or ():
+        v = verdict_by_sid.get(c["sid"])
+        name = v.name if v else "unknown"
+        if name == "gone":
+            counts["done"] += 1
+        elif name in ("busy", "waiting on a helper"):
+            counts["working"] += 1
+        elif name == "idle":
+            counts["waiting"] += 1
+        else:
+            counts["attention"] += 1
+    return counts
+
+
+def child_summary_text(counts, include_done=False):
+    """Compact summary string (`2 working, 1 waiting`, `3 completed`); empty when all zero."""
+    if not counts:
+        return ""
+    parts = []
+    if counts.get("attention"):
+        parts.append("%d needing attention" % counts["attention"])
+    if counts.get("working"):
+        parts.append("%d working" % counts["working"])
+    if counts.get("waiting"):
+        parts.append("%d waiting" % counts["waiting"])
+    if include_done and counts.get("done"):
+        parts.append("%d completed" % counts["done"])
+    return ", ".join(parts)
+
+
+def hierarchy(sessions, verdict_by_sid, all_sessions=None, show_all=False):
+    """Partition `sessions` into `(top_sessions, shown_children_by_sid, counts_by_sid)`.
+
+    Workers and subagents with a live/present parent Coordinator nest under that Coordinator;
+    killed/completed (`gone`) children are hidden unless `show_all` is True.
+    """
+    universe = all_sessions if all_sessions is not None else sessions
+    by_sid_all = {s["sid"]: s for s in universe}
+    by_sid_shown = {s["sid"]: s for s in sessions}
+
+    top_sessions = []
+    for s in sessions:
+        anc = _top_ancestor(s, by_sid_shown)
+        if anc is None:
+            top_sessions.append(s)
+
+    top_ids = {s["sid"] for s in top_sessions}
+    all_kids = {sid: [] for sid in top_ids}
+    for s in universe:
+        anc = _top_ancestor(s, by_sid_all)
+        if anc in top_ids:
+            all_kids[anc].append(s)
+
+    shown_kids = {}
+    counts = {}
+    for sid in top_ids:
+        kids = sorted(all_kids[sid], key=lambda c: (
+            _urgency(verdict_by_sid[c["sid"]]) if c["sid"] in verdict_by_sid else len(URGENCY),
+            c.get("worker_name") or c["sid"],
+        ))
+        counts[sid] = child_counts(kids, verdict_by_sid)
+        if show_all:
+            shown_kids[sid] = kids
+        else:
+            shown_kids[sid] = [c for c in kids if c["sid"] in by_sid_shown
+                               and verdict_by_sid[c["sid"]].name != "gone"]
+    return top_sessions, shown_kids, counts
+
+
+def is_designer_or_coordinator(session, children_map=None, counts_map=None):
+    """True for a project Designer/Planner (`*-hq`) or a `/swarm` / subagent Coordinator."""
+    sid = session["sid"]
+    if (children_map or {}).get(sid):
+        return True
+    c = (counts_map or {}).get(sid) or {}
+    if sum(c.values()) > 0:
+        return True
+    if session.get("is_swarm_coordinator"):
+        return True
+    repo_name = session.get("repo_name") or ""
+    if repo_name.endswith("-hq"):
+        return True
+    chain = session.get("chain") or ""
+    return chain.endswith("-orchestrator") or chain.endswith("-hq")
+
+
+def has_project_groups(top_sessions):
+    """True when at least one top-level session belongs to a multi-repo project tree."""
+    return any(s.get("project_tree") for s in top_sessions)
+
+
+def project_groups(top_sessions, verdict_by_sid, children_map=None, counts_map=None, by_urgency=False):
+    """Group `top_sessions` into `[(project_name, ordered_members), ...]` with Coordinators first."""
+    buckets = {}
+    for s in top_sessions:
+        proj = s.get("project") or s.get("repo_name") or "unassigned"
+        buckets.setdefault(proj, []).append(s)
+
+    label_map = names(top_sessions)
+    out = []
+    for proj, members in buckets.items():
+        ordered = sorted(
+            members,
+            key=lambda s: (
+                0 if is_designer_or_coordinator(s, children_map, counts_map) else 1,
+                _urgency(verdict_by_sid[s["sid"]]),
+                label_map.get(s["sid"], s["sid"]),
+            ),
+        )
+        min_urg = min(_urgency(verdict_by_sid[s["sid"]]) for s in ordered) if ordered else len(URGENCY)
+        out.append((min_urg, 1 if proj == "unassigned" else 0, proj, ordered))
+
+    if by_urgency:
+        out.sort(key=lambda item: (item[0], item[1], item[2]))
+    else:
+        out.sort(key=lambda item: (item[1], item[2]))
+    return [(proj, ordered) for _u, _un, proj, ordered in out]
+
+
+def fmt_quota_metrics(q):
+    """Format `5h: 25% (resets 1h00m) · 7d: 10% (-4% pace)` for one quota bucket."""
+    parts = []
+    if q.get("used_5h_pct") is None:
+        parts.append("5h: n/a")
+    else:
+        r5 = " (resets %s)" % q["reset_5h_in"] if q.get("reset_5h_in") else ""
+        parts.append("5h: %.0f%%%s" % (q["used_5h_pct"], r5))
+    if q.get("used_7d_pct") is not None:
+        if q.get("pace_delta_7d_pct") is not None:
+            delta = q["pace_delta_7d_pct"]
+            sign = "+" if delta >= 0 else ""
+            tail = " (%s%.0f%% pace)" % (sign, delta)
+        elif q.get("reset_7d_in"):
+            tail = " (resets %s)" % q["reset_7d_in"]
+        else:
+            tail = ""
+        parts.append("7d: %.0f%%%s" % (q["used_7d_pct"], tail))
+    return " \u00b7 ".join(parts)
+
+
+def quota_lines(quotas):
+    """Compact `USAGE / QUOTA` block for `report`; empty list when `quotas` is empty."""
+    if not quotas:
+        return []
+    out = ["USAGE / QUOTA"]
+    for q in quotas:
+        out.append("%s%s [%s] %s" % (PASTE_INDENT, q["label"], q["band"], fmt_quota_metrics(q)))
+    return out
+
+
 def session_lines(sessions, verdict_by_sid, now, budget):
-    label = names(sessions)
-    ordered = sorted(sessions, key=lambda s: (_urgency(verdict_by_sid[s["sid"]]), label[s["sid"]]))
+    top_sessions, _kids, _counts = hierarchy(sessions, verdict_by_sid)
+    label = names(top_sessions)
+    ordered = sorted(top_sessions, key=lambda s: (_urgency(verdict_by_sid[s["sid"]]), label[s["sid"]]))
     own = list(ordered)
     folded = []
     for group in FOLD:
@@ -261,27 +431,35 @@ def session_lines(sessions, verdict_by_sid, now, budget):
     return [text for text, _n in out]
 
 
-def lines(sessions, verdict_by_sid, moves, since, now, tools=()):
+def lines(sessions, verdict_by_sid, moves, since, now, tools=(), quotas=()):
     """The report, at most twelve lines, a You line and its paste line counted as one.
 
-    `sessions` are the live ones; `since` the look's start.
+    `sessions` are the live ones; `since` the look's start. When `quotas` is non-empty,
+    a compact `USAGE / QUOTA` block appears directly under the headline.
     """
-    cap = CAP - 3  # the headline, one session line and the Tools line keep their place
-    if len(session_lines(sessions, verdict_by_sid, now, 2)) > 1:
-        cap -= 1  # the sessions pass one line: `+N more in status` keeps its own under the first (ruling 2c)
+    top_sessions, _kids, _counts = hierarchy(sessions, verdict_by_sid)
+    q_lines = quota_lines(quotas)
+    q_top = 1 if q_lines else 0
+    cap = max(1, CAP - 3 - q_top)  # the headline, one session line and the Tools line keep their place
+    if len(session_lines(top_sessions, verdict_by_sid, now, 2)) > 1:
+        cap = max(1, cap - 1)  # the sessions pass one line: `+N more in status` keeps its own under the first
     you = you_lines(moves, paste=True, cap=cap)
-    budget = CAP - 2 - len(you_lines(moves, cap=cap))  # a You line and its paste line count as one
-    return ([headline(sessions, verdict_by_sid, now)] + you
-            + session_lines(sessions, verdict_by_sid, now, budget) + [tools_line(tools)])
+    budget = max(1, CAP - 2 - q_top - len(you_lines(moves, cap=cap)))
+    return ([headline(top_sessions, verdict_by_sid, now)] + q_lines + you
+            + session_lines(top_sessions, verdict_by_sid, now, budget) + [tools_line(tools)])
 
 
-def session_json(s, v, now):
+def session_json(s, v, now, children=None, verdict_by_sid=None, child_counts_val=None):
     charter = s.get("charter") or {}
     night = s.get("night")
     process = s.get("process") or {}
     meter = s.get("meter") or {}
-    return {
+    kid_objs = []
+    if children and verdict_by_sid:
+        kid_objs = [session_json(c, verdict_by_sid[c["sid"]], now) for c in children]
+    out = {
         "sid": s["sid"], "host": s.get("host", "claude"),
+        "project": s.get("project") or s.get("repo_name") or "unassigned",
         "repo": s.get("repo_name"), "repo_path": s.get("repo"), "cwd": s.get("cwd"),
         "chain": s.get("chain"), "model": s.get("model"), "zone": meter.get("zone"),
         "pct_context": meter.get("pct_context"), "pct_turns": meter.get("pct_turns"),
@@ -289,6 +467,11 @@ def session_json(s, v, now):
         "evidence": v.evidence, "attributes": v.attributes,
         "pid": process.get("pid"), "loop": process.get("loop"),
         "started": sources.iso(s.get("started")),
+        "parent_cid": s.get("parent_cid"),
+        "predecessor_cid": s.get("predecessor_cid"),
+        "lineage": s.get("lineage"),
+        "worker_name": s.get("worker_name"),
+        "children": kid_objs,
         "charter": {"path": charter.get("path"), "next_act": charter.get("next_act"),
                     "done": charter.get("done")} if charter else None,
         "night": {"night": night["night"], "state": night["state"], "reason": night["reason"],
@@ -300,13 +483,29 @@ def session_json(s, v, now):
         "open_questions": s.get("open_questions") or [],
         "commits": [{"sha": c[0], "subject": c[1]} for c in s.get("commits") or []],
     }
+    if child_counts_val and sum(child_counts_val.values()) > 0:
+        out["child_counts"] = child_counts_val
+    return out
 
 
-def render_json(sessions, verdict_by_sid, moves, since, now, tools=()):
+def projects_json(top_sessions, verdict_by_sid, children_map=None, counts_map=None):
+    """Ordered project summary objects for `--json`."""
+    grouped = project_groups(top_sessions, verdict_by_sid, children_map, counts_map, by_urgency=False)
+    return [{"project": proj, "sessions": [s["sid"] for s in members]} for proj, members in grouped]
+
+
+def render_json(sessions, verdict_by_sid, moves, since, now, tools=(), quotas=(), all_sessions=None):
+    top_sessions, kids_map, counts_map = hierarchy(sessions, verdict_by_sid, all_sessions=all_sessions)
     return {"now": sources.iso(now), "since": sources.iso(since),
-            "lines": lines(sessions, verdict_by_sid, moves, since, now, tools),
+            "lines": lines(sessions, verdict_by_sid, moves, since, now, tools, quotas=quotas),
+            "quotas": list(quotas or []),
             "you": sorted(moves, key=lambda m: m["rank"]),
-            "sessions": [session_json(s, verdict_by_sid[s["sid"]], now) for s in sessions],
+            "projects": projects_json(top_sessions, verdict_by_sid, kids_map, counts_map),
+            "sessions": [session_json(s, verdict_by_sid[s["sid"]], now,
+                                      children=kids_map.get(s["sid"]),
+                                      verdict_by_sid=verdict_by_sid,
+                                      child_counts_val=counts_map.get(s["sid"]))
+                         for s in top_sessions],
             "tools": list(tools)}
 
 
@@ -333,33 +532,76 @@ def _evidence_text(v):
     return WHOLE_SID.sub(r"\1", text)
 
 
-def table(sessions, verdict_by_sid, now, agents_present):
-    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers under their seat.
+def _child_label(child):
+    wname = child.get("worker_name")
+    if wname:
+        prefix = "@" if child.get("worker_role") == "swarm_worker" else ""
+        return "%s%s (%s)" % (prefix, wname, child["sid"][:8])
+    return child["sid"][:8]
+
+
+def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show_all=False):
+    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers and workers under their seat.
 
     The evidence column is cut at the verdict's width (`verdict.WHY_CUT`) with `…`, as the verdict
     column is; `status --json` keeps the whole text."""
+    top_sessions, kids_map, counts_map = hierarchy(sessions, verdict_by_sid,
+                                                   all_sessions=all_sessions, show_all=show_all)
+    use_projects = has_project_groups(top_sessions)
+    if use_projects:
+        grouped = project_groups(top_sessions, verdict_by_sid, kids_map, counts_map, by_urgency=False)
+        ordered_items = []
+        for proj, members in grouped:
+            ordered_items.append((proj, members))
+    else:
+        ordered_items = [(None, top_sessions)]
+
     rows = [("sid", "repo", "model", "zone", "verdict", "evidence")]
     extra = {}
-    for s in sessions:
-        v = verdict_by_sid[s["sid"]]
-        head = verdicts.label(v) + (" (%s)" % ", ".join(v.attributes) if v.attributes else "")
-        rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
-                     (s.get("meter") or {}).get("zone") or "-", head,
-                     verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
-        helpers = []
-        for h in s.get("helpers") or []:
-            at = sources.parse_iso(h.get("last_tool_at"))
-            helpers.append("  helper %s %s: %s; %s turns; %s %s" % (
-                str(h.get("id"))[:8], h.get("state"), h.get("what"), h.get("turns"),
-                h.get("last_tool") or "-", verdicts.age(now, at)))
-        if not agents_present and s.get("calls"):
-            helper = (s.get("helper_activity") or {}).get("at")
-            helpers.append("  helpers: %d open call%s; helper activity %s" % (
-                len(s["calls"]), "" if len(s["calls"]) == 1 else "s", verdicts.age(now, helper)))
-        extra[len(rows) - 1] = helpers
+    group_headers = {}
+    for proj, members in ordered_items:
+        if proj is not None:
+            group_headers[len(rows)] = "[%s]" % proj
+        for s in members:
+            v = verdict_by_sid[s["sid"]]
+            head = verdicts.label(v) + (" (%s)" % ", ".join(v.attributes) if v.attributes else "")
+            rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
+                         (s.get("meter") or {}).get("zone") or "-", head,
+                         verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
+            sublines = []
+            lin = s.get("lineage")
+            if lin and lin.get("label"):
+                hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
+                sublines.append("  lineage: %s%s" % (lin["label"], hbase))
+            kids = kids_map.get(s["sid"]) or []
+            counts = counts_map.get(s["sid"]) or {}
+            summary = child_summary_text(counts, include_done=True)
+            if kids:
+                if counts.get("done") and not show_all:
+                    sublines.append("  children: %s" % summary)
+                for idx, c in enumerate(kids):
+                    conn = TREE_LAST if idx == len(kids) - 1 else TREE_BRANCH
+                    cv = verdict_by_sid[c["sid"]]
+                    czone = (c.get("meter") or {}).get("zone") or "-"
+                    sublines.append("  %s %s  %s  %s  %s" % (
+                        conn, _child_label(c), model_short(c.get("model")), czone, verdicts.label(cv)))
+            elif summary:
+                sublines.append("  children: %s" % summary)
+            for h in s.get("helpers") or []:
+                at = sources.parse_iso(h.get("last_tool_at"))
+                sublines.append("  helper %s %s: %s; %s turns; %s %s" % (
+                    str(h.get("id"))[:8], h.get("state"), h.get("what"), h.get("turns"),
+                    h.get("last_tool") or "-", verdicts.age(now, at)))
+            if not agents_present and s.get("calls"):
+                helper = (s.get("helper_activity") or {}).get("at")
+                sublines.append("  helpers: %d open call%s; helper activity %s" % (
+                    len(s["calls"]), "" if len(s["calls"]) == 1 else "s", verdicts.age(now, helper)))
+            extra[len(rows) - 1] = sublines
     widths = [max(len(r[i]) for r in rows) for i in range(5)]
     out = []
     for i, row in enumerate(rows):
+        if i in group_headers:
+            out.append(group_headers[i])
         out.append("  ".join(cell.ljust(widths[j]) for j, cell in enumerate(row[:5])) + "  " + row[5])
         out.extend(extra.get(i, []))
     return [line.rstrip() for line in out]

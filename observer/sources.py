@@ -17,14 +17,21 @@ import math
 import os
 import re
 
-from observer import guard
+from observer import guard, roots
 
 ZONES = ("clear", "notice", "wind-down", "reserve", "exhausted")
 STAMPS = ("activity.json", "helper-activity.json", "turn-ended.json")
 UNTIMED = ("api-request-blob", "last-prompt", "mode", "permission-mode", "atis-latch",
            "file-history-snapshot", "ai-title", "cost-state")
 AGENTS = "agentik-agents"
+LSOF = "lsof"
+HARNESS = "agentik-harness"
 PS_ARGV = ["ps", "-axo", "pid,ppid,etime,command"]
+HARNESS_REFRESH_ARGV = ["agentik-harness", "band", "--refresh", "--json"]
+AGY_USAGE_ARGV = ["agy", "usage", "--json"]
+LSOF_TIMEOUT = 0.5
+USAGE_REFRESH_TIMEOUT = 8
+SEVEN_DAYS_SECONDS = 7 * 86400
 
 # claude's options that take the next word as their value; any other option is a flag
 CLAUDE_VALUED = ("--session-id", "--resume", "-r", "--model", "--permission-mode", "--settings",
@@ -284,8 +291,10 @@ def processes(ps_text):
             sid = (options.get("--conversation-id") or options.get("--session-id")
                    or options.get("--resume") or options.get("-r"))
             model = options.get("--model") or options.get("-m")
+            proc_cwd = options.get("--cwd") or options.get("--workspace") or options.get("--add-dir")
             row.update({"agy": True, "sid": sid if isinstance(sid, str) and SID.match(sid) else None,
                         "model": model if isinstance(model, str) else None,
+                        "cwd": proc_cwd if isinstance(proc_cwd, str) and proc_cwd else None,
                         "resumed": "--resume" in options or "-r" in options,
                         "prompt": prompt, "loop": None, "glob": None, "launcher": None})
     return rows
@@ -593,11 +602,107 @@ def newest_charter(cwd, pattern):
     return max(matches, key=lambda p: (natural(os.path.basename(p)), _mtime(p) or 0))
 
 
+_WORKTREE_MARK = os.sep + ".claude" + os.sep + "worktrees" + os.sep
+_DOT_IGNORE_SEGMENTS = frozenset({".gemini", ".claude", ".local", ".config"})
+_TEMP_PREFIXES = ("/tmp", "/private/tmp", "/var/tmp", "/var/folders", "/private/var/folders")
+_GENERIC_TREE_DIRS = frozenset({"", "/", "repos", "code", "src", "work", "git",
+                                "workspace", "workspaces", "home", "Users", "tmp",
+                                "var", "private", "opt", "f", "T"})
+
+
+def _strip_worktree_suffix(path):
+    """Strip `<repo>/.claude/worktrees/<branch>[/...]` back to `<repo>` when `<repo>` is not home."""
+    if _WORKTREE_MARK not in path:
+        return path
+    prefix = path.split(_WORKTREE_MARK, 1)[0]
+    home = os.path.abspath(os.path.expanduser("~"))
+    if prefix and prefix != home and prefix != os.path.realpath(home):
+        return prefix
+    return path
+
+
+def _under_any(path, prefixes):
+    for p in prefixes:
+        if not p:
+            continue
+        if path == p or path.startswith(p + os.sep):
+            return p
+    return None
+
+
+def _test_sandbox_roots(state_roots):
+    """Hermetic temp sandbox roots inferred from state roots inside `/tmp` or `/var/folders`."""
+    sandboxes = []
+    for sr in state_roots:
+        if not sr:
+            continue
+        for cand in (os.path.abspath(sr), os.path.realpath(os.path.abspath(sr))):
+            if not _under_any(cand, _TEMP_PREFIXES):
+                continue
+            parts = cand.split(os.sep)
+            for idx, part in enumerate(parts):
+                if part in ("f", "harness", "harness-absent", "agy-data", "agy-data-absent",
+                            "state", "session", "sessions", "observer"):
+                    root = os.sep.join(parts[:idx])
+                    if root and root not in _TEMP_PREFIXES and os.path.basename(root) != "T":
+                        if root not in sandboxes:
+                            sandboxes.append(root)
+                    break
+            else:
+                parent = os.path.dirname(cand)
+                if parent and parent not in _TEMP_PREFIXES and os.path.basename(parent) != "T":
+                    if parent not in sandboxes:
+                        sandboxes.append(parent)
+    return tuple(sandboxes)
+
+
+def is_ignored_workspace(path, allowed_sandboxes=(), state_roots=()):
+    """True when `path` sits inside dot-config directories, state roots, or scratch temp folders."""
+    if not isinstance(path, str) or not path or not path.startswith("/") or not _printable(path):
+        return True
+    norm = os.path.abspath(os.path.expanduser(path))
+    real = os.path.realpath(norm)
+    norm_base = _strip_worktree_suffix(norm)
+    real_base = _strip_worktree_suffix(real)
+
+    expanded_states = []
+    for sr in state_roots:
+        if sr:
+            a = os.path.abspath(os.path.expanduser(sr))
+            expanded_states.append(a)
+            expanded_states.append(os.path.realpath(a))
+    if _under_any(norm, expanded_states) or _under_any(real, expanded_states):
+        return True
+
+    for probe in (norm_base, real_base):
+        segs = set(probe.split(os.sep))
+        if segs & _DOT_IGNORE_SEGMENTS:
+            return True
+
+    if _under_any(norm_base, _TEMP_PREFIXES) or _under_any(real_base, _TEMP_PREFIXES):
+        if norm_base in _TEMP_PREFIXES or real_base in _TEMP_PREFIXES:
+            return True
+        matched_sb = _under_any(norm_base, allowed_sandboxes) or _under_any(real_base, allowed_sandboxes)
+        if not matched_sb:
+            return True
+        sb_real = os.path.realpath(matched_sb)
+        try:
+            rel = os.path.relpath(real_base, sb_real)
+        except ValueError:
+            return True
+        if rel in ("", ".") or rel.startswith("..") or rel.split(os.sep)[0] in ("tmp", "var", "private"):
+            return True
+    return False
+
+
 def find_repo(path):
-    """The nearest ancestor of path (itself included) holding `.git`; None without one."""
+    """The nearest ancestor of path (itself included) holding `.git`; None without one.
+
+    A `<repo>/.claude/worktrees/<branch>` worktree resolves to `<repo>` when `<repo>` holds `.git`.
+    """
     if not path:
         return None
-    probe = os.path.abspath(path)
+    probe = _strip_worktree_suffix(os.path.abspath(path))
     if not os.path.isdir(probe):
         probe = os.path.dirname(probe)
     while True:
@@ -607,6 +712,67 @@ def find_repo(path):
         if parent == probe:
             return None
         probe = parent
+
+
+def derive_project(workspace, repo=None, cache=None):
+    """Deterministically derive `(project, is_project_tree)` from `workspace` / `repo`.
+
+    If `<repo>` sits inside `<code>/<tree>/<repo>` where `<tree>` holds `CLAUDE.md`, `AGENTS.md`,
+    a sibling `*-hq` directory, or multiple sibling git repos (under a non-generic `<tree>`),
+    returns `(<tree>, True)`; otherwise `(os.path.basename(target), False)` or `("unassigned", False)`.
+    """
+    target = repo or workspace
+    if not isinstance(target, str) or not target:
+        return "unassigned", False
+    target = _strip_worktree_suffix(os.path.abspath(target))
+    base_name = os.path.basename(os.path.normpath(target))
+    if not base_name or base_name == os.sep:
+        return "unassigned", False
+
+    home = os.path.abspath(os.path.expanduser("~"))
+    home_real = os.path.realpath(home)
+
+    def _inspect_dir(dpath):
+        if cache is not None and dpath in cache:
+            return cache[dpath]
+        has_marker = (os.path.isfile(os.path.join(dpath, "CLAUDE.md"))
+                      or os.path.isfile(os.path.join(dpath, "AGENTS.md")))
+        has_hq = False
+        git_children = 0
+        try:
+            with os.scandir(dpath) as it:
+                for entry in it:
+                    if not entry.is_dir():
+                        continue
+                    if entry.name.endswith("-hq"):
+                        has_hq = True
+                    if git_children < 2 and os.path.exists(os.path.join(entry.path, ".git")):
+                        git_children += 1
+        except OSError:
+            pass
+        info = (has_marker, has_hq, git_children)
+        if cache is not None:
+            cache[dpath] = info
+        return info
+
+    # When `workspace` itself is a tree container (no `.git` of its own, holds `*-hq` or >=2 git repos)
+    if not os.path.exists(os.path.join(target, ".git")) and os.path.isdir(target):
+        t_marker, t_hq, t_git = _inspect_dir(target)
+        if t_marker or t_hq or t_git >= 2:
+            return base_name, True
+
+    tree_dir = os.path.dirname(target)
+    tree_name = os.path.basename(tree_dir)
+    if tree_dir and tree_dir not in ("/", home, home_real) and tree_name:
+        has_marker, has_hq, git_children = _inspect_dir(tree_dir)
+        if has_marker or has_hq:
+            return tree_name, True
+        if tree_name not in _GENERIC_TREE_DIRS:
+            code_dir = os.path.dirname(tree_dir)
+            code_name = os.path.basename(code_dir)
+            if code_name in ("code", "projects", "trees") or git_children >= 2:
+                return tree_name, True
+    return base_name, False
 
 
 QUESTION = re.compile(r"^## (\d+)\.\s*(.*)$")
@@ -910,6 +1076,25 @@ def ps_listing():
     return result.out if result.code == 0 else ""
 
 
+def lsof_cwds(pids, timeout=LSOF_TIMEOUT):
+    """Map `{pid: cwd}` for `pids` via `lsof -a -p <pids> -d cwd -Fn`; `{}` on timeout or absence."""
+    clean = sorted({int(p) for p in (pids or ()) if isinstance(p, int) and not isinstance(p, bool) and p > 0})
+    if not clean:
+        return {}
+    result = guard.run([LSOF, "-a", "-p", ",".join(str(p) for p in clean), "-d", "cwd", "-Fn"],
+                       timeout=timeout)
+    if result.code != 0 or not result.out:
+        return {}
+    out = {}
+    cur_pid = None
+    for raw in result.out.splitlines():
+        if raw.startswith("p") and raw[1:].isdigit():
+            cur_pid = int(raw[1:])
+        elif raw.startswith("n") and cur_pid is not None and raw[1:].startswith("/"):
+            out[cur_pid] = raw[1:]
+    return out
+
+
 # ---- antigravity (agentik-harness) -----------------------------------------
 
 def agy_session_ids(harness_root):
@@ -921,6 +1106,58 @@ def agy_session_ids(harness_root):
                       if os.path.isdir(os.path.join(harness_root, "sessions", n)))
     except OSError:
         return []
+
+
+def agy_brain_ids(data_dir):
+    """Conversation IDs under `<data_dir>/brain/<cid>` holding transcript or swarm state."""
+    if not data_dir:
+        return []
+    brain = os.path.join(data_dir, "brain")
+    out = []
+    try:
+        entries = list(os.scandir(brain))
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir() or not SID.match(entry.name):
+            continue
+        sys_dir = os.path.join(entry.path, ".system_generated")
+        if (os.path.isfile(os.path.join(sys_dir, "logs", "transcript.jsonl"))
+                or os.path.isdir(os.path.join(sys_dir, "swarm"))):
+            out.append(entry.name)
+    return sorted(out)
+
+
+def agy_launches(harness_root):
+    """Read `<harness_root>/launches/*.json` bindings from `agentik harness session`/`agy`."""
+    by_cid, by_pid, by_sup = {}, {}, {}
+    if not harness_root:
+        return by_cid, by_pid, by_sup
+    ldir = os.path.join(harness_root, "launches")
+    try:
+        names = sorted(os.listdir(ldir))
+    except OSError:
+        return by_cid, by_pid, by_sup
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        doc = read_json(os.path.join(ldir, name))
+        if not isinstance(doc, dict):
+            continue
+        cid = doc.get("conversation_id")
+        if not isinstance(cid, str) or not SID.match(cid):
+            continue
+        bound_at = _figure(doc.get("bound_at")) or 0.0
+        prev = by_cid.get(cid)
+        if prev is None or bound_at >= (prev.get("bound_at") or 0.0):
+            by_cid[cid] = dict(doc, bound_at=bound_at)
+        agy_pid = doc.get("agy_pid")
+        if isinstance(agy_pid, int) and not isinstance(agy_pid, bool) and agy_pid > 0:
+            by_pid[agy_pid] = cid
+        sup_pid = doc.get("supervisor_pid")
+        if isinstance(sup_pid, int) and not isinstance(sup_pid, bool) and sup_pid > 0:
+            by_sup[sup_pid] = cid
+    return by_cid, by_pid, by_sup
 
 
 def agy_bucket_for_model(model):
@@ -947,11 +1184,17 @@ def _parse_agy_usage_bucket(by_id, id_5h, id_7d):
     return {"used_5h": used_5h, "used_7d": used_7d, "reset_5h": reset_5h, "reset_7d": reset_7d}
 
 
-def agy_usage(harness_root):
-    """`<harness_root>/agy-usage.json`, normalized per bucket (`gemini`, `claude`); None when absent."""
-    if not harness_root:
+def agy_usage(harness_root, observer_root=None):
+    """`<harness_root>/agy-usage.json` (or fresher observer fallback), normalized per bucket; None when absent."""
+    candidates = []
+    if harness_root:
+        candidates.append(os.path.join(harness_root, "agy-usage.json"))
+    if observer_root:
+        candidates.append(os.path.join(observer_root, "agy-usage.json"))
+    present = [(p, _mtime(p) or 0.0) for p in candidates if os.path.isfile(p)]
+    if not present:
         return None
-    path = os.path.join(harness_root, "agy-usage.json")
+    path, mtime = max(present, key=lambda item: item[1])
     value = read_json(path)
     if not isinstance(value, dict):
         return None
@@ -977,9 +1220,271 @@ def agy_usage(harness_root):
     if not buckets:
         return None
     default = buckets.get("gemini") or buckets.get("claude")
-    return {"path": path, "mtime": _mtime(path), "buckets": buckets,
+    return {"path": path, "mtime": mtime, "buckets": buckets,
             "used_5h": default["used_5h"], "used_7d": default["used_7d"],
             "reset_5h": default["reset_5h"], "reset_7d": default["reset_7d"]}
+
+
+def refresh_agy_usage(harness_root=None):
+    """Refresh Antigravity quota snapshot via `agentik-harness` (or `agy usage --json` into observer state)."""
+    res = guard.run(HARNESS_REFRESH_ARGV, timeout=USAGE_REFRESH_TIMEOUT)
+    if res.code == 0:
+        return True
+    res2 = guard.run(AGY_USAGE_ARGV, timeout=USAGE_REFRESH_TIMEOUT)
+    if res2.code != 0 or not res2.out.strip():
+        return False
+    try:
+        doc = json.loads(res2.out)
+    except ValueError:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    try:
+        guard.write(os.path.join(roots.observer_root(), "agy-usage.json"), json.dumps(doc) + "\n")
+    except (guard.GuardError, OSError):
+        return False
+    return True
+
+
+def fmt_countdown(seconds):
+    """Compact countdown string (`1h00m`, `2d4h`, `15m`, `now`); None when `seconds` is None."""
+    if seconds is None:
+        return None
+    if seconds <= 0:
+        return "now"
+    sec = int(seconds)
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return "%dd%dh" % (days, hours)
+    if hours > 0:
+        return "%dh%02dm" % (hours, mins)
+    return "%dm" % max(1, mins)
+
+
+def classify_quota_bucket(bucket_id, label, used_5h, reset_5h, used_7d, reset_7d, now,
+                          source_path=None, window=None):
+    """Build one normalized multi-bucket quota entry (`band`, `5h`, `reset_in`, `7d`, `pace_delta`)."""
+    active_5h = used_5h is not None and (reset_5h is None or reset_5h > now)
+    active_7d = used_7d is not None and (reset_7d is None or reset_7d > now)
+    eff_5h = used_5h if active_5h else (None if window == NO_WINDOW or used_5h is None else 0.0)
+    eff_7d = used_7d if active_7d else (None if used_7d is None else 0.0)
+
+    pace_delta = None
+    if eff_7d is not None and reset_7d is not None and reset_7d > now:
+        rem_sec = max(0.0, min(float(SEVEN_DAYS_SECONDS), reset_7d - now))
+        elapsed = 1.0 - (rem_sec / float(SEVEN_DAYS_SECONDS))
+        pace_delta = round(eff_7d - elapsed, 4)
+
+    u5 = eff_5h if eff_5h is not None else 0.0
+    u7 = eff_7d if eff_7d is not None else 0.0
+    pd = pace_delta if pace_delta is not None else 0.0
+    if u5 >= 0.92 or u7 >= 0.95:
+        band_name = "reserve"
+    elif u5 >= 0.82 or u7 >= 0.85 or pd >= 0.15:
+        band_name = "conserve"
+    elif u5 >= 0.65 or pd >= 0.08:
+        band_name = "paced"
+    else:
+        band_name = "steady"
+
+    return {
+        "id": bucket_id,
+        "label": label,
+        "band": band_name,
+        "window": window,
+        "used_5h": eff_5h,
+        "used_5h_pct": round(eff_5h * 100.0, 1) if eff_5h is not None else None,
+        "reset_5h": iso(reset_5h) if reset_5h is not None else None,
+        "reset_5h_in": fmt_countdown((reset_5h - now) if reset_5h is not None else None),
+        "used_7d": eff_7d,
+        "used_7d_pct": round(eff_7d * 100.0, 1) if eff_7d is not None else None,
+        "reset_7d": iso(reset_7d) if reset_7d is not None else None,
+        "reset_7d_in": fmt_countdown((reset_7d - now) if reset_7d is not None else None),
+        "pace_delta_7d": pace_delta,
+        "pace_delta_7d_pct": round(pace_delta * 100.0, 1) if pace_delta is not None else None,
+        "source": source_path,
+    }
+
+
+def _parse_measure_rate_limits(doc, path, now):
+    """Extract `{at, used_5h, reset_5h, used_7d, reset_7d, path}` from a Claude `measure.json`."""
+    if not isinstance(doc, dict):
+        return None
+    rl = doc.get("rateLimits")
+    if rl is None:
+        return None
+    at = parse_iso(doc.get("at"))
+    if at is None:
+        at = epoch(doc.get("at")) or _mtime(path)
+    used_5h = reset_5h = used_7d = reset_7d = None
+
+    def _pct_to_frac(val):
+        num = _figure(val)
+        if num is None:
+            return None
+        return round(max(0.0, min(1.0, num / 100.0)), 4)
+
+    if isinstance(rl, list):
+        for item in rl:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").lower()
+            pct = item.get("percentUsed")
+            frac = _pct_to_frac(pct) if pct is not None else _figure(item.get("used"))
+            res = parse_iso(item.get("resetsAt") or item.get("reset_time"))
+            if kind in ("five_hour", "5h", "fivehour"):
+                used_5h, reset_5h = frac, res
+            elif kind in ("seven_day", "7d", "sevenday", "weekly"):
+                used_7d, reset_7d = frac, res
+    elif isinstance(rl, dict):
+        for key, target in (("five_hour", "5h"), ("fiveHour", "5h"), ("5h", "5h"),
+                            ("seven_day", "7d"), ("sevenDay", "7d"), ("7d", "7d")):
+            sub = rl.get(key)
+            if not isinstance(sub, dict):
+                continue
+            pct = sub.get("percentUsed")
+            frac = _pct_to_frac(pct) if pct is not None else _figure(sub.get("used"))
+            res = parse_iso(sub.get("resetsAt") or sub.get("reset_time"))
+            if target == "5h" and used_5h is None:
+                used_5h, reset_5h = frac, res
+            elif target == "7d" and used_7d is None:
+                used_7d, reset_7d = frac, res
+
+    if used_5h is None and used_7d is None:
+        return None
+    # Drop historical measure snapshots whose windows all expired and whose write is past 7 days.
+    future_reset = any(r is not None and r > now for r in (reset_5h, reset_7d))
+    if not future_reset and at is not None and now - at > SEVEN_DAYS_SECONDS:
+        return None
+    return {"at": at or 0.0, "used_5h": used_5h, "reset_5h": reset_5h,
+            "used_7d": used_7d, "reset_7d": reset_7d, "path": path, "window": None}
+
+
+def _parse_band_quota(doc, path, now):
+    """Extract `{at, used_5h, reset_5h, used_7d, reset_7d, path, window}` from `band.json`."""
+    if not isinstance(doc, dict):
+        return None
+    at = parse_iso(doc.get("at")) or epoch(doc.get("at")) or _mtime(path)
+    p5 = _figure(doc.get("P"))
+    p7 = _figure(doc.get("P7"))
+    if p5 is None and p7 is None:
+        return None
+    window = doc.get("window") if isinstance(doc.get("window"), str) else None
+    bound = str(doc.get("bound") or "")
+    resets_at = parse_iso(doc.get("resetsAt")) or parse_iso(doc.get("until"))
+    used_5h = round(max(0.0, min(1.0, p5 / 100.0)), 4) if p5 is not None and window != NO_WINDOW else None
+    used_7d = round(max(0.0, min(1.0, p7 / 100.0)), 4) if p7 is not None else None
+    if window == NO_WINDOW or bound == "seven_day":
+        reset_5h, reset_7d = None, resets_at
+    else:
+        reset_5h, reset_7d = resets_at, None
+    future_reset = any(r is not None and r > now for r in (reset_5h, reset_7d))
+    if not future_reset and at is not None and now - at > SEVEN_DAYS_SECONDS:
+        return None
+    return {"at": at or 0.0, "used_5h": used_5h, "reset_5h": reset_5h,
+            "used_7d": used_7d, "reset_7d": reset_7d, "path": path, "window": window}
+
+
+def claude_code_quota(session_roots_list, now):
+    """Freshest standalone Claude Code quota snapshot across `session_roots_list`; None when absent."""
+    measures = []
+    bands = []
+    for sroot in session_roots_list or ():
+        if not sroot or not os.path.isdir(sroot):
+            continue
+        for rel in (os.path.join("admission", "band.json"), "band.json"):
+            bpath = os.path.join(sroot, rel)
+            if os.path.isfile(bpath):
+                parsed = _parse_band_quota(read_json(bpath), bpath, now)
+                if parsed is not None:
+                    bands.append(parsed)
+        sdir = os.path.join(sroot, "sessions")
+        try:
+            entries = list(os.scandir(sdir))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            mpath = os.path.join(entry.path, "measure.json")
+            if not os.path.isfile(mpath):
+                continue
+            parsed = _parse_measure_rate_limits(read_json(mpath), mpath, now)
+            if parsed is not None:
+                measures.append(parsed)
+
+    best_m = max(measures, key=lambda x: x["at"]) if measures else None
+    best_b = max(bands, key=lambda x: x["at"]) if bands else None
+    if best_m is None and best_b is None:
+        return None
+    if best_m is not None and (best_b is None or best_m["at"] >= best_b["at"] - 300):
+        chosen = dict(best_m)
+        if best_b is not None and abs(best_b["at"] - best_m["at"]) <= SEVEN_DAYS_SECONDS:
+            if chosen["used_5h"] is None and best_b["window"] != NO_WINDOW:
+                chosen["used_5h"] = best_b["used_5h"]
+            if chosen["reset_5h"] is None:
+                chosen["reset_5h"] = best_b["reset_5h"]
+            if chosen["used_7d"] is None:
+                chosen["used_7d"] = best_b["used_7d"]
+            if chosen["reset_7d"] is None:
+                chosen["reset_7d"] = best_b["reset_7d"]
+        return chosen
+    chosen = dict(best_b)
+    if best_m is not None and abs(best_b["at"] - best_m["at"]) <= SEVEN_DAYS_SECONDS:
+        if chosen["reset_7d"] is None and best_m["reset_7d"] is not None and best_m["reset_7d"] > now:
+            chosen["reset_7d"] = best_m["reset_7d"]
+        if chosen["used_7d"] is None:
+            chosen["used_7d"] = best_m["used_7d"]
+    return chosen
+
+
+def quotas(harness_root, session_roots_list, now, observer_root=None, include_standalone=False):
+    """Normalized multi-bucket quota rows (`gemini`, `claude (agy)`, `claude (code)`); `[]` when unconfigured."""
+    usage = agy_usage(harness_root, observer_root=observer_root)
+    harness_present = bool(harness_root and os.path.isdir(harness_root))
+    multi_roots = len(session_roots_list or ()) > 1
+    env_forced = os.environ.get("AGENTIK_OBSERVER_QUOTAS") == "1"
+    if not (usage or harness_present or multi_roots or include_standalone or env_forced):
+        return []
+
+    out = []
+    buckets = (usage or {}).get("buckets") or {}
+    agy_mtime = (usage or {}).get("mtime") or 0.0
+    if "gemini" in buckets:
+        g = buckets["gemini"]
+        out.append(classify_quota_bucket(
+            "gemini", "gemini", g["used_5h"], g["reset_5h"], g["used_7d"], g["reset_7d"],
+            now, source_path=usage["path"],
+        ))
+    cl_agy = buckets.get("claude")
+    if cl_agy is not None:
+        out.append(classify_quota_bucket(
+            "claude_agy", "claude (agy)", cl_agy["used_5h"], cl_agy["reset_5h"],
+            cl_agy["used_7d"], cl_agy["reset_7d"], now, source_path=usage["path"],
+        ))
+
+    cc = claude_code_quota(session_roots_list, now)
+    if cc is not None:
+        show_cc = cl_agy is None
+        if not show_cc:
+            fresher = cc["at"] > agy_mtime + 5
+            distinct = (
+                cc.get("window") == NO_WINDOW
+                or abs((cc["used_5h"] if cc["used_5h"] is not None else -1.0)
+                       - (cl_agy["used_5h"] if cl_agy["used_5h"] is not None else -1.0)) >= 0.01
+                or abs((cc["used_7d"] if cc["used_7d"] is not None else -1.0)
+                       - (cl_agy["used_7d"] if cl_agy["used_7d"] is not None else -1.0)) >= 0.01
+            )
+            show_cc = fresher or distinct
+        if show_cc:
+            out.append(classify_quota_bucket(
+                "claude_code", "claude (code)", cc["used_5h"], cc["reset_5h"],
+                cc["used_7d"], cc["reset_7d"], now, source_path=cc["path"],
+                window=cc.get("window"),
+            ))
+    return out
 
 
 def _agy_mark(mark, ratio):
@@ -1010,6 +1515,18 @@ def _abs_path(value):
     if isinstance(value, str) and value.startswith("/") and _printable(value):
         return value
     return None
+
+
+def _pos_int(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _str_list(value):
+    if not isinstance(value, list):
+        return []
+    return [s.strip() for s in value if isinstance(s, str) and s.strip() and _printable(s)]
 
 
 def agy_session_dir(harness_root, cid):
@@ -1045,9 +1562,15 @@ def agy_session_dir(harness_root, cid):
                  or parse_iso(raw.get("updated_at"))
                  or parse_iso(raw.get("ts"))
                  or _mtime(meter_path))
+        started_at = (epoch(raw.get("started_at_epoch"))
+                      or parse_iso(raw.get("started_at"))
+                      or parse_iso(raw.get("started")))
         running_sub = raw.get("running_subagents")
         if isinstance(running_sub, bool) or not isinstance(running_sub, int) or running_sub < 0:
             running_sub = 0
+        swarm_waves = raw.get("swarm_waves")
+        if isinstance(swarm_waves, bool) or not isinstance(swarm_waves, int) or swarm_waves < 0:
+            swarm_waves = 0
         reset_5h = parse_iso(raw.get("reset_5h"))
         if reset_5h is None:
             reset_5h = epoch(raw.get("reset_5h"))
@@ -1057,16 +1580,29 @@ def agy_session_dir(harness_root, cid):
             if isinstance(val, str) and val:
                 cwd = val
                 break
+        parent_cid = (_cid(raw.get("parent_cid"), cid)
+                      or _cid(raw.get("parentConversationId"), cid))
         out["meter"] = {
             "handover_state": raw.get("handover_state") if isinstance(raw.get("handover_state"), str) else None,
             "successor_cid": _cid(raw.get("successor_cid"), cid),
             "predecessor_cid": _cid(raw.get("predecessor_cid"), cid),
+            "parent_cid": parent_cid,
             "handover_path": _abs_path(raw.get("handover_path")),
             "handed_over_at": epoch(raw.get("handed_over_at")),
             "handover_requested_at": epoch(raw.get("handover_requested_at")),
             "handover_mode": _mode(raw.get("handover_mode")),
             "session_mode": _mode(raw.get("session_mode")),
+            "tags": _str_list(raw.get("tags")),
+            "swarm_worker_names": _str_list(raw.get("swarm_worker_names")),
+            "swarm_active": bool(raw.get("swarm_active", False)),
+            "swarm_waves": swarm_waves,
+            "swarm_worker": bool(raw.get("swarm_worker", False)),
+            "worker_name": raw.get("worker_name") if isinstance(raw.get("worker_name"), str) and raw["worker_name"] else None,
+            "worker_role": raw.get("worker_role") if isinstance(raw.get("worker_role"), str) and raw["worker_role"] else None,
+            "agy_pid": _pos_int(raw.get("agy_pid")),
+            "client_pid": _pos_int(raw.get("client_pid")),
             "conversation_id": raw.get("conversation_id") or cid,
+            "conversation_title": raw.get("conversation_title") if isinstance(raw.get("conversation_title"), str) else None,
             "workspace": raw.get("workspace") if isinstance(raw.get("workspace"), str) else None,
             "repo": raw.get("repo") if isinstance(raw.get("repo"), str) else None,
             "cwd": cwd,
@@ -1085,6 +1621,7 @@ def agy_session_dir(harness_root, cid):
             "used_5h": _figure(raw.get("used_5h")),
             "used_7d": _figure(raw.get("used_7d")),
             "reset_5h_at": reset_5h,
+            "started_at": started_at,
             "ts_at": ts_at,
         }
     elif raw is not None:
@@ -1094,11 +1631,150 @@ def agy_session_dir(harness_root, cid):
     return out
 
 
+def agy_swarm(data_dir, cid):
+    """Read `<data_dir>/brain/<cid>/.system_generated/swarm/` (`plan.json`, `members.json`, `board.jsonl`)."""
+    if not data_dir or not cid:
+        return None
+    sdir = os.path.join(data_dir, "brain", cid, ".system_generated", "swarm")
+    if not os.path.isdir(sdir):
+        return None
+    plan = read_json(os.path.join(sdir, "plan.json"))
+    members_doc = read_json(os.path.join(sdir, "members.json"))
+    swarm_doc = read_json(os.path.join(sdir, "swarm.json"))
+    board_path = os.path.join(sdir, "board.jsonl")
+    last_board_at = _mtime(board_path) if os.path.isfile(board_path) else None
+    if os.path.isfile(board_path):
+        try:
+            blines = guard.read_tail(board_path, 16384)
+        except OSError:
+            blines = []
+        for bline in reversed(blines):
+            brow = _row(bline)
+            if brow is None:
+                continue
+            bat = parse_iso(brow.get("created_at") or brow.get("time"))
+            if bat is not None:
+                last_board_at = bat
+                break
+
+    if not any((isinstance(plan, dict), isinstance(members_doc, dict),
+                isinstance(swarm_doc, dict), last_board_at is not None)):
+        return None
+
+    goal = (plan.get("goal") if isinstance(plan, dict) else None) or {}
+    tasks = (plan.get("tasks") if isinstance(plan, dict) and isinstance(plan.get("tasks"), dict) else {})
+    title = (goal.get("title") if isinstance(goal, dict) and isinstance(goal.get("title"), str) else None)
+    if not title and isinstance(members_doc, dict) and isinstance(members_doc.get("title"), str):
+        title = members_doc["title"]
+    goal_line = goal.get("line") if isinstance(goal, dict) and isinstance(goal.get("line"), str) else None
+
+    workers = {}
+    raw_members = members_doc.get("members") if isinstance(members_doc, dict) else None
+    if isinstance(raw_members, dict):
+        for name, info in sorted(raw_members.items()):
+            if not isinstance(info, dict):
+                continue
+            role = str(info.get("role") or "worker")
+            wcid = _cid(info.get("conversation_id") or info.get("conversationId"), cid)
+            if role == "coordinator" or name == "coordinator":
+                continue
+            phase = str(info.get("phase") or info.get("desired_state") or "").upper()
+            desired = str(info.get("desired_state") or "").upper()
+            killed = bool(info.get("killed")) or phase == "KILLED" or desired == "KILLED"
+            workers[name] = {
+                "name": name,
+                "cid": wcid,
+                "role": "swarm_worker",
+                "phase": phase or "UNKNOWN",
+                "killed": killed,
+                "model": info.get("model") or info.get("applied_model") or info.get("desired_model"),
+                "task": tasks.get(name) if isinstance(tasks.get(name), str) else None,
+            }
+    for tname, tdesc in sorted(tasks.items()):
+        if isinstance(tname, str) and tname not in workers and tname != "coordinator":
+            workers[tname] = {
+                "name": tname,
+                "cid": None,
+                "role": "swarm_worker",
+                "phase": "PLANNED",
+                "killed": False,
+                "model": None,
+                "task": tdesc if isinstance(tdesc, str) else None,
+            }
+
+    return {
+        "path": sdir,
+        "title": title,
+        "goal_line": goal_line,
+        "tasks": {k: v for k, v in tasks.items() if isinstance(k, str) and isinstance(v, str)},
+        "workers": workers,
+        "active_names": [w["name"] for w in workers.values() if not w["killed"]],
+        "killed_names": [w["name"] for w in workers.values() if w["killed"]],
+        "last_board_at": last_board_at,
+    }
+
+
 def agy_transcript_path(data_dir, cid):
     """`<data_dir>/brain/<cid>/.system_generated/logs/transcript.jsonl`; None when inputs empty."""
     if not data_dir or not cid:
         return None
     return os.path.join(data_dir, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+
+
+_SENDER_CID_RE = re.compile(r"\bsender=([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\b")
+_CALLER_CID_RE = re.compile(
+    r'invoked by a caller agent \(name: "[^"]*", id: "([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"\)'
+)
+_SUBAGENT_JSON_RE = re.compile(r"\{[^{}]*\"conversationId\"\s*:\s*\"[0-9a-fA-F-]{36}\"[^{}]*\}", re.DOTALL)
+_FILE_URI_RE = re.compile(r"file://(/[^\"\s<>]+)")
+_GIT_C_RE = re.compile(r"\bgit\s+-C\s+([^\s\"';&|]+)")
+_CD_PATH_RE = re.compile(r"(?:^|&&|;)\s*cd\s+['\"]?(/[^'\"\s;&|]+)")
+_GOAL_CMD_RE = re.compile(r"(?:^|\s|<USER_REQUEST>\s*)/goal(?:\s|$|\n)|/goal is a \[Slash Command\]")
+_SWARM_CMD_RE = re.compile(r"(?:^|\s|<USER_REQUEST>\s*)/swarm(?:\s|$|\n)|/swarm is a \[Slash Command\]")
+
+
+def _unquote_arg(value):
+    """Unwrap JSON-encoded tool_calls arg values (`'\"foo\"'` -> `'foo'`)."""
+    if isinstance(value, str) and len(value) >= 2 and value[0] in ('"', "[", "{"):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _extract_generic_json_objects(content):
+    """Parse JSON objects embedded in a GENERIC tool result string."""
+    if not isinstance(content, str) or "{" not in content:
+        return []
+    objs = []
+    for line in content.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    objs.append(parsed)
+            except ValueError:
+                pass
+    if not objs:
+        idx = content.find("{")
+        ridx = content.rfind("}")
+        if 0 <= idx < ridx:
+            try:
+                parsed = json.loads(content[idx:ridx + 1])
+                if isinstance(parsed, dict):
+                    objs.append(parsed)
+            except ValueError:
+                pass
+    for match in _SUBAGENT_JSON_RE.finditer(content):
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict) and parsed not in objs:
+                objs.append(parsed)
+        except ValueError:
+            pass
+    return objs
 
 
 def agy_transcript(path, cap=guard.TAIL_CAP):
@@ -1132,6 +1808,23 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     direct_approval = None
     last_error = None
 
+    is_goal = False
+    is_swarm_coordinator = False
+    is_swarm_worker = False
+    caller_cid = None
+    pending_subagent_roles = []
+    spawned_by_cid = {}
+    killed_names = set()
+    killed_cids = set()
+    kill_all_subagents = False
+    workspace_hints = []
+
+    def _add_hint(cand):
+        if isinstance(cand, str) and cand.startswith("/") and _printable(cand):
+            if cand in workspace_hints:
+                workspace_hints.remove(cand)
+            workspace_hints.append(cand)
+
     for i, row in enumerate(rows):
         at = parse_iso(row.get("created_at") or row.get("timestamp"))
         if at is None:
@@ -1140,6 +1833,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
             last_at = at
         rtype = row.get("type") or ""
         status = str(row.get("status") or "").upper()
+        content_str = str(row.get("content") or "")
 
         if rtype == "PLANNER_RESPONSE":
             if isinstance(row.get("model"), str) and row["model"]:
@@ -1153,6 +1847,47 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                     tokens = exact
             calls = [c for c in (row.get("tool_calls") or [])
                      if isinstance(c, dict) and isinstance(c.get("name"), str)]
+            pending_subagent_roles = []
+            for call in calls:
+                cname = call["name"]
+                cargs = call.get("args") if isinstance(call.get("args"), dict) else {}
+                if cname == "swarm":
+                    act = _unquote_arg(cargs.get("action"))
+                    if act in ("add", "title", "status"):
+                        is_swarm_coordinator = True
+                    elif act == "kill":
+                        kname = _unquote_arg(cargs.get("name"))
+                        if isinstance(kname, str) and kname:
+                            killed_names.add(kname)
+                elif cname == "invoke_subagent":
+                    role_val = _unquote_arg(cargs.get("Role")) or _unquote_arg(cargs.get("TypeName"))
+                    model_val = _unquote_arg(cargs.get("Model"))
+                    pending_subagent_roles.append((
+                        role_val if isinstance(role_val, str) else "subagent",
+                        model_val if isinstance(model_val, str) and model_val != "inherit" else None,
+                    ))
+                elif cname == "manage_subagents":
+                    act = _unquote_arg(cargs.get("Action"))
+                    if act == "kill_all":
+                        kill_all_subagents = True
+                    elif act == "kill":
+                        cids_arg = _unquote_arg(cargs.get("ConversationIds"))
+                        if isinstance(cids_arg, list):
+                            for kcid in cids_arg:
+                                if isinstance(kcid, str) and SID.match(kcid):
+                                    killed_cids.add(kcid)
+                elif cname in ("read_file", "edit_file", "write_file", "run_workflow"):
+                    for pkey in ("Path", "Cwd", "ScriptPath"):
+                        pval = _unquote_arg(cargs.get(pkey))
+                        if isinstance(pval, str) and pval.startswith("/"):
+                            _add_hint(pval)
+                elif cname == "run_command":
+                    cmdline = _unquote_arg(cargs.get("CommandLine"))
+                    if isinstance(cmdline, str):
+                        for m in _GIT_C_RE.finditer(cmdline):
+                            _add_hint(m.group(1))
+                        for m in _CD_PATH_RE.finditer(cmdline):
+                            _add_hint(m.group(1))
             last_planner = (i, at or last_at, status, calls)
             generic_done = 0
             generic_running = []
@@ -1169,19 +1904,83 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
             user_turns += 1
             if at is not None:
                 last_user_at = at
+            if _GOAL_CMD_RE.search(content_str):
+                is_goal = True
+            if _SWARM_CMD_RE.search(content_str):
+                is_swarm_coordinator = True
+            for m in _FILE_URI_RE.finditer(content_str):
+                _add_hint(m.group(1))
             last_user_idx = i
             last_error = None
             direct_ask = None
             direct_approval = None
         elif rtype == "SYSTEM_MESSAGE":
             last_system_idx = i
+            if "[swarm]" in content_str or "[board]" in content_str:
+                if not is_swarm_coordinator:
+                    is_swarm_worker = True
+            if user_turns == 0 and caller_cid is None:
+                m_call = _CALLER_CID_RE.search(content_str) or _SENDER_CID_RE.search(content_str)
+                if m_call and SID.match(m_call.group(1)):
+                    caller_cid = m_call.group(1)
         elif rtype == "ASK_QUESTION":
             direct_ask = (at or last_at) if status != "DONE" else None
         elif rtype == "GENERIC":
+            for m in _FILE_URI_RE.finditer(content_str):
+                _add_hint(m.group(1))
+            for obj in _extract_generic_json_objects(content_str):
+                # `invoke_subagent` output: `{"conversationId": "...", "workspaceUris": [...]}`
+                sub_cid = obj.get("conversationId")
+                if isinstance(sub_cid, str) and SID.match(sub_cid):
+                    role_label, sub_model = (pending_subagent_roles.pop(0)
+                                             if pending_subagent_roles else ("subagent", None))
+                    ws_uris = obj.get("workspaceUris") if isinstance(obj.get("workspaceUris"), list) else []
+                    ws_first = None
+                    for uri in ws_uris:
+                        if isinstance(uri, str) and uri.startswith("file:///"):
+                            ws_first = uri[len("file://"):]
+                            _add_hint(ws_first)
+                            break
+                    spawned_by_cid[sub_cid] = {
+                        "cid": sub_cid,
+                        "kind": "subagent",
+                        "name": role_label,
+                        "model": sub_model,
+                        "workspace": ws_first,
+                        "killed": False,
+                    }
+                # `swarm` `add` output: `{"status": "added", "name": "...", "conversation_id": "..."}`
+                sw_cid = obj.get("conversation_id")
+                if isinstance(sw_cid, str) and SID.match(sw_cid) and obj.get("name"):
+                    is_swarm_coordinator = True
+                    wname = str(obj["name"])
+                    killed_names.discard(wname)
+                    spawned_by_cid[sw_cid] = {
+                        "cid": sw_cid,
+                        "kind": "swarm",
+                        "name": wname,
+                        "model": obj.get("model") or obj.get("model_display_name"),
+                        "workspace": None,
+                        "killed": obj.get("status") == "killed",
+                    }
+                if isinstance(obj.get("workers"), list):
+                    is_swarm_coordinator = True
+                    for wobj in obj["workers"]:
+                        if isinstance(wobj, dict) and isinstance(wobj.get("conversation_id"), str) and SID.match(wobj["conversation_id"]):
+                            wname = str(wobj.get("name") or wobj["conversation_id"][:8])
+                            killed_names.discard(wname)
+                            spawned_by_cid[wobj["conversation_id"]] = {
+                                "cid": wobj["conversation_id"],
+                                "kind": "swarm",
+                                "name": wname,
+                                "model": wobj.get("model") or wobj.get("model_display_name"),
+                                "workspace": None,
+                                "killed": wobj.get("status") == "killed",
+                            }
             if row.get("tool_confirmation_pending") is True or status in AGY_WAITING_STATUSES:
-                generic_waiting.append((at or last_at, status, str(row.get("content") or "")))
+                generic_waiting.append((at or last_at, status, content_str))
             elif status == "RUNNING":
-                generic_running.append((at or last_at, str(row.get("content") or "")))
+                generic_running.append((at or last_at, content_str))
             elif status == "DONE":
                 generic_done += 1
             elif status == "ERROR":
@@ -1192,6 +1991,12 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         if row.get("tool_confirmation_pending") is True:
             tool_name = row.get("tool") if isinstance(row.get("tool"), str) else None
             direct_approval = {"tool": tool_name, "at": at or last_at}
+
+    for entry in spawned_by_cid.values():
+        if entry["cid"] in killed_cids or entry["name"] in killed_names:
+            entry["killed"] = True
+        elif kill_all_subagents and entry["kind"] == "subagent":
+            entry["killed"] = True
 
     active_planner = last_planner is not None and last_planner[0] > last_user_idx
     open_ask_question = None
@@ -1234,7 +2039,8 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
             if cmd_calls and (generic_done < len(p_calls) or generic_running):
                 chosen = next((c for c in reversed(cmd_calls) if c["name"] == "run_command"), cmd_calls[-1])
                 args = chosen.get("args") if isinstance(chosen.get("args"), dict) else {}
-                cmd_str = args.get("CommandLine") if isinstance(args.get("CommandLine"), str) else None
+                cmd_str = _unquote_arg(args.get("CommandLine"))
+                cmd_str = cmd_str if isinstance(cmd_str, str) else None
                 cmd_at = (generic_running[-1][0] if generic_running else None) or p_at or last_at
                 open_command = {"tool": chosen["name"], "command": cmd_str, "at": cmd_at}
         if not p_calls and p_status == "DONE" and last_error is None and last_system_idx < p_idx:
@@ -1254,6 +2060,12 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         "error": last_error,
         "user_turns": user_turns,
         "last_user_at": last_user_at,
+        "is_goal": is_goal,
+        "is_swarm_coordinator": is_swarm_coordinator,
+        "is_swarm_worker": is_swarm_worker and not is_swarm_coordinator,
+        "caller_cid": caller_cid,
+        "spawned_children": list(spawned_by_cid.values()),
+        "workspace_hints": list(reversed(workspace_hints)),
     }
 
 
@@ -1334,19 +2146,204 @@ def _newest_at(session):
     return max(times) if times else None
 
 
-def _link_successors(out, agys):
-    """Set each session's `successor`: None without a `successor_cid`, else `{cid, exists, attached, active, at}`.
+def _link_lineage_and_parents(raw_by_cid):
+    """Link `predecessor_cid <-> successor_cid` lineage and `/swarm` / subagent `parent_cid`."""
+    # 1. Reverse successor -> predecessor linkage & handover_path inheritance
+    for cid, rec in sorted(raw_by_cid.items()):
+        meter = rec["meter"]
+        succ_cid = meter.get("successor_cid")
+        if succ_cid and succ_cid in raw_by_cid and succ_cid != cid:
+            succ_rec = raw_by_cid[succ_cid]
+            if not succ_rec["meter"].get("predecessor_cid"):
+                succ_rec["meter"]["predecessor_cid"] = cid
+            if not succ_rec["meter"].get("handover_path") and meter.get("handover_path"):
+                succ_rec["meter"]["handover_path"] = meter["handover_path"]
 
-    `attached` is a live `agy` process carrying the successor's cid. `active` is attached, or the owner has
-    taken it over without a process the listing shows, and the predecessor is superseded (design/46
-    section 4.2 row 4). An `unattended` successor (its meter's `session_mode`, else the predecessor's
-    `handover_mode`) works at once, so a stamp of its own later than the handover by SUCCESSOR_SETTLE is
-    use. Any other successor is parked by its orient-and-park turn, which may run long, and a later hook
-    stamp is not the owner: it is active only attached or after a second user turn in its transcript.
-    """
+    for cid, rec in sorted(raw_by_cid.items()):
+        chain = [cid]
+        seen = {cid}
+        cur = rec["meter"].get("predecessor_cid")
+        handover_path = rec["meter"].get("handover_path")
+        while cur and cur not in seen and len(chain) < 16:
+            seen.add(cur)
+            chain.insert(0, cur)
+            prev_rec = raw_by_cid.get(cur)
+            if not prev_rec:
+                break
+            if not handover_path and prev_rec["meter"].get("handover_path"):
+                handover_path = prev_rec["meter"]["handover_path"]
+            cur = prev_rec["meter"].get("predecessor_cid")
+        rec["predecessor_cid"] = rec["meter"].get("predecessor_cid")
+        if len(chain) > 1:
+            hname = os.path.basename(handover_path) if handover_path else None
+            rec["lineage"] = {
+                "chain": chain,
+                "predecessor_cid": rec["predecessor_cid"],
+                "successor_cid": rec["meter"].get("successor_cid"),
+                "label": " -> ".join(c[:8] for c in chain),
+                "handover_path": handover_path,
+                "handover_name": hname,
+            }
+        else:
+            rec["lineage"] = None
+
+    # 2. Link `/swarm` workers and `invoke_subagent` subagents to parent Coordinator
+    for cid, rec in sorted(raw_by_cid.items()):
+        meter = rec["meter"]
+        if meter.get("parent_cid") and meter["parent_cid"] != cid:
+            rec["parent_cid"] = meter["parent_cid"]
+            rec["worker_name"] = meter.get("worker_name")
+            rec["worker_role"] = meter.get("worker_role") or ("swarm_worker" if meter.get("swarm_worker") else "subagent")
+
+    for pcid, prec in sorted(raw_by_cid.items()):
+        swarm = prec.get("swarm")
+        if swarm:
+            for wname, winfo in sorted(swarm["workers"].items()):
+                wcid = winfo.get("cid")
+                if not wcid or wcid == pcid or wcid not in raw_by_cid:
+                    continue
+                child = raw_by_cid[wcid]
+                if not child.get("parent_cid"):
+                    child["parent_cid"] = pcid
+                if child.get("parent_cid") == pcid:
+                    child["worker_name"] = child.get("worker_name") or wname
+                    child["worker_role"] = "swarm_worker"
+                    child["worker_killed"] = bool(child.get("worker_killed") or winfo.get("killed"))
+                    child["worker_task"] = child.get("worker_task") or winfo.get("task")
+                    if not child["meter"].get("model") and winfo.get("model"):
+                        child["swarm_model"] = winfo["model"]
+
+        tx = prec.get("tx") or {}
+        for spawned in tx.get("spawned_children") or []:
+            scid = spawned.get("cid")
+            if not scid or scid == pcid or scid not in raw_by_cid:
+                continue
+            child = raw_by_cid[scid]
+            if not child.get("parent_cid"):
+                child["parent_cid"] = pcid
+            if child.get("parent_cid") == pcid:
+                child["worker_name"] = child.get("worker_name") or spawned.get("name")
+                child["worker_role"] = (child.get("worker_role")
+                                        or ("swarm_worker" if spawned.get("kind") == "swarm" else "subagent"))
+                child["worker_killed"] = bool(child.get("worker_killed") or spawned.get("killed"))
+                if spawned.get("workspace") and not child.get("spawned_workspace"):
+                    child["spawned_workspace"] = spawned["workspace"]
+                if spawned.get("model") and not child.get("swarm_model"):
+                    child["swarm_model"] = spawned["model"]
+
+    for cid, rec in sorted(raw_by_cid.items()):
+        if rec.get("parent_cid"):
+            continue
+        tx = rec.get("tx") or {}
+        caller = _cid(tx.get("caller_cid"), cid)
+        if caller and caller in raw_by_cid and raw_by_cid[caller].get("parent_cid") != cid:
+            rec["parent_cid"] = caller
+            rec["worker_role"] = rec.get("worker_role") or ("swarm_worker" if tx.get("is_swarm_worker") else "subagent")
+
+    # Break any accidental parent cycles deterministically
+    for cid, rec in sorted(raw_by_cid.items()):
+        seen = {cid}
+        cur = rec.get("parent_cid")
+        while cur:
+            if cur in seen:
+                rec["parent_cid"] = None
+                break
+            seen.add(cur)
+            cur = (raw_by_cid.get(cur) or {}).get("parent_cid")
+
+
+def _resolve_agy_workspaces(raw_by_cid, allowed_sandboxes, state_roots):
+    """Resolve each Antigravity session's workspace strictly in order (a) -> (b) -> (c) -> (d)."""
+    resolved = {}
+
+    def _clean(cand):
+        if not cand or is_ignored_workspace(cand, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+            return None
+        repo = find_repo(cand)
+        if repo and not is_ignored_workspace(repo, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+            return cand if os.path.isdir(cand) else repo
+        if os.path.isdir(cand):
+            return cand
+        return cand
+
+    # Pass (a): direct meter workspace / cwd / repo / handover_path git root
+    for cid, rec in sorted(raw_by_cid.items()):
+        meter = rec["meter"]
+        launch = rec.get("launch") or {}
+        ws = None
+        for cand in (meter.get("workspace"), meter.get("cwd"),
+                     meter.get("repo") if isinstance(meter.get("repo"), str) and meter["repo"].startswith("/") else None,
+                     launch.get("workspace")):
+            ws = _clean(cand)
+            if ws:
+                break
+        if not ws and meter.get("handover_path"):
+            hpath = meter["handover_path"]
+            if not is_ignored_workspace(hpath, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+                hrepo = find_repo(hpath)
+                ws = _clean(hrepo)
+        if ws:
+            resolved[cid] = ws
+
+    # Pass (b): RESPAWN predecessor's workspace
+    for cid, rec in sorted(raw_by_cid.items()):
+        if cid in resolved:
+            continue
+        seen = {cid}
+        cur = rec.get("predecessor_cid")
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in resolved:
+                resolved[cid] = resolved[cur]
+                break
+            cur = (raw_by_cid.get(cur) or {}).get("predecessor_cid")
+
+    # Pass (c): Parent Coordinator's workspace (including spawned workspaceUris)
+    for cid, rec in sorted(raw_by_cid.items()):
+        if cid in resolved:
+            continue
+        sws = _clean(rec.get("spawned_workspace"))
+        if sws:
+            resolved[cid] = sws
+            continue
+        seen = {cid}
+        cur = rec.get("parent_cid")
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in resolved:
+                resolved[cid] = resolved[cur]
+                break
+            cur = (raw_by_cid.get(cur) or {}).get("parent_cid")
+
+    # Pass (d): Non-dotdir repository paths in transcript.jsonl
+    for cid, rec in sorted(raw_by_cid.items()):
+        if cid in resolved:
+            continue
+        tx = rec.get("tx") or {}
+        hints = tx.get("workspace_hints") or []
+        best_dir = None
+        for hint in hints:
+            if is_ignored_workspace(hint, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+                continue
+            repo = find_repo(hint)
+            if repo and not is_ignored_workspace(repo, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+                resolved[cid] = repo
+                break
+            if best_dir is None and os.path.isdir(hint):
+                best_dir = hint
+        if cid not in resolved and best_dir:
+            resolved[cid] = best_dir
+
+    return resolved
+
+
+def _link_successors(out, bound_cids, now):
+    """Set each session's `successor`: None without a `successor_cid`, else `{cid, exists, attached, active, at}`."""
     by_cid = {s["sid"]: s for s in out}
     for session in out:
         session["successor"] = None
+        session["parked_for_predecessor"] = False
+    for session in out:
         meter = session.get("meter") or {}
         cid = meter.get("successor_cid")
         if not cid:
@@ -1354,30 +2351,134 @@ def _link_successors(out, agys):
         other = by_cid.get(cid)
         at = _newest_at(other)
         handed = meter.get("handed_over_at")
-        attached = cid in agys
+        attached = cid in bound_cids
         mode = ((other or {}).get("meter") or {}).get("session_mode") or meter.get("handover_mode")
         turns = ((other or {}).get("agy_transcript") or {}).get("user_turns") or 0
         if mode == "unattended":
             used = at is not None and handed is not None and at > handed + SUCCESSOR_SETTLE
         else:
             used = turns >= 2
+        active = attached or used
         session["successor"] = {"cid": cid, "exists": other is not None, "attached": attached,
-                                "active": attached or used, "at": at, "mode": mode or "interactive",
+                                "active": active, "at": at, "mode": mode or "interactive",
                                 "turns": turns}
+        # While the predecessor is still within horizon and pointing the owner at an unattached
+        # interactive successor, suppress duplicate standalone display of the parked stub.
+        pred_basis = [t for t in (handed, _newest_at(session)) if t is not None]
+        pred_within_horizon = bool(pred_basis) and (now - max(pred_basis) <= 6 * 3600)
+        if other is not None and not active and (mode or "interactive") == "interactive" and pred_within_horizon:
+            other["parked_for_predecessor"] = True
 
 
-def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, questions, now):
+def _correlate_bare_agys(unbound_rows, out, bound_cids, launches_by_pid, launches_by_sup,
+                         procs, now, horizon, allow_lsof, allowed_sandboxes, state_roots):
+    """Bind bare `agy` processes (no `-r <cid>` on argv) to active `agy` conversations; return unmatched count."""
+    if not unbound_rows:
+        return 0
+    by_cid = {s["sid"]: s for s in out}
+    children_of_pid = {}
+    for p in procs:
+        children_of_pid.setdefault(p["ppid"], []).append(p["pid"])
+
+    remaining = []
+    # Pass 1: exact PID / client_pid / launches/*.json correlation
+    for row in unbound_rows:
+        pid = row["pid"]
+        matched_cid = launches_by_pid.get(pid) or launches_by_sup.get(row["ppid"])
+        if not matched_cid or matched_cid in bound_cids or matched_cid not in by_cid:
+            matched_cid = None
+            desc_pids = {pid} | set(children_of_pid.get(pid, ()))
+            cands = []
+            for s in out:
+                if s["sid"] in bound_cids or s.get("process") is not None:
+                    continue
+                m = s.get("meter") or {}
+                if m.get("agy_pid") in desc_pids or m.get("client_pid") in desc_pids:
+                    cands.append(s)
+            if cands:
+                cands.sort(key=lambda s: (-(_newest_at(s) or 0.0), s["sid"]))
+                matched_cid = cands[0]["sid"]
+        if matched_cid and matched_cid in by_cid and matched_cid not in bound_cids:
+            target = by_cid[matched_cid]
+            target["process"] = row
+            if not target.get("model") or target["model"] == "auto":
+                target["model"] = row.get("model") or target.get("model")
+            bound_cids.add(matched_cid)
+        else:
+            remaining.append(row)
+
+    if not remaining:
+        return 0
+
+    # Pass 2: workspace / cwd correlation (`--cwd`/`--add-dir` on argv, or bounded `lsof` when live)
+    need_lsof = [r["pid"] for r in remaining if not r.get("cwd")] if allow_lsof else []
+    lsof_map = lsof_cwds(need_lsof) if need_lsof else {}
+
+    still_unmatched = 0
+    for row in remaining:
+        raw_cwd = row.get("cwd") or lsof_map.get(row["pid"])
+        if not raw_cwd or is_ignored_workspace(raw_cwd, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+            still_unmatched += 1
+            continue
+        row_repo = find_repo(raw_cwd)
+        row_target = os.path.realpath(row_repo or os.path.abspath(raw_cwd))
+        row_started = (now - row["elapsed"]) if row.get("elapsed") is not None else None
+
+        cands = []
+        for s in out:
+            if s["sid"] in bound_cids or s.get("process") is not None or s.get("parent_cid") is not None:
+                continue
+            s_loc = s.get("repo") or s.get("cwd")
+            if not s_loc or os.path.realpath(s_loc) != row_target:
+                continue
+            newest_stamp = _newest_at(s)
+            if newest_stamp is not None and now - newest_stamp > horizon:
+                continue
+            # Do not bind an older TUI tab by cwd heuristic to a fresh unattached interactive successor
+            m = s.get("meter") or {}
+            tx = s.get("agy_transcript") or {}
+            if (s.get("predecessor_cid")
+                    and (m.get("session_mode") or "interactive") != "unattended"
+                    and (tx.get("user_turns") or 0) < 2):
+                pred = by_cid.get(s["predecessor_cid"])
+                if pred is not None:
+                    continue
+                s_born = m.get("started_at") or newest_stamp
+                if row_started is not None and s_born is not None and row_started + 5 < s_born:
+                    continue
+            handed = 1 if m.get("successor_cid") else 0
+            cands.append((handed, -(newest_stamp or 0.0), s["sid"], s))
+
+        if cands:
+            cands.sort(key=lambda item: item[:3])
+            chosen = cands[0][3]
+            chosen["process"] = row
+            if not chosen.get("model") or chosen["model"] == "auto":
+                chosen["model"] = row.get("model") or chosen.get("model")
+            bound_cids.add(chosen["sid"])
+        else:
+            still_unmatched += 1
+    return still_unmatched
+
+
+def _gather_agy(harness_root, agy_data_dir, agys, unbound_agy_rows, procs, seen_sids, live_pids,
+                nts, questions, now, horizon, allow_lsof, allowed_sandboxes, state_roots, project_cache):
     """Build joined session dicts for Antigravity (`agy`) sessions."""
     usage = agy_usage(harness_root) if harness_root else None
     harness_exists = bool(harness_root and os.path.isdir(harness_root))
-    cids = set(agy_session_ids(harness_root)) if harness_root else set()
-    out = []
-    for cid in sorted((cids | set(agys)) - seen_sids):
+    launches_by_cid, launches_by_pid, launches_by_sup = agy_launches(harness_root)
+    cids = (set(agy_session_ids(harness_root))
+            | set(agy_brain_ids(agy_data_dir))
+            | set(agys)
+            | set(launches_by_cid)) - seen_sids
+
+    raw_by_cid = {}
+    for cid in sorted(cids):
         files = agy_session_dir(harness_root, cid)
-        process = agys.get(cid)
         meter = dict(files["meter"]) if files.get("meter") else {}
         tx_path = agy_transcript_path(agy_data_dir, cid) if agy_data_dir else None
         tx = agy_transcript(tx_path) if tx_path and os.path.isfile(tx_path) else None
+        swarm = agy_swarm(agy_data_dir, cid) if agy_data_dir else None
         if tx and tx.get("tokens") is not None and meter.get("estimated_tokens") is None:
             ceiling = meter.get("ceiling_tokens") or 350000
             ratio = round(tx["tokens"] / float(ceiling), 4) if ceiling > 0 else 0.0
@@ -1385,34 +2486,101 @@ def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, que
             meter.update({"estimated_tokens": tx["tokens"], "ceiling_tokens": int(ceiling),
                           "ratio": ratio, "pct_context": round(ratio * 100.0, 1),
                           "mark": mark, "zone": mark})
-        cwd = meter.get("cwd") or meter.get("workspace")
-        repo_hint = meter.get("repo") if isinstance(meter.get("repo"), str) and meter["repo"].startswith("/") else None
-        repo = find_repo(repo_hint) or find_repo(cwd)
+        raw_by_cid[cid] = {
+            "files": files,
+            "meter": meter,
+            "tx": tx,
+            "swarm": swarm,
+            "launch": launches_by_cid.get(cid),
+            "parent_cid": None,
+            "predecessor_cid": None,
+            "lineage": None,
+            "worker_name": None,
+            "worker_role": None,
+            "worker_killed": False,
+            "worker_task": None,
+            "spawned_workspace": None,
+            "swarm_model": None,
+        }
+
+    _link_lineage_and_parents(raw_by_cid)
+    resolved_ws = _resolve_agy_workspaces(raw_by_cid, allowed_sandboxes, state_roots)
+
+    out = []
+    for cid in sorted(raw_by_cid):
+        rec = raw_by_cid[cid]
+        files = rec["files"]
+        meter = rec["meter"]
+        tx = rec["tx"]
+        swarm = rec["swarm"]
+        process = agys.get(cid)
+        ws = resolved_ws.get(cid)
+        repo = find_repo(ws) if ws else None
+        if repo and is_ignored_workspace(repo, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+            repo = None
+        cwd = ws or repo
+        bare_repo_name = None
+        if (not cwd and isinstance(meter.get("repo"), str) and meter["repo"]
+                and not meter["repo"].startswith("/") and meter["repo"] != "agentik-agy"):
+            bare_repo_name = meter["repo"]
         repo_name = (os.path.basename(repo) if repo
-                     else (os.path.basename(os.path.normpath(cwd)) if cwd
-                           else (meter.get("repo") if isinstance(meter.get("repo"), str) and meter["repo"] else None)))
+                     else (os.path.basename(os.path.normpath(cwd)) if cwd else bare_repo_name))
+        project, project_tree = derive_project(cwd, repo=repo, cache=project_cache)
+
         started = None
         if process and process.get("elapsed") is not None:
             started = now - process["elapsed"]
+        elif meter.get("started_at") is not None:
+            started = meter["started_at"]
         elif meter.get("ts_at") is not None:
             started = meter["ts_at"]
         elif tx and tx.get("at") is not None:
             started = tx["at"]
+
         model = meter.get("model")
         if not model or model == "auto":
-            model = (tx or {}).get("model") or (process or {}).get("model") or model
+            model = (tx or {}).get("model") or rec.get("swarm_model") or (process or {}).get("model") or model
+
         night = nts.get(os.path.realpath(repo)) if repo else None
         if repo and repo not in questions:
             questions[repo] = open_questions(repo)
+
+        tags = list(meter.get("tags") or [])
+        is_goal = bool((tx or {}).get("is_goal") or "goal" in tags)
+        is_swarm_coord = bool(swarm is not None
+                              or (tx or {}).get("is_swarm_coordinator")
+                              or meter.get("swarm_active")
+                              or (meter.get("swarm_waves") or 0) > 0
+                              or meter.get("swarm_worker_names"))
+
+        # Check live charter if handover_path points into repo's history/sittings
+        charter_path = None
+        hpath = (rec.get("lineage") or {}).get("handover_path") or meter.get("handover_path")
+        if hpath and os.path.isfile(hpath) and not is_ignored_workspace(
+                hpath, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+            charter_path = hpath
+
         session = dict(files)
         session.update({
             "sid": cid, "host": "agy", "root_exists": harness_exists,
             "process": process, "cwd": cwd, "profile": None, "model": model,
             "meter": meter or None, "chain": None,
-            "charter_path": None, "charter": None,
-            "repo": repo, "repo_name": repo_name, "started": started,
+            "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
+            "repo": repo, "repo_name": repo_name,
+            "project": project, "project_tree": project_tree,
+            "started": started,
             "transcript": {"path": tx["path"], "at": tx["at"]} if tx and tx.get("at") is not None else None,
-            "agy_transcript": tx, "wake_stop": None, "wake_pending": None, "call_returned": None,
+            "agy_transcript": tx, "swarm": swarm,
+            "parent_cid": rec.get("parent_cid"),
+            "predecessor_cid": rec.get("predecessor_cid"),
+            "lineage": rec.get("lineage"),
+            "worker_name": rec.get("worker_name"),
+            "worker_role": rec.get("worker_role"),
+            "worker_killed": rec.get("worker_killed", False),
+            "worker_task": rec.get("worker_task"),
+            "is_goal": is_goal,
+            "is_swarm_coordinator": is_swarm_coord,
+            "wake_stop": None, "wake_pending": None, "call_returned": None,
             "ledger_rows": [], "ledger_path": None, "chain_lines": [],
             "stops": [], "night": night,
             "night_pid_alive": (night["pid"] in live_pids) if night and isinstance(night.get("pid"), int) else None,
@@ -1421,30 +2589,40 @@ def _gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, que
             "seat": None, "helpers": [], "dirty": None,
         })
         out.append(session)
-    _link_successors(out, agys)
-    return out
+
+    bound_cids = set(agys)
+    unmatched_agys = _correlate_bare_agys(
+        unbound_agy_rows, out, bound_cids, launches_by_pid, launches_by_sup,
+        procs, now, horizon, allow_lsof, allowed_sandboxes, state_roots,
+    )
+    _link_successors(out, bound_cids, now)
+    return out, unmatched_agys
 
 
 def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None,
-           harness_root=None, agy_data_dir=None):
+           harness_root=None, agy_data_dir=None, allow_lsof=False):
     """Every session the sources know of, joined: one dict per sid, sorted by sid.
 
     The universe is the union of the claude processes with a sid, the session
-    state directories, the agy processes with a cid, and the harness session
-    directories (when `harness_root` is given); `verdict.decide` says which are
-    gone. `agents` is `agents_status()`'s object, or None when the tool is
+    state directories, the agy processes with a cid, the harness session
+    directories, and Antigravity brain conversations; `verdict.decide` says which
+    are gone. `agents` is `agents_status()`'s object, or None when the tool is
     absent. No git read happens here. Returns `(sessions, meta)`.
     """
     procs = processes(ps_text)
     claudes = {}
     agys = {}
+    unbound_agy_rows = []
     for row in procs:
         if row["claude"] and row["sid"] and row["sid"] not in claudes:
             claudes[row["sid"]] = row
-        elif row["agy"] and row["sid"] and row["sid"] not in agys:
-            agys[row["sid"]] = row
+        elif row["agy"]:
+            if row["sid"] and row["sid"] not in agys:
+                agys[row["sid"]] = row
+            elif not row["sid"]:
+                unbound_agy_rows.append(row)
     anonymous = sum(1 for row in procs if row["claude"] and not row["sid"])
-    anonymous_agys = sum(1 for row in procs if row["agy"] and not row["sid"])
+    anonymous_agys = len(unbound_agy_rows)
     live_pids = {row["pid"] for row in procs}
     led = ledger(session_root)
     stops = stop_files(session_root)
@@ -1452,6 +2630,9 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
     bnd = band(session_root)
     rows = (agents or {}).get("agents") or []
     root_exists = os.path.isdir(session_root)
+    state_roots = tuple(r for r in (session_root, relay_root, harness_root, agy_data_dir, roots.observer_root()) if r)
+    allowed_sandboxes = _test_sandbox_roots(state_roots)
+    project_cache = {}
     questions = {}
     out = []
     seen_sids = set()
@@ -1467,6 +2648,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             charter_path = newest_charter(cwd, process.get("glob"))
         repo = find_repo(charter_path) or find_repo(cwd)
         repo_name = os.path.basename(repo) if repo else (os.path.basename(os.path.normpath(cwd)) if cwd else None)
+        project, project_tree = derive_project(cwd, repo=repo, cache=project_cache)
         chain = _chain(files, process, request, cwd)
         started = meter.get("started_at")
         if started is None and process and process.get("elapsed") is not None:
@@ -1499,7 +2681,10 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "sid": sid, "host": "claude", "root_exists": root_exists, "process": process, "cwd": cwd,
             "profile": request.get("profile"), "model": model, "chain": chain,
             "charter_path": charter_path, "charter": charter(charter_path) if charter_path else None,
-            "repo": repo, "repo_name": repo_name, "started": started, "transcript": transcript, "wake_stop": wake_stop,
+            "repo": repo, "repo_name": repo_name,
+            "project": project, "project_tree": project_tree,
+            "parent_cid": None, "predecessor_cid": None, "lineage": None,
+            "started": started, "transcript": transcript, "wake_stop": wake_stop,
             "wake_pending": pending, "call_returned": returned,
             "ledger_rows": led["sessions"].get(sid, []), "ledger_path": led["path"],
             "chain_lines": [c for c in led["chains"] if chain and c["chain"] == chain],
@@ -1510,8 +2695,12 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "helpers": [r for r in rows if r.get("parent") == sid], "dirty": None,
         })
         out.append(session)
-    if harness_root is not None or agys:
-        out.extend(_gather_agy(harness_root, agy_data_dir, agys, seen_sids, live_pids, nts, questions, now))
+    if harness_root is not None or agy_data_dir is not None or agys or unbound_agy_rows:
+        agy_out, anonymous_agys = _gather_agy(
+            harness_root, agy_data_dir, agys, unbound_agy_rows, procs, seen_sids, live_pids,
+            nts, questions, now, horizon, allow_lsof, allowed_sandboxes, state_roots, project_cache,
+        )
+        out.extend(agy_out)
         out.sort(key=lambda s: s["sid"])
     return out, {"anonymous": anonymous, "anonymous_agys": anonymous_agys, "ledger_errors": led["errors"],
                  "agents": agents is not None, "root_exists": root_exists}

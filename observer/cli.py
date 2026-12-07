@@ -296,24 +296,53 @@ def look(args, now):
     cfg = verdict.config()
     ps_text = _ps_text(args)
     agents = sources.agents_status(cfg["quiet"] // 60)
-    sessions, meta = sources.gather(session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents,
-                                    harness_root=harness_root, agy_data_dir=roots.agy_data_dir())
+    sessions, meta = sources.gather(
+        session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents,
+        harness_root=harness_root, agy_data_dir=roots.agy_data_dir(),
+        allow_lsof=(args.ps is None),
+    )
     dirty = {}
     for s in sessions:
         if s.get("repo"):
             if s["repo"] not in dirty:
                 dirty[s["repo"]] = sources.git_dirty(s["repo"])
             s["dirty"] = dirty[s["repo"]]
-    verdicts = {s["sid"]: verdict.decide(s, now, cfg) for s in sessions}
+
+    by_sid = {s["sid"]: s for s in sessions}
+    verdicts = {}
+    for s in sessions:
+        if s.get("parent_cid") is not None:
+            verdicts[s["sid"]] = verdict.decide(s, now, cfg)
+    for s in sessions:
+        if s.get("parent_cid") is None:
+            continue
+        cv = verdicts[s["sid"]]
+        if cv.name == "gone":
+            continue
+        anc = report._top_ancestor(s, by_sid)
+        parent = by_sid.get(anc) if anc else None
+        if parent is not None:
+            parent["has_active_children"] = True
+            if cv.name in ("busy", "waiting on a helper", "stuck", "waiting on you"):
+                parent["working_children_count"] = (parent.get("working_children_count") or 0) + 1
+    for s in sessions:
+        if s["sid"] not in verdicts:
+            verdicts[s["sid"]] = verdict.decide(s, now, cfg)
+
+    meta["quotas"] = sources.quotas(harness_root, roots.session_roots(), now,
+                                    observer_root=roots.observer_root())
     return sessions, verdicts, meta
 
 
 def _moves(live, verdicts, now=None):
-    names = report.names(live)
+    top_live, _kids, _counts = report.hierarchy(live, verdicts)
+    top_names = report.names(top_live)
+    all_names = report.names(live)
     out = []
     for s in live:
-        out.extend(verdict.moves(s, verdicts[s["sid"]], names[s["sid"]], now))
-    return out + verdict.question_moves(live)
+        label = top_names.get(s["sid"]) or all_names.get(s["sid"])
+        out.extend(verdict.moves(s, verdicts[s["sid"]], label, now))
+    return out + verdict.question_moves(top_live)
 
 
 def footer(live, sessions, now, meta):
@@ -337,9 +366,20 @@ def status(args):
         return 2
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    top_live, _live_kids, _live_counts = report.hierarchy(live, verdicts, all_sessions=sessions)
     shown = sessions if args.all else live
+    top_shown, kids_map, counts_map = report.hierarchy(
+        shown, verdicts, all_sessions=sessions, show_all=args.all,
+    )
     if args.json:
-        out = {"now": sources.iso(now), "sessions": [report.session_json(s, verdicts[s["sid"]], now) for s in shown],
+        out = {"now": sources.iso(now),
+               "quotas": meta.get("quotas") or [],
+               "projects": report.projects_json(top_shown, verdicts, kids_map, counts_map),
+               "sessions": [report.session_json(s, verdicts[s["sid"]], now,
+                                                children=kids_map.get(s["sid"]),
+                                                verdict_by_sid=verdicts,
+                                                child_counts_val=counts_map.get(s["sid"]))
+                            for s in top_shown],
                "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
                          for m in sorted(_moves(live, verdicts, now), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
@@ -347,9 +387,9 @@ def status(args):
                "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
-    for line in report.table(shown, verdicts, now, meta["agents"]):
+    for line in report.table(shown, verdicts, now, meta["agents"], all_sessions=sessions, show_all=args.all):
         print(line)
-    print(footer(live, sessions, now, meta))
+    print(footer(top_live, sessions, now, meta))
     return 0
 
 
@@ -363,8 +403,9 @@ def report_verb(args):
         return 2
     if seen is None:
         return 2
-    sessions, verdicts, _meta = seen
+    sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    top_live, _kids, _counts = report.hierarchy(live, verdicts, all_sessions=sessions)
     last = cursor.read()
     logs = {}
     for s in live:
@@ -379,14 +420,17 @@ def report_verb(args):
     since = override if override is not None else last.get("at")
     moves = _moves(live, verdicts, now)
     tools = record.sightings(live, verdicts, now)
+    quotas = meta.get("quotas") or ()
     if args.json:
-        print(json.dumps(report.render_json(live, verdicts, moves, since, now, tools), indent=2, sort_keys=True))
+        print(json.dumps(report.render_json(live, verdicts, moves, since, now, tools,
+                                            quotas=quotas, all_sessions=sessions),
+                         indent=2, sort_keys=True))
     else:
-        for line in report.lines(live, verdicts, moves, since, now, tools):
+        for line in report.lines(live, verdicts, moves, since, now, tools, quotas=quotas):
             print(line)
     code = 0
     try:  # every run, --peek included; a fresh file keeps its fresh_s, whoever wrote it (ruling 1b; review F2)
-        headline.write(headline.facts(live, verdicts, moves, now, "report", headline.report_fresh_s(now)))
+        headline.write(headline.facts(top_live, verdicts, moves, now, "report", headline.report_fresh_s(now)))
     except (guard.GuardError, OSError, ValueError) as exc:
         print("observer: headline.json was not written: %s" % exc, file=sys.stderr)
         code = 2

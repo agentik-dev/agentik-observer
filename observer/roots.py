@@ -79,6 +79,30 @@ def session_root():
     return resolve_session()[0]
 
 
+def session_roots():
+    """Readable session state roots for standalone Claude Code quota reads (`agentik-session` and legacy alias).
+
+    When `$AGENTIK_SESSION_STATE` is set (such as in hermetic tests), only that path (plus a sibling
+    legacy folder when `override` is named `agentik-session`) is returned, never the host's `~/.local/state`.
+    """
+    override = os.environ.get(SESSION_ENV)
+    if override:
+        primary = os.path.expanduser(override)
+        out = [primary] if os.path.isdir(primary) else []
+        if os.path.basename(os.path.normpath(primary)) == SESSION_NAME:
+            alt = os.path.join(os.path.dirname(os.path.normpath(primary)), SESSION_OLD)
+            if os.path.isdir(alt) and alt not in out:
+                out.append(alt)
+        return out
+    base = state_home()
+    out = []
+    for name in (SESSION_NAME, SESSION_OLD):
+        cand = os.path.join(base, name)
+        if os.path.isdir(cand) and cand not in out:
+            out.append(cand)
+    return out
+
+
 def relay_root():
     """The relay's state root, read only."""
     return resolve_relay()[0]

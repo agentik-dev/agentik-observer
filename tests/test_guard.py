@@ -167,6 +167,14 @@ class TestAdmittedForms(unittest.TestCase):
         argv = self.argv_of(readers.ps_listing)
         self.assertEqual(argv, ["ps", "-axo", "pid,ppid,etime,command"])
 
+    def test_lsof_cwds(self):
+        argv = self.argv_of(lambda: readers.lsof_cwds([701, 702]), out="p701\nfcwd\nn/opt/work/alpha\n")
+        self.assertEqual(argv, ["lsof", "-a", "-p", "701,702", "-d", "cwd", "-Fn"])
+
+    def test_harness_refresh_usage(self):
+        argv = self.argv_of(lambda: readers.refresh_agy_usage("/tmp/h"), out="{}")
+        self.assertEqual(argv, ["agentik-harness", "band", "--refresh", "--json"])
+
 
 class TestRun(unittest.TestCase):
     REFUSED = (
@@ -192,6 +200,14 @@ class TestRun(unittest.TestCase):
         ["ps", "-axo", "pid,command"],
         ["ps", "-axo", "pid,ppid,etime,command", "-p", "1"],
         ["ps", "pid,ppid,etime,command", "-axo"],
+        ["lsof"],
+        ["lsof", "-p", "1"],
+        ["lsof", "-a", "-p", "0", "-d", "cwd", "-Fn"],
+        ["lsof", "-a", "-p", "abc", "-d", "cwd", "-Fn"],
+        ["agentik-harness", "respawn"],
+        ["agentik-harness", "band"],
+        ["agy"],
+        ["agy", "-r", "11111111-1111-4111-8111-111111111111"],
         ["tmux", "ls"],
         ["kill", "-9", "1"],
         ["/bin/ps"],
@@ -216,16 +232,27 @@ class TestRun(unittest.TestCase):
             self.assertEqual(guard.check(argv), argv)
 
     def test_the_table_holds_exactly_the_forms_sources_runs(self):
-        self.assertEqual(sorted(guard.ALLOWED_ARGV), ["agentik-agents", "ps"])
+        self.assertEqual(sorted(guard.ALLOWED_ARGV),
+                         ["agentik-agents", "agentik-harness", "agy", "lsof", "ps"])
         self.assertEqual(guard.ALLOWED_ARGV["ps"], [readers.PS_ARGV])
+        self.assertEqual(guard.ALLOWED_ARGV["agentik-harness"], [readers.HARNESS_REFRESH_ARGV])
+        self.assertEqual(guard.ALLOWED_ARGV["agy"], [readers.AGY_USAGE_ARGV])
+        self.assertEqual(guard.ALLOWED_ARGV["lsof"],
+                         [[readers.LSOF, "-a", "-p", guard.PIDS, "-d", "cwd", "-Fn"]])
         agents = [readers.AGENTS, "status", "--json", "--since", guard.MINUTES]
         self.assertEqual(guard.ALLOWED_ARGV["agentik-agents"], [agents])
         for minutes in ("0", "30", "1440"):
             argv = [readers.AGENTS, "status", "--json", "--since", minutes]
             self.assertEqual(guard.check(argv), argv)
+        for pids in ("1", "42,99,1024"):
+            argv = ["lsof", "-a", "-p", pids, "-d", "cwd", "-Fn"]
+            self.assertEqual(guard.check(argv), argv)
         for bad in ("", "-5", "3.5", "\u0663"):
             with self.assertRaises(guard.GuardError, msg=repr(bad)):
                 guard.check([readers.AGENTS, "status", "--json", "--since", bad])
+        for bad_pids in ("", "0", "-1", "12,", "12,0", "12,x"):
+            with self.assertRaises(guard.GuardError, msg=repr(bad_pids)):
+                guard.check(["lsof", "-a", "-p", bad_pids, "-d", "cwd", "-Fn"])
 
     def test_runs_ps_for_real(self):
         result = guard.run(["ps", "-axo", "pid,ppid,etime,command"])
