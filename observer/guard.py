@@ -53,7 +53,7 @@ WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
 MINUTES = "<minutes>"
 PIDS = "<pids>"
 ALLOWED_ARGV = {
-    "ps": [["ps", "-axo", "pid,ppid,etime,command"]],
+    "ps": [["ps", "-axo", "pid,ppid,etime,command"], ["ps", "-axo", "pid,tty"]],
     "lsof": [["lsof", "-a", "-p", PIDS, "-d", "cwd", "-Fn"]],
     "agentik-agents": [["agentik-agents", "status", "--json", "--since", MINUTES]],
     "agentik-harness": [["agentik-harness", "band", "--refresh", "--json"]],

@@ -27,6 +27,7 @@ AGENTS = "agentik-agents"
 LSOF = "lsof"
 HARNESS = "agentik-harness"
 PS_ARGV = ["ps", "-axo", "pid,ppid,etime,command"]
+PS_TTY_ARGV = ["ps", "-axo", "pid,tty"]
 HARNESS_REFRESH_ARGV = ["agentik-harness", "band", "--refresh", "--json"]
 AGY_USAGE_ARGV = ["agy", "usage", "--json"]
 LSOF_TIMEOUT = 0.5
@@ -1090,6 +1091,25 @@ def ps_listing():
     return result.out if result.code == 0 else ""
 
 
+def parse_ps_ttys(tty_text):
+    """Parse `ps -axo pid,tty` output into `{pid: tty}`, ignoring `?`, `??`, and `-`."""
+    out = {}
+    for line in (tty_text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        tty = parts[1].strip()
+        if tty and tty not in ("?", "??", "-"):
+            out[int(parts[0])] = tty
+    return out
+
+
+def ps_ttys():
+    """Live `{pid: tty}` map from `ps -axo pid,tty` through the guard."""
+    result = guard.run(PS_TTY_ARGV)
+    return parse_ps_ttys(result.out) if result.code == 0 else {}
+
+
 def lsof_cwds(pids, timeout=LSOF_TIMEOUT):
     """Map `{pid: cwd}` for `pids` via `lsof -a -p <pids> -d cwd -Fn`; `{}` on timeout or absence."""
     clean = sorted({int(p) for p in (pids or ()) if isinstance(p, int) and not isinstance(p, bool) and p > 0})
@@ -1906,6 +1926,12 @@ _GIT_C_RE = re.compile(r"\bgit\s+-C\s+([^\s\"';&|]+)")
 _CD_PATH_RE = re.compile(r"(?:^|&&|;)\s*cd\s+['\"]?(/[^'\"\s;&|]+)")
 _GOAL_CMD_RE = re.compile(r"(?:^|\s|<USER_REQUEST>\s*)/goal(?:\s|$|\n)|/goal is a \[Slash Command\]")
 _SWARM_CMD_RE = re.compile(r"(?:^|\s|<USER_REQUEST>\s*)/swarm(?:\s|$|\n)|/swarm is a \[Slash Command\]")
+_NEGATED_PATH_LINE_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|must\s+not|avoid)\s+(?:touch|edit|modify|write|read|use)\b",
+    re.IGNORECASE,
+)
+_SERVER_RESTART_RE = re.compile(r"stopped due to server restart", re.IGNORECASE)
+_CANCELED_STATUSES = ("CANCELED", "CANCELLED")
 
 
 def _unquote_arg(value):
@@ -1974,6 +2000,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     last_planner = None  # (idx, at, status, calls)
     last_user_idx = -1
     user_turns = 0  # USER_INPUT rows within the tail: a lower bound on a long transcript
+    seen_user_explicit = False
     last_user_at = None  # the newest USER_INPUT's time: the owner's own input, never a system wakeup
     last_system_idx = -1
     generic_done = 0
@@ -1982,6 +2009,8 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     direct_ask = None
     direct_approval = None
     last_error = None
+    canceled = False
+    canceled_at = None
 
     is_goal = False
     is_swarm_coordinator = False
@@ -1992,13 +2021,21 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     killed_names = set()
     killed_cids = set()
     kill_all_subagents = False
-    workspace_hints = []
+    tool_hints = []
+    prose_hints = []
 
-    def _add_hint(cand):
+    def _add_hint(bucket, cand):
         if isinstance(cand, str) and cand.startswith("/") and _printable(cand):
-            if cand in workspace_hints:
-                workspace_hints.remove(cand)
-            workspace_hints.append(cand)
+            if cand in bucket:
+                bucket.remove(cand)
+            bucket.append(cand)
+
+    def _add_prose_uris(text):
+        for line in text.splitlines():
+            if _NEGATED_PATH_LINE_RE.search(line):
+                continue
+            for m in _FILE_URI_RE.finditer(line):
+                _add_hint(prose_hints, m.group(1))
 
     for i, row in enumerate(rows):
         at = parse_iso(row.get("created_at") or row.get("timestamp"))
@@ -2055,54 +2092,69 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                     for pkey in ("Path", "Cwd", "ScriptPath"):
                         pval = _unquote_arg(cargs.get(pkey))
                         if isinstance(pval, str) and pval.startswith("/"):
-                            _add_hint(pval)
+                            _add_hint(tool_hints, pval)
                 elif cname == "run_command":
                     cmdline = _unquote_arg(cargs.get("CommandLine"))
                     if isinstance(cmdline, str):
                         for m in _GIT_C_RE.finditer(cmdline):
-                            _add_hint(m.group(1))
+                            _add_hint(tool_hints, m.group(1))
                         for m in _CD_PATH_RE.finditer(cmdline):
-                            _add_hint(m.group(1))
+                            _add_hint(tool_hints, m.group(1))
             last_planner = (i, at or last_at, status, calls)
             generic_done = 0
             generic_running = []
             generic_waiting = []
             direct_ask = None
             direct_approval = None
+            if status in _CANCELED_STATUSES:
+                canceled = True
+                canceled_at = at or last_at
+            else:
+                canceled = False
+                canceled_at = None
             if status == "DONE":
                 last_error = None
             elif status == "ERROR":
                 msg = str(row.get("content") or row.get("error") or "")
                 last_error = {"at": at or last_at, "message": msg[:120],
                               "rate_limit": bool(AGY_RATE_LIMIT_RE.search(msg))}
-        elif rtype == "USER_INPUT":
+        elif rtype == "USER_INPUT" or row.get("source") == "USER_EXPLICIT":
             user_turns += 1
+            seen_user_explicit = True
             if at is not None:
                 last_user_at = at
             if _GOAL_CMD_RE.search(content_str):
                 is_goal = True
             if _SWARM_CMD_RE.search(content_str):
                 is_swarm_coordinator = True
-            for m in _FILE_URI_RE.finditer(content_str):
-                _add_hint(m.group(1))
+            _add_prose_uris(content_str)
             last_user_idx = i
             last_error = None
             direct_ask = None
             direct_approval = None
+            canceled = False
+            canceled_at = None
         elif rtype == "SYSTEM_MESSAGE":
             last_system_idx = i
             if "[swarm]" in content_str or "[board]" in content_str:
                 if not is_swarm_coordinator:
                     is_swarm_worker = True
-            if user_turns == 0 and caller_cid is None:
+            if (row.get("step_index") == 0 or not seen_user_explicit) and caller_cid is None:
                 m_call = _CALLER_CID_RE.search(content_str) or _SENDER_CID_RE.search(content_str)
                 if m_call and SID.match(m_call.group(1)):
                     caller_cid = m_call.group(1)
+            if _SERVER_RESTART_RE.search(content_str):
+                canceled = True
+                canceled_at = at or last_at
+                generic_running = []
+                generic_waiting = []
+                direct_ask = None
+                direct_approval = None
+            _add_prose_uris(content_str)
         elif rtype == "ASK_QUESTION":
-            direct_ask = (at or last_at) if status != "DONE" else None
+            direct_ask = (at or last_at) if status not in ("DONE",) + _CANCELED_STATUSES else None
         elif rtype == "GENERIC":
-            for m in _FILE_URI_RE.finditer(content_str):
-                _add_hint(m.group(1))
+            _add_prose_uris(content_str)
             for obj in _extract_generic_json_objects(content_str):
                 # `invoke_subagent` output: `{"conversationId": "...", "workspaceUris": [...]}`
                 sub_cid = obj.get("conversationId")
@@ -2114,7 +2166,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                     for uri in ws_uris:
                         if isinstance(uri, str) and uri.startswith("file:///"):
                             ws_first = uri[len("file://"):]
-                            _add_hint(ws_first)
+                            _add_hint(tool_hints, ws_first)
                             break
                     spawned_by_cid[sub_cid] = {
                         "cid": sub_cid,
@@ -2158,6 +2210,14 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                 generic_running.append((at or last_at, content_str))
             elif status == "DONE":
                 generic_done += 1
+            elif status in _CANCELED_STATUSES:
+                generic_done += 1
+                canceled = True
+                canceled_at = at or last_at
+                generic_running = []
+                generic_waiting = []
+                direct_ask = None
+                direct_approval = None
             elif status == "ERROR":
                 generic_done += 1
                 msg = str(row.get("content") or row.get("error") or "")
@@ -2221,6 +2281,18 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         if not p_calls and p_status == "DONE" and last_error is None and last_system_idx < p_idx:
             turn_ended_at = p_at or last_at
 
+    if canceled:
+        open_ask_question = None
+        pending_approval = None
+        open_subagents = None
+        swarm_waiting = None
+        open_command = None
+
+    merged_hints = list(reversed(tool_hints))
+    for hint in reversed(prose_hints):
+        if hint not in merged_hints:
+            merged_hints.append(hint)
+
     return {
         "path": path,
         "at": last_at,
@@ -2232,6 +2304,8 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         "swarm_waiting": swarm_waiting,
         "open_command": open_command,
         "turn_ended_at": turn_ended_at,
+        "canceled": canceled,
+        "canceled_at": canceled_at,
         "error": last_error,
         "user_turns": user_turns,
         "last_user_at": last_user_at,
@@ -2240,7 +2314,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         "is_swarm_worker": is_swarm_worker and not is_swarm_coordinator,
         "caller_cid": caller_cid,
         "spawned_children": list(spawned_by_cid.values()),
-        "workspace_hints": list(reversed(workspace_hints)),
+        "workspace_hints": merged_hints,
     }
 
 
@@ -2411,7 +2485,7 @@ def _link_lineage_and_parents(raw_by_cid):
             continue
         tx = rec.get("tx") or {}
         caller = _cid(tx.get("caller_cid"), cid)
-        if caller and caller in raw_by_cid and raw_by_cid[caller].get("parent_cid") != cid:
+        if caller and (caller not in raw_by_cid or raw_by_cid[caller].get("parent_cid") != cid):
             rec["parent_cid"] = caller
             rec["worker_role"] = rec.get("worker_role") or ("swarm_worker" if tx.get("is_swarm_worker") else "subagent")
 
@@ -3630,7 +3704,8 @@ def _attach_gate_jobs(sessions, gate_jobs):
 
 
 def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None,
-           harness_root=None, agy_data_dir=None, agents_root=None, allow_lsof=False):
+           harness_root=None, agy_data_dir=None, agents_root=None, allow_lsof=False,
+           ps_ttys_map=None):
     """Every session the sources know of, joined: one dict per sid, sorted by sid.
 
     The universe is the union of the claude processes with a sid, the session
@@ -3641,6 +3716,12 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
     happens here. Returns `(sessions, meta)`.
     """
     procs = processes(ps_text)
+    tty_map = ps_ttys_map if ps_ttys_map is not None else (ps_ttys() if allow_lsof else {})
+    if tty_map:
+        for row in procs:
+            tty = tty_map.get(row["pid"])
+            if tty:
+                row["tty"] = tty
     claudes = {}
     agys = {}
     unbound_claude_rows = []

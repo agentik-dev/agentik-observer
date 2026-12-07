@@ -186,7 +186,8 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
         s, v = self.decide_agy(CID_IDLE, [" 8001 1 50:00 agy -r %s" % CID_IDLE])
         self.assertEqual(v.name, "waiting on you")
         moves = verdict.moves(s, v, now=NOW)
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (os.path.join(self.repos, "alpha"), CID_IDLE))
+        self.assertIsNone(moves[0]["paste"])
+        self.assertIn("resume in its open terminal tab (pid 8001)", moves[0]["text"])
 
         # swarm_wait -> idle
         self.write_transcript(CID_IDLE, [
@@ -211,7 +212,8 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(v.name, "waiting on you")
         self.assertTrue(v.why.startswith("a question in the selector ("), v.why)
         moves = verdict.moves(s, v, now=NOW)
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (os.path.join(self.repos, "alpha"), CID_ASK))
+        self.assertIsNone(moves[0]["paste"])
+        self.assertIn("resume in its open terminal tab (pid 8002)", moves[0]["text"])
 
         # Once answered, no longer a question in the selector
         self.write_meter(CID_ASK, agent_state="working", mark="OK", ratio=0.40, updated_at_epoch=NOW - 60)
@@ -278,7 +280,8 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(v.name, "stuck")
         self.assertTrue(v.why.startswith("(b) a run_command call open since"), v.why)
         moves = verdict.moves(s, v, now=NOW)
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (os.path.join(self.repos, "alpha"), CID_STUCK_CMD))
+        self.assertIsNone(moves[0]["paste"])
+        self.assertIn("resume in its open terminal tab (pid 8003)", moves[0]["text"])
 
         # Background task followed by later PLANNER_RESPONSE -> NOT stuck
         self.write_meter(CID_STUCK_CMD, agent_state="working", updated_at_epoch=NOW - 60)
@@ -305,7 +308,10 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
         moves = verdict.moves(s, v, now=NOW)
         self.assertEqual(len(moves), 1)
         self.assertIn("stalled at RESPAWN", moves[0]["text"])
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (beacon, CID_RESPAWN))
+        self.assertIsNone(moves[0]["paste"])
+        self.assertIn("resume in its open terminal tab (pid 8004)", moves[0]["text"])
+        detached = dict(s, process=None)
+        self.assertEqual(verdict.moves(detached, v, now=NOW)[0]["paste"], "cd %s && agy -r %s" % (beacon, CID_RESPAWN))
 
     def test_limited_from_usage_and_reserve_and_ignores_expired_reset(self):
         # Exhausted 5h quota with future reset -> limited
@@ -504,14 +510,15 @@ class TestMixedClaudeAndAgyCLI(AgyFixtureMixin, kit.FixtureCase):
         code, out, err = self.cli("report", "--peek", *self.hooks())
         self.assertEqual(code, 0, err)
         self.assertTrue(out.splitlines()[0].startswith("Observer 12:00 UTC: 17 sessions;"), out.splitlines()[0])
-        self.assertIn("cd %s && agy -r %s" % (os.path.join(self.repos, "beacon"), CID_RESPAWN), out)
+        self.assertNotIn("cd %s && agy -r %s" % (os.path.join(self.repos, "beacon"), CID_RESPAWN), out)
+        self.assertIn("resume in its open terminal tab (pid 9002)", out)
 
         code, out_json, err = self.cli("report", "--peek", "--json", *self.hooks())
         self.assertEqual(code, 0, err)
         facts = json.loads(out_json)
         by_sid = {m["sid"]: m for m in facts["you"] if m.get("sid")}
-        self.assertEqual(by_sid[CID_RESPAWN]["paste"],
-                         "cd %s && agy -r %s" % (os.path.join(self.repos, "beacon"), CID_RESPAWN))
+        self.assertIsNone(by_sid[CID_RESPAWN]["paste"])
+        self.assertIn("resume in its open terminal tab (pid 9002)", by_sid[CID_RESPAWN]["text"])
         self.assertEqual(by_sid[CID_ASK]["paste"],
                          "cd %s && agy -r %s" % (os.path.join(self.repos, "alpha"), CID_ASK))
 
@@ -520,7 +527,8 @@ class TestMixedClaudeAndAgyCLI(AgyFixtureMixin, kit.FixtureCase):
             code, out, err = self.cli("watch", "--ticks", "1", *self.hooks())
         self.assertEqual(code, 0, err)
         self.assertIn("17 sessions", out)
-        self.assertIn("cd %s && agy -r %s" % (os.path.join(self.repos, "beacon"), CID_RESPAWN), out)
+        self.assertNotIn("cd %s && agy -r %s" % (os.path.join(self.repos, "beacon"), CID_RESPAWN), out)
+        self.assertIn("cd %s && agy -r %s" % (os.path.join(self.repos, "alpha"), CID_ASK), out)
         hpath = os.path.join(self.observer_state, "headline.json")
         with open(hpath, encoding="utf-8") as fh:
             doc = json.load(fh)
@@ -662,15 +670,15 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         s, vs = self.look([" 8301 1 50:00 agy -r %s" % CID_PRED])
         self.assertEqual(vs[CID_PRED].name, "stuck")
         moves = verdict.moves(s[CID_PRED], vs[CID_PRED], now=NOW)
-        self.assertIn("resume and hand over via charter", moves[0]["text"])
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
+        self.assertIn("hand over via charter", moves[0]["text"])
+        self.assertIsNone(moves[0]["paste"])
 
         self.pred(handover_state="requested", successor_cid=None, handover_requested_at=NOW - 2410)
         s, v = self.look([" 8301 1 50:00 agy -r %s" % CID_PRED])
         self.assertEqual(v[CID_PRED].name, "stuck")
         moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
         self.assertIn("handover requested, no successor", moves[0]["text"])
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
+        self.assertIsNone(moves[0]["paste"])
 
     def test_completed_handover_with_unattached_successor_points_you_at_the_successor(self):
         self.pred()
@@ -803,7 +811,8 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(v[CID_PRED].name, "waiting on you")
         self.assertTrue(v[CID_PRED].why.startswith(verdict.SELECTOR), v[CID_PRED].why)
         moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
-        self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_PRED))
+        self.assertIsNone(moves[0]["paste"])
+        self.assertIn("resume in its open terminal tab (pid 8306)", moves[0]["text"])
 
     def test_system_wakeups_on_the_predecessor_are_not_use_but_a_user_prompt_is(self):
         self.pred(updated_at_epoch=NOW - 60)

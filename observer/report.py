@@ -510,7 +510,7 @@ def session_json(s, v, now, children=None, verdict_by_sid=None, child_counts_val
         "pct_context": meter.get("pct_context"), "pct_turns": meter.get("pct_turns"),
         "verdict": verdicts.label(v), "name": v.name, "why": v.why, "level": v.level,
         "evidence": v.evidence, "attributes": v.attributes,
-        "pid": process.get("pid"), "loop": process.get("loop"),
+        "pid": process.get("pid"), "tty": process.get("tty"), "loop": process.get("loop"),
         "started": sources.iso(s.get("started")),
         "parent_cid": s.get("parent_cid"),
         "predecessor_cid": s.get("predecessor_cid"),
@@ -627,6 +627,12 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
             if lin and lin.get("label"):
                 hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
                 sublines.append("  lineage: %s%s" % (lin["label"], hbase))
+            if s.get("host") == "agy" and s.get("parent_cid") is None:
+                proc = s.get("process")
+                if proc and proc.get("tty"):
+                    sublines.append("  terminal: tab %s" % proc["tty"])
+                elif proc is None:
+                    sublines.append("  terminal: detached")
             gtxt = gate_text(s.get("gate_jobs"))
             if gtxt:
                 sublines.append("  " + gtxt)
@@ -664,3 +670,160 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
         out.append("  ".join(cell.ljust(widths[j]) for j, cell in enumerate(row[:5])) + "  " + row[5])
         out.extend(extra.get(i, []))
     return [line.rstrip() for line in out]
+
+
+# ---- inspect ---------------------------------------------------------------
+
+_STUCK_PLAIN = {
+    "a": "respawn",
+    "b": "open call",
+    "c": "context",
+    "d": "missed wake",
+    "e": "batch",
+    "f": "batch",
+}
+
+
+def attachment_text(s):
+    """Terminal attachment description: `open on ttys004, pid 12345`, `open in terminal, pid ...`, or `detached`."""
+    proc = s.get("process")
+    if not proc:
+        return "detached"
+    pid = proc.get("pid")
+    if proc.get("tty"):
+        return "open on %s, pid %s" % (proc["tty"], pid) if pid is not None else "open on %s" % proc["tty"]
+    return "open in terminal, pid %s" % pid if pid is not None else "open in terminal"
+
+
+def _context_text(s):
+    meter = s.get("meter") or {}
+    pct = meter.get("pct_context")
+    zone = meter.get("zone")
+    if pct is not None and zone:
+        return "%.1f%% %s" % (pct, zone)
+    if zone:
+        return str(zone)
+    if pct is not None:
+        return "%.1f%%" % pct
+    if meter.get("pct_turns") is not None:
+        return "%.1f%% turns" % meter["pct_turns"]
+    return "-"
+
+
+def _verdict_inspect_text(v):
+    why = v.why or ""
+    if v.name == "stuck" and len(why) >= 4 and why.startswith("(") and why[2:4] == ") ":
+        plain = _STUCK_PLAIN.get(why[1])
+        head = "stuck: %s" % plain if plain else "stuck"
+        rest = why[4:]
+        text = "%s (%s)" % (head, rest) if rest else head
+    elif why:
+        text = "%s: %s" % (v.name, why)
+    else:
+        text = v.name
+    if v.attributes:
+        text += " [%s]" % ", ".join(v.attributes)
+    return text
+
+
+def inspect_lines(matches, verdict_by_sid, kids_map, moves_by_sid, now):
+    """Untruncated diagnostic blocks for `agentik-observer inspect`."""
+    out = []
+    for idx, s in enumerate(matches):
+        if idx > 0:
+            out.append("")
+        v = verdict_by_sid[s["sid"]]
+        meter = s.get("meter") or {}
+        lin = s.get("lineage")
+        proj = s.get("project") or s.get("repo_name") or "unassigned"
+        repo_part = s.get("repo_name") or "-"
+        path_part = s.get("repo") or s.get("cwd") or "-"
+        out.append("Session: %s" % s["sid"])
+        out.append("Host: %s" % s.get("host", "claude"))
+        if s.get("worker_name"):
+            out.append("Worker: %s (%s)" % (s["worker_name"], s.get("worker_role") or "worker"))
+        out.append("Project / Repo: %s / %s (%s)" % (proj, repo_part, path_part))
+        out.append("Model: %s" % (s.get("model") or "-"))
+        out.append("Attachment: %s" % attachment_text(s))
+        if lin and lin.get("label"):
+            hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
+            out.append("Lineage: %s%s" % (lin["label"], hbase))
+        elif s.get("predecessor_cid"):
+            out.append("Lineage: %s -> %s" % (s["predecessor_cid"][:8], s["sid"][:8]))
+        else:
+            out.append("Lineage: none")
+        ctx = _context_text(s)
+        if meter.get("handover_state"):
+            ctx += " (handover: %s)" % meter["handover_state"]
+        out.append("Context / Zone: %s" % ctx)
+        out.append("Verdict: %s" % _verdict_inspect_text(v))
+
+        gate_jobs = s.get("gate_jobs") or []
+        if gate_jobs:
+            out.append("Gate jobs:")
+            for g in gate_jobs:
+                out.append("  - %s: %s (%s) in %s" % (
+                    g.get("id") or "?", g.get("state") or "?", g.get("kind") or "job", g.get("repo") or "-"))
+        else:
+            out.append("Gate jobs: none")
+
+        kids = kids_map.get(s["sid"]) or []
+        helpers = [] if s.get("has_helper_children") else (s.get("helpers") or [])
+        if kids or helpers:
+            out.append("Children / Helpers:")
+            for c in kids:
+                cv = verdict_by_sid[c["sid"]]
+                czone = _context_text(c)
+                out.append("  - %s  %s  %s  %s  %s" % (
+                    _child_label(c), model_short(c.get("model")), czone, _verdict_inspect_text(cv),
+                    attachment_text(c)))
+            for h in helpers:
+                at = sources.parse_iso(h.get("last_tool_at"))
+                out.append("  - helper %s %s: %s; %s turns; %s (%s)" % (
+                    str(h.get("id"))[:8], h.get("state"), h.get("what"), h.get("turns"),
+                    h.get("last_tool") or "-", verdicts.age(now, at)))
+        else:
+            out.append("Children / Helpers: none")
+
+        if v.evidence:
+            out.append("Evidence:")
+            for e in v.evidence:
+                out.append("  - %s  [%s]" % (e.get("line") or "", e.get("path") or "-"))
+        else:
+            out.append("Evidence: none")
+
+        smoves = moves_by_sid.get(s["sid"]) or []
+        if smoves:
+            out.append("Next action:")
+            for m in smoves:
+                out.append("  - %s" % m["text"])
+                if m.get("paste"):
+                    out.append("    paste: %s" % m["paste"])
+        else:
+            proc = s.get("process")
+            if proc and proc.get("tty"):
+                out.append("Next action: switch to terminal tab %s" % proc["tty"])
+            elif s.get("host") == "agy" and proc is None and v.name != "gone":
+                resume = verdicts.agy_resume_line(s)
+                out.append("Next action: %s" % (resume or "none"))
+            else:
+                out.append("Next action: none")
+    return out
+
+
+def inspect_json(matches, verdict_by_sid, kids_map, counts_map, moves_by_sid, query, now):
+    """JSON payload for `agentik-observer inspect`."""
+    items = []
+    for s in matches:
+        sid = s["sid"]
+        item = session_json(
+            s, verdict_by_sid[sid], now,
+            children=kids_map.get(sid),
+            verdict_by_sid=verdict_by_sid,
+            child_counts_val=counts_map.get(sid),
+        )
+        item["attachment"] = attachment_text(s)
+        item["context"] = _context_text(s)
+        item["moves"] = list(moves_by_sid.get(sid) or [])
+        items.append(item)
+    return {"now": sources.iso(now), "query": query, "sessions": items}

@@ -120,12 +120,25 @@ def _sighting(line):
     return line["tool"], _same(what), tuple(e.get("path") for e in line.get("evidence") or [])
 
 
+STUCK_LABELS = {
+    "a": "stuck: respawn",
+    "b": "stuck: open call",
+    "c": "stuck: context",
+    "d": "stuck: missed wake",
+    "e": "stuck: batch",
+    "f": "stuck: batch",
+}
+
+
 def named(name, why):
-    """The verdict with its rule's letter (`stuck (a)`) and the why without it."""
+    """The verdict with its plain-English stuck label (`stuck: respawn`) and the why without `(a)`."""
     why = why or ""
     match = LETTER.match(why)
     if match:
-        return "%s (%s)" % (name, match.group(1)), why[match.end():]
+        letter = match.group(1)
+        if name == "stuck" and letter in STUCK_LABELS:
+            return STUCK_LABELS[letter], why[match.end():]
+        return "%s (%s)" % (name, letter), why[match.end():]
     return name, why
 
 
@@ -136,7 +149,7 @@ def _paint(text, hue, color):
 def _cut_hue(prefix, word, rest, width, color, hue_map):
     """`prefix + word + rest` cut to `width`, `word` painted via `hue_map` when `color` holds."""
     plain = verdict.cut(prefix + word + rest, width)
-    hue = hue_map.get(word.split(" (")[0].strip())
+    hue = hue_map.get(word.split(" (")[0].split(":", 1)[0].strip())
     if not color or not hue or len(plain) < len(prefix) + len(word.rstrip()):
         return plain
     bare = word.rstrip()
@@ -192,6 +205,12 @@ def _helper_text(session, counts=None):
     if lin and lin.get("label"):
         hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
         parts.append("%s%s" % (lin["label"], hbase))
+    if session.get("host") == "agy" and session.get("parent_cid") is None:
+        proc = session.get("process")
+        if proc and proc.get("tty"):
+            parts.append("tab %s" % proc["tty"])
+        elif proc is None:
+            parts.append("detached")
     return " \u00b7 ".join(parts)
 
 
