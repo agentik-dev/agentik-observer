@@ -26,6 +26,7 @@ const NOTHING: ObserverBand = { text: '', waits: false }
 
 let file = ''
 let timers: Array<{ cancel: () => void }> = []
+let legacyEnabled = false
 
 const expand = (p: string, home: string): string =>
   home && (p === '~' || p.startsWith('~/')) ? home + p.slice(1) : p
@@ -86,7 +87,8 @@ export const register: Register = on => {
     for (const t of timers) { try { t.cancel() } catch { /* already done */ } }
     timers = []
     file = ''
-    if ((e as any)?.isInteractive !== true) return r
+    legacyEnabled = String((await $.env.get('AGENTIK_LEGACY_ABOVE_PROMPT')) ?? '') === '1'
+    if (!legacyEnabled || (e as any)?.isInteractive !== true) return r
     const obs = String((await $.env.get('AGENTIK_OBSERVER_STATE')) ?? '')
     const xdg = String((await $.env.get('XDG_STATE_HOME')) ?? '')
     const home = String((await $.env.get('HOME')) ?? '')
@@ -98,6 +100,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (!legacyEnabled) return next(e)
     const props: any = (e as any).props ?? {}
     if (props.hasSurvey === true) return next(e)
     const band: ObserverBand | undefined = (await $.state.get(BAND))?.value

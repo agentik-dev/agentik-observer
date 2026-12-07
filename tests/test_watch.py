@@ -7,11 +7,13 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import unittest
 from unittest import mock
 
 from observer import cli, record, report, verdict, watch
+from observer.agentik_term import term
 from tests import kit
 
 
@@ -187,13 +189,46 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(err, "")
 
     def test_a_tty_clears_and_a_pipe_does_not(self):
-        os.environ.pop("NO_COLOR", None)
-        screen = Terminal()
-        with mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(screen):
-            code = cli.main(["watch", "--ticks", "2"] + self.hooks())
-        self.assertEqual(code, 0)
-        self.assertEqual(screen.getvalue().count(watch.CLEAR), 2)
-        self.assertTrue(screen.getvalue().startswith(watch.CLEAR))
+        tty_env = {"TERM": "xterm-256color", "COLORTERM": "", "CI": "",
+                   "CLI_ACCESSIBLE": "", "AGENTIK_OBSERVER_ACCESSIBLE": ""}
+        with mock.patch.dict(os.environ, tty_env):
+            os.environ.pop("NO_COLOR", None)
+            screen = Terminal()
+            with mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(screen):
+                code = cli.main(["watch", "--ticks", "2"] + self.hooks())
+            self.assertEqual(code, 0)
+            val = screen.getvalue()
+            self.assertEqual(val.count(watch.CLEAR), 2)
+            self.assertEqual(val.count(watch.SYNC_BEGIN), 2)
+            self.assertEqual(val.count(watch.SYNC_END), 2)
+            self.assertTrue(val.startswith(watch.HIDE_CURSOR + watch.SYNC_BEGIN + watch.CLEAR))
+            self.assertTrue(val.endswith(watch.SHOW_CURSOR))
+
+            # Stop redraws on --plain, TERM=dumb, CI, and --accessible even on a TTY
+            for extra_env, extra_args in (
+                ({}, ["--plain"]),
+                ({"TERM": "dumb"}, []),
+                ({"CI": "1"}, []),
+                ({}, ["--accessible"]),
+            ):
+                scr = Terminal()
+                with mock.patch.dict(os.environ, extra_env), \
+                        mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(scr):
+                    c = cli.main(["watch", "--ticks", "2"] + extra_args + self.hooks())
+                self.assertEqual(c, 0)
+                self.assertNotIn(watch.SYNC_BEGIN, scr.getvalue(), (extra_env, extra_args))
+                self.assertNotIn(watch.CLEAR, scr.getvalue(), (extra_env, extra_args))
+                self.assertNotIn(watch.HIDE_CURSOR, scr.getvalue(), (extra_env, extra_args))
+
+            # Cursor restored on KeyboardInterrupt
+            scr_int = Terminal()
+            with mock.patch.object(watch, "sleep", side_effect=KeyboardInterrupt), \
+                    contextlib.redirect_stdout(scr_int):
+                c_int = cli.main(["watch", "--ticks", "5"] + self.hooks())
+            self.assertEqual(c_int, 0)
+            self.assertIn(watch.HIDE_CURSOR, scr_int.getvalue())
+            self.assertIn(watch.SHOW_CURSOR, scr_int.getvalue())
+
         code, out, err, _calls = self.watch()
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
@@ -255,11 +290,11 @@ class TestWatch(kit.FixtureCase):
         self.assertTrue(screens(out)[-1].startswith("Observer 12:02 "), out[-300:])
         self.assertIn("read 3 \u00b7", header(screens(out)[-1]))
 
-    def test_a_first_read_that_fails_exits_2(self):
+    def test_a_first_read_that_fails_exits_3(self):
         os.rename(self.session_root, self.session_root + ".away")
         code, out, err, calls = self.watch()
-        self.assertEqual((code, out, calls), (2, "", []))
-        self.assertIn("observer: the session state root is not readable", err)
+        self.assertEqual((code, out, calls), (3, "", []))
+        self.assertIn("the session state root is not readable", err)
         self.assertEqual(self.lines(), [])
 
 
@@ -275,7 +310,9 @@ class TestWatch(kit.FixtureCase):
         rows = block(out, "SESSIONS")
         self.assertTrue(rows[-1].startswith(" hosts: "))
         data_rows = rows[:-1]
-        top_rows = [r for r in data_rows if not r.lstrip().startswith(("\u251c\u2500", "\u2514\u2500"))]
+        uok = report.unicode_ok()
+        conns = (report.tree_conn(False, unicode_ok=uok), report.tree_conn(True, unicode_ok=uok))
+        top_rows = [r for r in data_rows if not r.lstrip().startswith(conns)]
         self.assertEqual(len(top_rows), 13)
         self.assertEqual(len(data_rows), 14)
         for r in top_rows[:4]:
@@ -343,21 +380,30 @@ class TestWatch(kit.FixtureCase):
         self.assertNotIn("a line of an earlier run", out)
 
     def test_no_color_strips_the_escapes(self):
-        def run(env):
+        def run(env, extra=()):
+            base = {"TERM": "xterm", "COLORTERM": "", "CI": "",
+                    "CLI_ACCESSIBLE": "", "AGENTIK_OBSERVER_ACCESSIBLE": ""}
+            base.update(env)
             screen = Terminal()
-            with mock.patch.dict(os.environ, env), mock.patch.object(watch, "sleep"), \
+            with mock.patch.dict(os.environ, base), mock.patch.object(watch, "sleep"), \
                     contextlib.redirect_stdout(screen):
-                code = cli.main(["watch", "--ticks", "2"] + self.hooks())
+                os.environ.pop("NO_COLOR", None)
+                os.environ.update({k: v for k, v in env.items() if k == "NO_COLOR"})
+                code = cli.main(["watch", "--ticks", "2"] + list(extra) + self.hooks())
             self.assertEqual(code, 0)
             return screen.getvalue()
 
-        os.environ.pop("NO_COLOR", None)
         painted = run({})
-        self.assertTrue(painted.startswith(watch.CLEAR), painted[:20])
+        self.assertTrue(painted.startswith(watch.HIDE_CURSOR + watch.SYNC_BEGIN + watch.CLEAR), painted[:30])
         self.assertIn(watch.BOLD + "YOU" + watch.RESET, painted)
         self.assertIn(watch.RED + "stuck: respawn" + watch.RESET, painted)
         self.assertIn(watch.YELLOW + "waiting on you" + watch.RESET, painted)
-        plain = run({"NO_COLOR": "1"})
+
+        nc = run({"NO_COLOR": "1"})
+        self.assertIsNone(re.search(r"\x1b\[[0-9;]*m", nc))
+        self.assertEqual(term.visible(painted), term.visible(nc))
+
+        plain = run({}, extra=("--plain",))
         self.assertNotIn("\x1b", plain)
         self.assertEqual(plain.count("\nYOU\n"), 2)
         self.assertTrue(plain.startswith("Observer "), plain[:20])
@@ -546,14 +592,21 @@ class TestWatchHeadline(kit.FixtureCase):
 
     def test_on_a_tty_the_headline_error_line_follows_the_screen(self):
         """slice-5 review F1: the clear never wipes it; stdout and stderr share one terminal, as on a pty."""
-        os.environ.pop("NO_COLOR", None)
-        term = Terminal()
-        with mock.patch.object(watch, "sleep"), \
+        tty_env = {"TERM": "xterm-256color", "COLORTERM": "", "CI": "",
+                   "CLI_ACCESSIBLE": "", "AGENTIK_OBSERVER_ACCESSIBLE": ""}
+        term_buf = Terminal()
+        with mock.patch.dict(os.environ, tty_env), \
+                mock.patch.object(watch, "sleep"), \
                 mock.patch.object(watch.headline, "write", side_effect=OSError("disk full")), \
-                contextlib.redirect_stdout(term), contextlib.redirect_stderr(term):
+                contextlib.redirect_stdout(term_buf), contextlib.redirect_stderr(term_buf):
+            os.environ.pop("NO_COLOR", None)
             code = cli.main(["watch", "--every", "60", "--ticks", "2"] + self.hooks())
         self.assertEqual(code, 0)
-        shown = term.getvalue().split(watch.CLEAR)
+        cleaned = (term_buf.getvalue()
+                   .replace(watch.SYNC_BEGIN, "")
+                   .replace(watch.SYNC_END, "")
+                   .replace(watch.SHOW_CURSOR, ""))
+        shown = cleaned.split(watch.CLEAR)
         self.assertEqual(len(shown), 3, "two cleared screens")
         for screen in shown[1:]:
             self.assertTrue(screen.startswith("Observer "), "each clear opens a screen")

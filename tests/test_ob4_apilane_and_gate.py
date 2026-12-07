@@ -158,11 +158,12 @@ class TestNestedClaudeAndCrossHostApiChildren(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(by_sid[self.cid_agy]["name"], "waiting on a helper")
         self.assertEqual([c["sid"] for c in by_sid[self.cid_agy]["children"]], ["f-agy-01"])
 
-        # Text `status` table renders `├─` / `└─` tree
+        # Text `status` table renders `├─` / `└─` tree (or ASCII `|-` / `` `- `` under TERM=dumb)
         code, out_txt, err = self.cli("status", *self.hooks())
         self.assertEqual(code, 0, err)
-        self.assertIn("\u251c\u2500", out_txt)
-        self.assertIn("\u2514\u2500", out_txt)
+        uok = report.unicode_ok()
+        self.assertIn(report.tree_conn(False, unicode_ok=uok), out_txt)
+        self.assertIn(report.tree_conn(True, unicode_ok=uok), out_txt)
         self.assertIn("review: check auth (f-agy-01)", out_txt)
 
 

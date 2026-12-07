@@ -3,8 +3,8 @@
     agentik-observer [--version] <verb> [options]
 
 The verbs are `status`, `report`, `watch`, `inspect`, `findings` and `doctor`; `watch`
-lives in `observer/watch.py`. Exit codes report the task, not the sessions'
-states: 0 done, 1 a check said no, 2 usage or an unreadable state root.
+lives in `observer/watch.py`. Exit codes report the task: 0 OK/warn, 1 check or
+write failure, 2 usage or bad arguments, 3 unknown/unreadable state root probe.
 
 `status`, `report` and `watch` take two test hooks, `--ps <file>` (a saved `ps
 -axo pid,ppid,etime,command` listing in place of running `ps`) and `--now <iso>`
@@ -13,7 +13,6 @@ clock. `watch` takes a third, `--ticks N`, which stops it after N reads.
 """
 import argparse
 import datetime
-import json
 import os
 import re
 import shutil
@@ -21,10 +20,98 @@ import sys
 import time
 
 from observer import __version__, cursor, guard, headline, record, report, resources, roots, sources, verdict
+from observer.agentik_term import term
 
 PROG = "agentik-observer"
 VERBS = ("status", "report", "watch", "inspect", "findings", "doctor")
 AGENTS = "agentik-agents"
+_COMMAND_OPENINGS = ("agentik-observer ", "agentik ")
+
+
+class UsageError(Exception):
+    """A value or flag the user gave that the CLI cannot accept; exit 2."""
+
+
+class _ObserverParser(argparse.ArgumentParser):
+    """ArgumentParser that raises UsageError instead of printing raw argparse prose."""
+
+    def error(self, message):
+        raise UsageError(message)
+
+
+def _add_global_flags(parser):
+    parser.add_argument("--plain", action="store_true", help="plain text surface, zero escapes")
+    parser.add_argument("--color", action="store_true", help="force tiered ANSI color")
+    parser.add_argument("--no-color", action="store_true", help="disable ANSI color")
+    parser.add_argument("--ascii", action="store_true", help="use 1-column ASCII glyphs")
+    parser.add_argument("--accessible", action="store_true", help="static screen-reader output, no redraw")
+    parser.add_argument("--no-input", action="store_true", help="disable interactive key handling")
+
+
+def resolve_mode(flags=None, args=None):
+    """Resolve Mode from parsed global flags, TTY state, and environment."""
+    if flags is None:
+        flags = {
+            "plain": bool(getattr(args, "plain", False)),
+            "json_mode": bool(getattr(args, "json", False)),
+            "no_color": bool(getattr(args, "no_color", False)),
+            "force_color": bool(getattr(args, "force_color", False)),
+            "ascii_mode": bool(getattr(args, "ascii", False)),
+            "accessible": bool(getattr(args, "accessible", False)),
+            "no_input": bool(getattr(args, "no_input", False)),
+        }
+    return term.choose_mode(
+        plain=flags["plain"],
+        json_mode=flags["json_mode"],
+        no_color=flags["no_color"],
+        force_color=flags["force_color"],
+        ascii_mode=flags["ascii_mode"],
+        accessible=flags["accessible"],
+        no_input=flags["no_input"],
+        stdout_tty=sys.stdout.isatty(),
+        stdin_tty=sys.stdin.isatty(),
+        env=os.environ,
+        accessible_env="AGENTIK_OBSERVER_ACCESSIBLE",
+    )
+
+
+def make_term(flags=None, args=None):
+    """Build a zero-I/O Term writer configured from flags and environment."""
+    if flags is None:
+        flags = {
+            "plain": bool(getattr(args, "plain", False)),
+            "json_mode": bool(getattr(args, "json", False)),
+            "no_color": bool(getattr(args, "no_color", False)),
+            "force_color": bool(getattr(args, "force_color", False)),
+            "ascii_mode": bool(getattr(args, "ascii", False)),
+            "accessible": bool(getattr(args, "accessible", False)),
+            "no_input": bool(getattr(args, "no_input", False)),
+        }
+    return term.Term(
+        no_color=flags["no_color"],
+        env=os.environ,
+        messages={},
+        plain=flags["plain"],
+        force_color=flags["force_color"],
+        ascii_mode=flags["ascii_mode"],
+        accessible=flags["accessible"],
+        accessible_env="AGENTIK_OBSERVER_ACCESSIBLE",
+    )
+
+
+def refusal(label="observer", state="", thing="", why="", rows=(), fix="", args=None, mode=None, t=None):
+    """Emit a copy-safe refusal card on stderr."""
+    writer = t or (getattr(args, "term", None) if args is not None else None) or make_term(args=args)
+    writer.refusal_card(
+        label=label,
+        state=state,
+        thing=thing,
+        why=why,
+        rows=rows,
+        fix=fix,
+        err=True,
+        command_openings=_COMMAND_OPENINGS,
+    )
 
 
 def _every(value):
@@ -59,12 +146,13 @@ def _hooks(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(
+    parser = _ObserverParser(
         prog=PROG,
         description="A lightweight watcher over open Claude Code and Antigravity sessions: what each did, "
                     "what it waits on, and whether it is stuck. It reads; it never acts "
                     "on a watched session.")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    _add_global_flags(parser)
     sub = parser.add_subparsers(dest="verb", metavar="<verb>")
 
     status = sub.add_parser("status", help="one read: a row per live session, its verdict and evidence",
@@ -74,6 +162,7 @@ def build_parser():
     status.add_argument("--all", action="store_true", help="every session in the state root, the gone ones too")
     status.add_argument("--collapsed", action="store_true",
                         help="collapse child subagent and worker trees unless a child needs attention")
+    _add_global_flags(status)
     _hooks(status)
 
     report = sub.add_parser("report", help="the twelve-line read, your moves first",
@@ -83,6 +172,7 @@ def build_parser():
     report.add_argument("--peek", action="store_true", help="read without moving the cursor")
     report.add_argument("--since", metavar="T", help="override the cursor once: 3h, 90m, 14:00 or an ISO time")
     report.add_argument("--json", action="store_true", help="the same facts as one JSON object")
+    _add_global_flags(report)
     _hooks(report)
 
     watch = sub.add_parser("watch", help="redraw the live screen every N seconds; record a verdict's change",
@@ -99,6 +189,7 @@ def build_parser():
                        help="test hook: stop after N reads instead of running until Ctrl-C")
     watch.add_argument("--collapsed", action="store_true",
                        help="start with child subagent and worker trees collapsed")
+    _add_global_flags(watch)
     _hooks(watch)
 
     inspect_p = sub.add_parser("inspect", help="one read: full untruncated diagnostic block for matching sessions",
@@ -107,6 +198,7 @@ def build_parser():
     inspect_p.add_argument("target", help="sid prefix, worker name, or repo name")
     inspect_p.add_argument("--all", action="store_true", help="include gone sessions too")
     inspect_p.add_argument("--json", action="store_true", help="the same facts as JSON")
+    _add_global_flags(inspect_p)
     _hooks(inspect_p)
 
     findings = sub.add_parser("findings", help="the tool lines of the record, for agentik-hq",
@@ -114,14 +206,16 @@ def build_parser():
                                           "observer reads misbehaving, one line per sighting. Writes nothing.")
     findings.add_argument("--json", action="store_true", help="the lines as JSON")
     findings.add_argument("--since", metavar="T", help="from a time: 3h, 90m, 14:00 or an ISO time")
+    _add_global_flags(findings)
 
     doctor = sub.add_parser("doctor", help="the state roots it can read and the tools it finds",
                             description="The state roots it can read, the tools it finds and the "
-                                        "config path it resolved. Writes nothing. Exits 0 when the "
-                                        "session state root is readable, 2 when it is not.")
+                                        "config path it resolved. Writes nothing. Exits 0 when ok, "
+                                        "1 on check fail, 3 when state roots are absent.")
     doctor.add_argument("--json", action="store_true", help="the same facts as JSON")
     doctor.add_argument("--agents-root", metavar="DIR",
                         help="override the agentik-agents state directory")
+    _add_global_flags(doctor)
     return parser
 
 
@@ -212,52 +306,111 @@ def _tilde(path):
     return path
 
 
-def doctor_table(facts):
-    observer = facts["observer"]
-    if observer["exists"]:
-        observer_state = "writable" if observer["writable"] else "not writable"
-    else:
-        observer_state = "absent, creatable" if observer["writable"] else "absent, not creatable"
+def doctor_checks(facts):
+    """Classify each doctor probe as (state, label, detail, path) for grade_exit and rendering."""
+    session = facts["session"]
+    harness = facts["harness"]
+    relay = facts["relay"]
+    obs = facts["observer"]
     agents = facts["agents"]
     config = facts["config"]
-    rows = [
-        ("root", "state", "path"),
-        ("session", _root_state(facts["session"], "sessions"), facts["session"]["path"]),
-        ("relay", _root_state(facts["relay"], "nights"), facts["relay"]["path"]),
-        ("harness", _root_state(facts["harness"], "sessions"), facts["harness"]["path"]),
-        ("observer", observer_state + _how(observer["found_by"]), observer["path"]),
-        ("agents", "on PATH" if agents["on_path"] else "not on PATH: helpers as a count",
+
+    def _primary_state(root_facts, other_readable):
+        if root_facts["readable"]:
+            return "ok"
+        if root_facts["exists"]:
+            return "fail"
+        return "note" if other_readable else "unknown"
+
+    sess_outcome = _primary_state(session, harness["readable"])
+    harn_outcome = _primary_state(harness, session["readable"])
+    relay_outcome = "ok" if relay["readable"] else ("warn" if relay["exists"] else "note")
+    obs_outcome = "ok" if obs["writable"] else "fail"
+    agents_outcome = "ok" if agents["on_path"] else "note"
+    cfg_outcome = "ok" if config["exists"] else "note"
+
+    if obs["exists"]:
+        observer_state = "writable" if obs["writable"] else "not writable"
+    else:
+        observer_state = "absent, creatable" if obs["writable"] else "absent, not creatable"
+
+    return [
+        (sess_outcome, "session", _root_state(session, "sessions"), session["path"]),
+        (relay_outcome, "relay", _root_state(relay, "nights"), relay["path"]),
+        (harn_outcome, "harness", _root_state(harness, "sessions"), harness["path"]),
+        (obs_outcome, "observer", observer_state + _how(obs["found_by"]), obs["path"]),
+        (agents_outcome, "agents",
+         "on PATH" if agents["on_path"] else "not on PATH: helpers as a count",
          agents["path"] or agents["name"]),
-        ("config", "present, read in a later slice" if config["exists"] else "absent: the defaults",
+        (cfg_outcome, "config",
+         "present, read in a later slice" if config["exists"] else "absent: the defaults",
          config["path"]),
     ]
-    widths = [max(len(row[i]) for row in rows) for i in range(2)]
-    lines = ["%s %s" % (PROG, facts["version"])]
-    for name, state, path in rows:
-        lines.append("%-*s  %-*s  %s" % (widths[0], name, widths[1], state, _tilde(path)))
+
+
+def doctor_table(facts, mode=None):
+    m = mode if isinstance(mode, term.Mode) else term.Mode(surface=term.SURFACE_PLAIN, color=False)
+    g = term.glyphs_for(m)
+    checks = doctor_checks(facts)
+    rows = [("", "root", "state", "path")]
+    for st, name, detail, path in checks:
+        rows.append((st, name, detail, _tilde(path)))
+    widths = [max(len(row[1]) for row in rows), max(len(row[2]) for row in rows)]
+    lines = [term.paint_token("%s %s" % (PROG, facts["version"]), term.TokenTitle, m)]
+    for idx, (st, name, detail, path) in enumerate(rows):
+        if idx == 0:
+            mark_col = " "
+            name_txt = term.paint_token(name.ljust(widths[0]), term.TokenMuted, m)
+            det_txt = term.paint_token(detail.ljust(widths[1]), term.TokenMuted, m)
+            path_txt = term.paint_token(path, term.TokenMuted, m)
+        else:
+            raw_mark = g.mark(st)
+            sgr = term.state_color_escape(st, m)
+            mark_col = (sgr + raw_mark + term.RESET) if (m.color and sgr) else raw_mark
+            name_txt = name.ljust(widths[0])
+            det_txt = detail.ljust(widths[1])
+            path_txt = path
+        lines.append("%s  %s  %s  %s" % (mark_col, name_txt, det_txt, path_txt))
     if facts["ok"]:
         if facts["session"]["readable"]:
-            lines.append("doctor: ok, the session state root is readable")
+            msg = "doctor: ok, the session state root is readable"
         else:
-            lines.append("doctor: ok, the harness state root is readable")
+            msg = "doctor: ok, the harness state root is readable"
+        lines.append(term.paint_token(msg, term.TokenOK, m))
     return "\n".join(lines)
 
 
 def doctor(args):
     facts = doctor_facts()
+    checks = doctor_checks(facts)
+    code = term.grade_exit([c[0] for c in checks])
+    t = getattr(args, "term", None) or make_term(args=args)
+    mode = getattr(args, "mode", None) or resolve_mode(args=args)
     if args.json:
-        print(json.dumps(facts, indent=2, sort_keys=True))
+        t.json(facts)
     else:
-        print(doctor_table(facts))
-    if not facts["ok"]:
-        print("doctor: the session state root is not readable: %s" % facts["session"]["path"],
-              file=sys.stderr)
-        return 2
-    return 0
-
-
-class UsageError(Exception):
-    """A value the user gave that the verb cannot read; exit 2."""
+        t.verbatim(doctor_table(facts, mode=mode))
+    if code != term.EXIT_OK:
+        if not facts["ok"]:
+            refusal(
+                label="doctor",
+                state="the session state root is not readable",
+                thing=facts["session"]["path"],
+                why="neither session nor harness state root is readable",
+                fix="agentik-observer doctor --json",
+                args=args,
+                t=t,
+            )
+        elif not facts["observer"]["writable"]:
+            refusal(
+                label="doctor",
+                state="the observer state root is not writable",
+                thing=facts["observer"]["path"],
+                fix="agentik-observer doctor --json",
+                args=args,
+                t=t,
+            )
+    return code
 
 
 def parse_now(value):
@@ -308,7 +461,14 @@ def look(args, now):
     harness_root = roots.harness_root()
     agents_root = roots.agents_root(getattr(args, "agents_root", None))
     if not _readable(session_root) and not _readable(harness_root):
-        print("observer: the session state root is not readable: %s" % session_root, file=sys.stderr)
+        refusal(
+            label="observer",
+            state="the session state root is not readable",
+            thing=session_root,
+            rows=[("session", session_root), ("harness", harness_root)],
+            fix="agentik-observer doctor",
+            args=args,
+        )
         return None
     cfg = verdict.config()
     ps_text = _ps_text(args)
@@ -389,14 +549,16 @@ def footer(live, sessions, now, meta):
 
 
 def status(args):
+    t = getattr(args, "term", None) or make_term(args=args)
+    mode = getattr(args, "mode", None) or resolve_mode(args=args)
     try:
         now = parse_now(args.now)
         seen = look(args, now)
     except UsageError as exc:
-        print("observer: %s" % exc, file=sys.stderr)
-        return 2
+        refusal(label="usage", state=str(exc), fix="agentik-observer status --help", args=args, t=t)
+        return term.EXIT_USAGE
     if seen is None:
-        return 2
+        return term.EXIT_UNKNOWN
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
     top_all, _all_kids, _all_counts = report.hierarchy(sessions, verdicts, all_sessions=sessions, show_all=True)
@@ -422,27 +584,27 @@ def status(args):
                "tools": record.sightings(live, verdicts, now),
                "known": len(top_all), "anonymous_claudes": meta["anonymous"],
                "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
-        print(json.dumps(out, indent=2, sort_keys=True))
-        return 0
-    use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        t.json(out)
+        return term.EXIT_OK
     for line in report.table(shown, verdicts, now, meta["agents"], all_sessions=sessions,
                              show_all=args.all, collapsed=getattr(args, "collapsed", False),
-                             color=use_color):
-        print(line)
-    print(footer(top_live, top_all, now, meta))
-    return 0
+                             color=mode.color, mode=mode):
+        t.verbatim(line)
+    t.verbatim(footer(top_live, top_all, now, meta))
+    return term.EXIT_OK
 
 
 def report_verb(args):
+    t = getattr(args, "term", None) or make_term(args=args)
     try:
         now = parse_now(args.now)
         override = parse_since(args.since, now) if args.since else None
         seen = look(args, now)
     except UsageError as exc:
-        print("observer: %s" % exc, file=sys.stderr)
-        return 2
+        refusal(label="usage", state=str(exc), fix="agentik-observer report --help", args=args, t=t)
+        return term.EXIT_USAGE
     if seen is None:
-        return 2
+        return term.EXIT_UNKNOWN
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
     top_live, _kids, _counts = report.hierarchy(live, verdicts, all_sessions=sessions)
@@ -462,18 +624,18 @@ def report_verb(args):
     tools = record.sightings(live, verdicts, now)
     quotas = meta.get("quotas") or ()
     if args.json:
-        print(json.dumps(report.render_json(live, verdicts, moves, since, now, tools,
-                                            quotas=quotas, all_sessions=sessions),
-                         indent=2, sort_keys=True))
+        t.json(report.render_json(live, verdicts, moves, since, now, tools,
+                                  quotas=quotas, all_sessions=sessions))
     else:
         for line in report.lines(live, verdicts, moves, since, now, tools, quotas=quotas):
-            print(line)
-    code = 0
+            t.verbatim(line)
+    code = term.EXIT_OK
     try:  # every run, --peek included; a fresh file keeps its fresh_s, whoever wrote it (ruling 1b; review F2)
         headline.write(headline.facts(top_live, verdicts, moves, now, "report", headline.report_fresh_s(now)))
     except (guard.GuardError, OSError, ValueError) as exc:
-        print("observer: headline.json was not written: %s" % exc, file=sys.stderr)
-        code = 2
+        refusal(label="report", state="headline.json was not written", why=str(exc),
+                fix="agentik-observer doctor", args=args, t=t)
+        code = term.EXIT_FAIL
     try:
         record.append([record.session_line(s, verdicts[s["sid"]], now) for s in top_live] + tools)
         if not args.peek:
@@ -486,8 +648,9 @@ def report_verb(args):
                                  "commit": commits[0][0] if commits else old.get("commit")}
             cursor.write(now, per)
     except (guard.GuardError, OSError) as exc:
-        print("observer: the record or the cursor was not written: %s" % exc, file=sys.stderr)
-        return 2
+        refusal(label="report", state="the record or the cursor was not written", why=str(exc),
+                fix="agentik-observer doctor", args=args, t=t)
+        return term.EXIT_FAIL
     return code
 
 
@@ -507,18 +670,20 @@ def _matches_target(s, query):
 
 
 def inspect_cmd(args):
+    t = getattr(args, "term", None) or make_term(args=args)
     query = (args.target or "").strip()
     if not query:
-        print("observer: inspect: target must not be empty", file=sys.stderr)
-        return 2
+        refusal(label="usage", state="inspect: target must not be empty",
+                fix="agentik-observer inspect --help", args=args, t=t)
+        return term.EXIT_USAGE
     try:
         now = parse_now(args.now)
         seen = look(args, now)
     except UsageError as exc:
-        print("observer: %s" % exc, file=sys.stderr)
-        return 2
+        refusal(label="usage", state=str(exc), fix="agentik-observer inspect --help", args=args, t=t)
+        return term.EXIT_USAGE
     if seen is None:
-        return 2
+        return term.EXIT_UNKNOWN
     sessions, verdicts, _meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
     pool = sessions if args.all else live
@@ -535,52 +700,219 @@ def inspect_cmd(args):
         moves_by_sid[s["sid"]] = smoves
 
     if args.json:
-        print(json.dumps(
-            report.inspect_json(matches, verdicts, kids_map, counts_map, moves_by_sid, query, now),
-            indent=2, sort_keys=True,
-        ))
-        return 0 if matches else 1
+        t.json(report.inspect_json(matches, verdicts, kids_map, counts_map, moves_by_sid, query, now))
+        return term.EXIT_OK if matches else term.EXIT_FAIL
 
     if not matches:
         gone_matches = [s for s in sessions if verdicts[s["sid"]].name == "gone" and _matches_target(s, query)]
         if gone_matches and not args.all:
-            print("inspect: no live session matched %r (%d gone; pass --all to include)" % (
-                query, len(gone_matches)), file=sys.stderr)
+            refusal(
+                label="inspect",
+                state="no live session matched %r" % query,
+                why="%d gone" % len(gone_matches),
+                fix="agentik-observer inspect %s --all" % query,
+                args=args,
+                t=t,
+            )
         else:
-            print("inspect: no session matched %r" % query, file=sys.stderr)
-        return 1
+            refusal(
+                label="inspect",
+                state="no session matched %r" % query,
+                fix="agentik-observer status --all",
+                args=args,
+                t=t,
+            )
+        return term.EXIT_FAIL
 
     for line in report.inspect_lines(matches, verdicts, kids_map, moves_by_sid, now):
-        print(line)
-    return 0
+        t.verbatim(line)
+    return term.EXIT_OK
 
 
 def findings(args):
+    t = getattr(args, "term", None) or make_term(args=args)
     try:
         since = parse_since(args.since, time.time()) if args.since else None
     except UsageError as exc:
-        print("observer: %s" % exc, file=sys.stderr)
-        return 2
+        refusal(label="usage", state=str(exc), fix="agentik-observer findings --help", args=args, t=t)
+        return term.EXIT_USAGE
     rows = record.read(since=since, kind="tool")
     if args.json:
-        print(json.dumps(rows, indent=2, sort_keys=True))
-        return 0
+        t.json(rows)
+        return term.EXIT_OK
     if not rows:
-        print("findings: none in %s" % record.path())
-        return 0
+        t.verbatim("findings: none in %s" % record.path())
+        return term.EXIT_OK
     for row in rows:
         paths = ", ".join(e.get("path") or "?" for e in row.get("evidence") or [])
-        print("%s %s: %s (%s)" % (row.get("ts"), row.get("tool"), row.get("what"), paths))
-    return 0
+        t.verbatim("%s %s: %s (%s)" % (row.get("ts"), row.get("tool"), row.get("what"), paths))
+    return term.EXIT_OK
+
+
+def _help_index_text():
+    return "\n".join([
+        "%s: watch open Claude Code, Antigravity, and Auggie sessions" % PROG,
+        "",
+        "usage: %s <verb> [options]" % PROG,
+        "",
+        "verbs:",
+        "  status     one read: table of live sessions, verdicts, and evidence",
+        "  report     twelve-line read, your moves first",
+        "  watch      live terminal screen, redraws every N seconds",
+        "  inspect    untruncated diagnostic block for matching sessions",
+        "  findings   tool sighting lines from the record",
+        "  doctor     state roots, tools, and config check",
+        "",
+        "global:",
+        "  --plain       plain text surface, zero ANSI escapes",
+        "  --color       force tiered ANSI color",
+        "  --no-color    disable ANSI color",
+        "  --ascii       1-column ASCII glyphs",
+        "  --accessible  static screen-reader output, no redraw",
+        "  --no-input    disable interactive prompts and keys",
+        "  --json        machine-readable UTF-8 JSON on stdout",
+        "  --version     print version and exit",
+        "",
+        "exit codes:",
+        "  0  ok (warnings pass)",
+        "  1  check or action failed",
+        "  2  bad CLI usage or flag conflict",
+        "  3  unknown or unreadable state root probe",
+        "",
+        "help:",
+        "  %s <verb> --help   options for one verb" % PROG,
+        "  %s help <verb>     same as <verb> --help" % PROG,
+        "  %s help flags      global flags and exit codes" % PROG,
+    ])
+
+
+def _help_flags_text():
+    return "\n".join([
+        "%s: global flags and exit codes" % PROG,
+        "",
+        "global:",
+        "  --plain       plain text surface, zero ANSI escapes (conflicts with --json)",
+        "  --color       force tiered ANSI color on TTY or pipe",
+        "  --no-color    disable ANSI color while keeping screen layout",
+        "  --ascii       use 1-column ASCII marks instead of UTF-8",
+        "  --accessible  disable live redraws for screen readers ($AGENTIK_OBSERVER_ACCESSIBLE, $CLI_ACCESSIBLE)",
+        "  --no-input    disable interactive tty input in watch",
+        "  --json        UTF-8 JSON on stdout; preserves 0/1/2/3 exit codes",
+        "",
+        "exit codes:",
+        "  0  ok (warnings pass)",
+        "  1  check or action failed",
+        "  2  bad CLI usage or flag conflict",
+        "  3  unknown or unreadable state root probe",
+    ])
+
+
+def _subparser_map(parser):
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action.choices
+    return {}
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        flags, rest = term.parse_global_flags(raw_argv, env=os.environ)
+    except ValueError as exc:
+        writer = make_term()
+        refusal(label="usage", state=str(exc), fix="%s help" % PROG, t=writer)
+        return term.EXIT_USAGE
+
+    t = make_term(flags=flags)
+    mode = resolve_mode(flags=flags)
+
+    # Zero-I/O version and help paths before constructing state probes.
+    if rest in (["--version"], ["version"]):
+        if flags["json_mode"]:
+            t.json({"name": PROG, "version": __version__})
+        else:
+            t.verbatim("%s %s" % (PROG, __version__))
+        return term.EXIT_OK
+
+    if rest in (["--help"], ["-h"], ["help"]):
+        t.help_page(_help_index_text(), version=__version__, tool_name=PROG,
+                    command_openings=_COMMAND_OPENINGS)
+        return term.EXIT_OK
+
+    if len(rest) == 2 and rest[0] == "help":
+        topic = rest[1]
+        if topic == "flags":
+            t.help_page(_help_flags_text(), version=__version__, tool_name=PROG,
+                        command_openings=_COMMAND_OPENINGS)
+            return term.EXIT_OK
+        if topic == "all":
+            parser = build_parser()
+            subs = _subparser_map(parser)
+            pages = [_help_index_text()]
+            for v in VERBS:
+                pages.extend(["", subs[v].format_help().rstrip()])
+            t.help_page("\n".join(pages), version=__version__, tool_name=PROG,
+                        command_openings=_COMMAND_OPENINGS)
+            return term.EXIT_OK
+        if topic in VERBS:
+            rest = [topic, "--help"]
+        else:
+            refusal(label="usage", state="unknown help topic", thing=topic,
+                    fix="%s help" % PROG, t=t)
+            return term.EXIT_USAGE
+
+    if not rest:
+        if flags["json_mode"]:
+            refusal(label="usage", state="a verb is needed", fix="%s help" % PROG, t=t)
+            return term.EXIT_USAGE
+        t.welcome(
+            name=PROG,
+            version=__version__,
+            state="waiting",
+            summary="usage: %s <verb> [options]" % PROG,
+            commands=[
+                ("status", "live session table"),
+                ("report", "twelve-line read"),
+                ("watch", "live terminal screen"),
+                ("doctor", "probe state roots"),
+            ],
+            footers=[("Every command", "%s help" % PROG)],
+            err=True,
+        )
+        return term.EXIT_USAGE
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    subs = _subparser_map(parser)
+    if len(rest) >= 2 and rest[0] in subs and any(h in ("-h", "--help") for h in rest[1:]):
+        t.help_page(subs[rest[0]].format_help(), version=__version__, tool_name=PROG,
+                    command_openings=_COMMAND_OPENINGS)
+        return term.EXIT_OK
+
+    try:
+        args = parser.parse_args(rest)
+    except UsageError as exc:
+        verb = rest[0] if rest and rest[0] in VERBS else ""
+        fix_cmd = "%s %s --help" % (PROG, verb) if verb else "%s help" % PROG
+        refusal(label="usage", state=str(exc), fix=fix_cmd, t=t)
+        return term.EXIT_USAGE
+
+    args.plain = flags["plain"]
+    args.force_color = flags["force_color"]
+    args.no_color = flags["no_color"]
+    args.ascii = flags["ascii_mode"]
+    args.accessible = flags["accessible"]
+    args.no_input = flags["no_input"]
+    args.json = flags["json_mode"] or bool(getattr(args, "json", False))
+    args.mode = mode
+    args.term = t
+
     if args.verb is None:
-        parser.print_usage(sys.stderr)
-        print("%s: a verb is needed: %s" % (PROG, ", ".join(VERBS)), file=sys.stderr)
-        return 2
+        refusal(label="usage", state="a verb is needed", fix="%s help" % PROG, args=args, t=t)
+        return term.EXIT_USAGE
+    if args.verb == "watch" and args.json:
+        refusal(label="watch", state="--json is not supported on watch",
+                fix="%s status --json" % PROG, args=args, t=t)
+        return term.EXIT_USAGE
     if args.verb == "doctor":
         return doctor(args)
     if args.verb == "status":

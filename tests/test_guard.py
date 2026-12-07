@@ -24,7 +24,10 @@ NOWHERE = ("os.kill", "os.killpg", "import signal", "os.system", "os.popen", "os
 
 
 def sources():
+    """Yield top-level `observer/*.py` modules; vendored `observer/agentik_term/` is exempt."""
     for name in sorted(os.listdir(PACKAGE)):
+        if name == "agentik_term":
+            continue
         if name.endswith(".py"):
             with open(os.path.join(PACKAGE, name), encoding="utf-8") as fh:
                 yield name, fh.read()

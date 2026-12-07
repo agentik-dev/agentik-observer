@@ -22,6 +22,7 @@ import re
 import time
 
 from observer import sources, verdict as verdicts
+from observer.agentik_term import term
 
 CAP = 12
 YOU_MAX = 4
@@ -36,82 +37,98 @@ PHRASE = {"stuck": "%d stuck", "limited": "%d limited", "waiting on you": ("%d w
           "idle": "%d idle", "busy": "%d busy", "gone": "%d gone"}
 
 
-RESET = "\x1b[0m"
+RESET = term.RESET
 HOST_STYLE = {
-    "claude": ("\u273b", "*", "\x1b[38;5;208m"),
-    "agy": ("\u2726", "+", "\x1b[38;5;75m"),
-    "auggie": ("\u25b2", "^", "\x1b[38;5;43m"),
-    "api": ("\u25c8", "$", "\x1b[38;5;141m"),
-    "local": ("\u25c9", "o", "\x1b[38;5;114m"),
+    "claude": ("\u273b", "*", term.ansi256_sgr(208)),
+    "agy": ("\u2726", "+", term.ansi256_sgr(75)),
+    "auggie": ("\u25b2", "^", term.ansi256_sgr(43)),
+    "api": ("\u25c8", "$", term.ansi256_sgr(141)),
+    "local": ("\u25c9", "o", term.ansi256_sgr(114)),
+}
+_HOST_TOKEN = {
+    "claude": term.TokenWarn,
+    "agy": term.TokenInfo,
+    "auggie": term.TokenAccent,
+    "api": term.TokenUnknown,
+    "local": term.TokenOK,
 }
 FOLD_OPEN_UNICODE, FOLD_OPEN_ASCII = "\u25be", "v"
 FOLD_CLOSED_UNICODE, FOLD_CLOSED_ASCII = "\u25b8", ">"
-CURSOR_UNICODE, CURSOR_ASCII = "\u276f", ">"
-TREE_BRANCH_ASCII, TREE_LAST_ASCII = "|-", "`-"
+CURSOR_UNICODE, CURSOR_ASCII = term.GLYPHS_UTF8.cursor, term.GLYPHS_ASCII.cursor
+TREE_BRANCH_ASCII, TREE_LAST_ASCII = term.GLYPHS_ASCII.tree_branch, term.GLYPHS_ASCII.tree_last
 
 
-def unicode_ok():
-    """False when TERM=dumb or LC_ALL/LC_CTYPE/LANG forces C/POSIX ASCII; else True."""
-    if os.environ.get("TERM") == "dumb":
-        return False
-    lc_all = os.environ.get("LC_ALL")
-    if lc_all is not None:
-        return lc_all.upper() not in ("C", "POSIX")
-    for var in ("LC_CTYPE", "LANG"):
-        if os.environ.get(var, "").upper() in ("C", "POSIX"):
-            return False
-    return True
+def unicode_ok(env=None, mode=None):
+    """False when mode/TERM=dumb or LC_ALL/LC_CTYPE/LANG forces C/POSIX ASCII; else True."""
+    if isinstance(mode, term.Mode):
+        return not mode.ascii
+    e = os.environ if env is None else env
+    return not term.choose_mode(env=e).ascii
 
 
-def host_badge(session, unicode_ok=True):
+def host_badge(session, unicode_ok=True, mode=None):
     """Return `(glyph, short_tag)` identifying the session's vendor/harness host."""
+    uok = (not mode.ascii) if isinstance(mode, term.Mode) else bool(unicode_ok)
     host = (session.get("host") or "claude").lower()
     is_exec = bool(session.get("is_script") or session.get("worker_role") == "script")
-    if host == "claude":
-        return ("\u273b" if unicode_ok else "*", "exec" if is_exec else "claude")
-    if host == "agy":
-        return ("\u2726" if unicode_ok else "+", "exec" if is_exec else "agy")
-    if host == "auggie":
-        return ("\u25b2" if unicode_ok else "^", "exec" if is_exec else "auggie")
-    if host == "api":
-        return ("\u25c8" if unicode_ok else "$", "api")
-    if host == "local":
-        return ("\u25c9" if unicode_ok else "o", "local")
-    return ("\u25c7" if unicode_ok else "?", host)
+    style = HOST_STYLE.get(host)
+    if style is not None:
+        glyph = style[0] if uok else style[1]
+        if host in ("claude", "agy", "auggie") and is_exec:
+            return glyph, "exec"
+        return glyph, host
+    return ("\u25c7" if uok else "?", host)
 
 
-def host_hue(session):
-    """ANSI SGR foreground sequence for a session's host badge."""
+def host_hue(session, mode=None):
+    """ANSI SGR foreground sequence for a session's host badge, routed via mode tier."""
     host = (session.get("host") or "claude").lower()
+    if isinstance(mode, term.Mode):
+        tier = mode.effective_tier()
+        if tier == term.ColorNone:
+            return ""
+        if tier == term.Color16:
+            tok = _HOST_TOKEN.get(host)
+            return term.palette_for(mode).get(tok, "") if tok else ""
+        return HOST_STYLE.get(host, (None, None, ""))[2]
     return HOST_STYLE.get(host, (None, None, ""))[2]
 
 
-def format_badge(session, unicode_ok=True):
+def format_badge(session, unicode_ok=True, mode=None):
     """Plain `glyph short_tag` string for `session`."""
-    glyph, tag = host_badge(session, unicode_ok=unicode_ok)
+    glyph, tag = host_badge(session, unicode_ok=unicode_ok, mode=mode)
     return "%s %s" % (glyph, tag)
 
 
-def paint_badge(session, unicode_ok=True, color=False, width=0):
+def paint_badge(session, unicode_ok=True, color=False, width=0, mode=None):
     """Render `format_badge` with optional ANSI color and plain-width right padding."""
-    plain = format_badge(session, unicode_ok=unicode_ok)
-    hue = host_hue(session)
-    painted = (hue + plain + RESET) if (color and hue) else plain
+    uok = (not mode.ascii) if isinstance(mode, term.Mode) else bool(unicode_ok)
+    use_color = mode.color if isinstance(mode, term.Mode) else bool(color)
+    plain = format_badge(session, unicode_ok=uok)
+    hue = host_hue(session, mode=mode)
+    painted = (hue + plain + RESET) if (use_color and hue) else plain
     pad = max(0, width - len(plain))
     return painted + (" " * pad)
 
 
-def host_legend(unicode_ok=True, color=False, prefix="hosts: ", include_auggie=False):
+def host_legend(unicode_ok=True, color=False, prefix="hosts: ", include_auggie=False, mode=None):
     """Compact 1-line host badge legend."""
-    sep = " \u00b7 " if unicode_ok else " | "
-    hosts = ("claude", "agy", "auggie", "api", "local") if include_auggie else ("claude", "agy", "api", "local")
-    items = [paint_badge({"host": h}, unicode_ok=unicode_ok, color=color) for h in hosts]
+    uok = (not mode.ascii) if isinstance(mode, term.Mode) else bool(unicode_ok)
+    g = term.glyphs_for(not uok)
+    sep = (" %s " % g.note) if uok else " | "
+    hosts = ("claude", "agy", "auggie", "api", "local") if include_aug(include_auggie) else ("claude", "agy", "api", "local")
+    items = [paint_badge({"host": h}, unicode_ok=uok, color=color, mode=mode) for h in hosts]
     return prefix + sep.join(items)
 
 
-def tree_conn(is_last, unicode_ok=True):
-    """Tree connector glyph (`├─` / `└─`)."""
-    return TREE_LAST if is_last else TREE_BRANCH
+def include_aug(flag):
+    return bool(flag)
+
+
+def tree_conn(is_last, unicode_ok=True, mode=None):
+    """Tree connector glyph (`├─` / `└─` or ASCII `|-` / `` `- ``)."""
+    g = term.glyphs_for(mode if isinstance(mode, term.Mode) else (not unicode_ok))
+    return g.tree_last if is_last else g.tree_branch
 
 
 def names(sessions):
@@ -384,8 +401,8 @@ def _urgency(v):
     return URGENCY.index(v.name) if v.name in URGENCY else len(URGENCY)
 
 
-TREE_BRANCH = "\u251c\u2500"
-TREE_LAST = "\u2514\u2500"
+TREE_BRANCH = term.GLYPHS_UTF8.tree_branch
+TREE_LAST = term.GLYPHS_UTF8.tree_last
 
 
 def _top_ancestor(session, by_sid):
@@ -730,12 +747,34 @@ def _child_label(child):
     return child["sid"][:8]
 
 
+def _verdict_token(name):
+    if name == "stuck":
+        return term.TokenBroken
+    if name in ("limited", "waiting on you"):
+        return term.TokenWarn
+    if name == "unknown":
+        return term.TokenUnknown
+    return None
+
+
 def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show_all=False,
-          collapsed=False, color=False):
+          collapsed=False, color=False, mode=None):
     """`status`'s table: sid cut to 8, host, repo, model, zone, verdict, evidence; helpers and workers under their seat.
 
     The evidence column is cut at the verdict's width (`verdict.WHY_CUT`) with `…`, as the verdict
     column is; `status --json` keeps the whole text."""
+    if not isinstance(mode, term.Mode):
+        uok = unicode_ok()
+        mode = term.choose_mode(
+            force_color=bool(color),
+            no_color=not color,
+            ascii_mode=not uok,
+            stdout_tty=bool(color),
+            env=os.environ,
+        )
+    else:
+        uok = not mode.ascii
+        color = mode.color
     top_sessions, kids_map, counts_map = hierarchy(sessions, verdict_by_sid,
                                                    all_sessions=all_sessions, show_all=show_all)
     use_projects = has_project_groups(top_sessions)
@@ -747,7 +786,6 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
     else:
         ordered_items = [(None, top_sessions)]
 
-    uok = unicode_ok()
     all_objs = list(top_sessions)
     for s in top_sessions:
         all_objs.extend(kids_map.get(s["sid"]) or [])
@@ -757,6 +795,7 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
     extra = {}
     group_headers = {}
     row_sessions = {}
+    row_verdicts = {}
     for proj, members in ordered_items:
         if proj is not None:
             group_headers[len(rows)] = "[%s]" % proj
@@ -770,6 +809,7 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
                          model_short(s.get("model")), zone_col or "-", head,
                          verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
             row_sessions[len(rows) - 1] = s
+            row_verdicts[len(rows) - 1] = v
             sublines = []
             lin = s.get("lineage")
             if lin and lin.get("label"):
@@ -799,13 +839,18 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
                 elif counts.get("done") and not show_all:
                     sublines.append("  children: %s" % summary)
                 for idx, c in enumerate(kids):
-                    conn = tree_conn(idx == len(kids) - 1, unicode_ok=uok)
+                    conn = tree_conn(idx == len(kids) - 1, unicode_ok=uok, mode=mode)
                     cv = verdict_by_sid[c["sid"]]
                     czone = (c.get("meter") or {}).get("zone") or (
                         "$%.2f" % c["cost_usd"] if c.get("cost_usd") is not None else "-")
-                    cbadge = paint_badge(c, unicode_ok=uok, color=color, width=badge_w)
+                    cbadge = paint_badge(c, unicode_ok=uok, color=color, width=badge_w, mode=mode)
+                    cv_label = verdicts.label(cv)
+                    if color:
+                        cv_tok = _verdict_token(cv.name)
+                        if cv_tok:
+                            cv_label = term.paint_token(cv_label, cv_tok, mode)
                     sublines.append("  %s %s  %s  %s  %s  %s" % (
-                        conn, cbadge, _child_label(c), model_short(c.get("model")), czone, verdicts.label(cv)))
+                        conn, cbadge, _child_label(c), model_short(c.get("model")), czone, cv_label))
             elif summary:
                 sublines.append("  children: %s" % summary)
             if not s.get("has_helper_children"):
@@ -823,20 +868,30 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
     out = []
     for i, row in enumerate(rows):
         if i in group_headers:
-            out.append(group_headers[i])
+            gh = group_headers[i]
+            out.append(term.paint_token(gh, term.TokenTitle, mode) if color else gh)
         cells = []
         for j, cell in enumerate(row[:6]):
-            if j == 1 and i in row_sessions and color:
-                hue = host_hue(row_sessions[i])
+            if i == 0 and color:
+                painted = term.paint_token(cell, term.TokenMuted, mode)
+                cells.append(painted + (" " * max(0, widths[j] - len(cell))))
+            elif j == 1 and i in row_sessions and color:
+                hue = host_hue(row_sessions[i], mode=mode)
                 painted = (hue + cell + RESET) if hue else cell
+                cells.append(painted + (" " * max(0, widths[j] - len(cell))))
+            elif j == 5 and i in row_verdicts and color:
+                vtok = _verdict_token(row_verdicts[i].name)
+                painted = term.paint_token(cell, vtok, mode) if vtok else cell
                 cells.append(painted + (" " * max(0, widths[j] - len(cell))))
             else:
                 cells.append(cell.ljust(widths[j]))
-        out.append("  ".join(cells) + "  " + row[6])
+        last_cell = term.paint_token(row[6], term.TokenMuted, mode) if (i == 0 and color) else row[6]
+        out.append("  ".join(cells) + "  " + last_cell)
         out.extend(extra.get(i, []))
     if len(rows) > 1:
-        include_aug = any(o.get("host") == "auggie" for o in all_objs)
-        out.append(host_legend(unicode_ok=uok, color=color, prefix="hosts: ", include_auggie=include_aug))
+        include_auggie = any(o.get("host") == "auggie" for o in all_objs)
+        out.append(host_legend(unicode_ok=uok, color=color, prefix="hosts: ",
+                               include_auggie=include_auggie, mode=mode))
     return [line.rstrip() for line in out]
 
 
