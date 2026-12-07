@@ -46,7 +46,7 @@ import threading
 import time
 import tty
 
-from observer import cli, guard, headline, record, report, roots, sources, verdict
+from observer import cli, guard, headline, record, report, resources, roots, sources, verdict
 
 host_badge = report.host_badge
 
@@ -56,10 +56,15 @@ NAME_ONLY = ("busy", "idle", "waiting on a helper")
 VANISHED = "no process and no state directory carry the sid"
 BLOCKS = ("YOU", "SESSIONS", "CHANGES", "TOOLS")
 QUOTA_BLOCK = "USAGE / QUOTA"
+RES_BLOCK = "RESOURCES"
 USAGE_REFRESH_TTL = 180
-BOLD, RED, YELLOW, RESET = "\x1b[1m", "\x1b[31m", "\x1b[33m", "\x1b[0m"
+BOLD, RED, GREEN, YELLOW, RESET = "\x1b[1m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[0m"
+CYAN_BRIGHT = "\x1b[1;36m"
+DIM_GREY = "\x1b[38;5;244m"
+BAR_FILL_UNICODE, BAR_EMPTY_UNICODE = "\u2501", "\u2500"
+BAR_FILL_ASCII, BAR_EMPTY_ASCII = "#", "-"
 HUE = {"stuck": RED, "waiting on you": YELLOW}
-BAND_HUE = {"reserve": RED, "conserve": YELLOW, "paced": YELLOW}
+BAND_HUE = {"steady": GREEN, "reserve": RED, "conserve": YELLOW, "paced": YELLOW}
 WIDTH = 100
 CHANGES_MAX = 8
 WHY_SHORT = 40
@@ -167,31 +172,45 @@ def _cut_painted(prefix, word, rest, width, color):
     return _cut_hue(prefix, word, rest, width, color, HUE)
 
 
-def change_lines(appended, previous, names, now, live_count):
+def change_lines(appended, previous, names, now, live_count, hosts=None, unicode_ok=True):
     """This read's CHANGES lines, in the record's order (ruling 4); pure.
 
     The first read (no `previous`) prints one line, the baseline; a later one a
-    line per record line it appended: `HH:MM  <name>  <old> → <new>: <why>`,
+    line per record line it appended: `HH:MM  <glyph> <name>  <old> → <new>: <why>`,
     `<old> → gone` for a session that left, `tool <tool>: <what>` for a sighting.
     """
     at = verdict.hhmm(now)
     if previous is None:
         return ["baseline at %s: %d session%s" % (at, live_count, "" if live_count == 1 else "s")]
     before = previous[0]
-    pad = max([len(n) for n in names.values()] + [0])
-    out = []
+    hosts = hosts or {}
+    prepared = []
     for line in appended:
         if line.get("kind") == "tool":
-            out.append("%s  tool %s: %s" % (at, line.get("tool"), line.get("what")))
+            prepared.append(("tool", "%s  tool %s: %s" % (at, line.get("tool"), line.get("what"))))
             continue
         sid = (line.get("session") or {}).get("sid") or ""
         repo = (line.get("session") or {}).get("repo")
         name = names.get(sid) or ("%s/%s" % (repo, sid[:8]) if repo else sid[:8])
+        host = hosts.get(sid)
+        if host:
+            glyph = report.host_badge({"host": host}, unicode_ok=unicode_ok)[0]
+            label = "%s %s" % (glyph, name)
+        else:
+            label = name
         old = before.get(sid)
         old_text = named(old["verdict"], old.get("why"))[0] if old else "new"
         new_text, why = named(line["verdict"], line.get("why"))
         tail = "" if line["verdict"] in NAME_ONLY + ("gone",) or not why else ": %s" % why
-        out.append("%s  %s  %s %s %s%s" % (at, name.ljust(pad), old_text, ARROW, new_text, tail))
+        prepared.append(("session", (label, old_text, new_text, tail)))
+    pad = max([len(item[1][0]) for item in prepared if item[0] == "session"] + [0])
+    out = []
+    for kind, data in prepared:
+        if kind == "tool":
+            out.append(data)
+        else:
+            label, old_text, new_text, tail = data
+            out.append("%s  %s  %s %s %s%s" % (at, label.ljust(pad), old_text, ARROW, new_text, tail))
     return out
 
 
@@ -363,13 +382,27 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     def block(title):
         return _paint(title, BOLD, color)
 
-    left = "Observer %s  %d session%s%s%s" % (
-        report.clock(now), len(top_sessions), "" if len(top_sessions) == 1 else "s",
-        DOT, DOT.join(report.phrases(top_sessions, verdict_by_sid)),
+    use_compact = bool(meta["compact"]) if "compact" in meta else (
+        uok and (sys.stdout.isatty() or interactive or color)
     )
+    if use_compact:
+        summary_plain = report.compact_glyph_summary(top_sessions, verdict_by_sid, moves=moves, unicode_ok=uok)
+        left_plain = "Observer %s   %s" % (report.clock(now), summary_plain)
+        left_spans = []
+        if color:
+            for pat, hue in ((r"\u2717\d+", RED), (r"\u23f8\d+", YELLOW)):
+                for m_span in re.finditer(pat, left_plain):
+                    left_spans.append((m_span.start(), m_span.end(), hue))
+        left = _paint_spans(left_plain, left_spans, color)
+    else:
+        left_plain = "Observer %s  %d session%s%s%s" % (
+            report.clock(now), len(top_sessions), "" if len(top_sessions) == 1 else "s",
+            DOT, DOT.join(report.phrases(top_sessions, verdict_by_sid)),
+        )
+        left = left_plain
     if interactive:
         right = "read %d" % meta.get("reads", 1)
-        gap = width - len(left) - len(right)
+        gap = width - len(left_plain) - len(right)
         out = [left + " " * gap + right] if gap >= 2 else [left, right.rjust(width)]
         sub = "every %ds%s[space] fold all%s[j/k+enter] fold one%s[d] done%s[r] refresh%s[q] quit" % (
             meta.get("every", 60), DOT, DOT, DOT, DOT, DOT,
@@ -377,7 +410,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         out.append(verdict.cut(sub, width))
     else:
         right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
-        gap = width - len(left) - len(right)
+        gap = width - len(left_plain) - len(right)
         if gap >= 2:
             out = [left + " " * gap + right]
         else:  # the two sides pass the width: the right goes on the next line, right-aligned (slice 4 ruling 4b)
@@ -394,8 +427,49 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             qrest = "  " + report.fmt_quota_metrics(q)
             out.append(_cut_hue(qprefix, bword, qrest, width, color, BAND_HUE))
 
+    res = meta.get("resources")
+    if res:
+        out += ["", block(RES_BLOCK)]
+        cpu = res.get("cpu") or {}
+        disk = res.get("disk") or {}
+        fill_ch = BAR_FILL_UNICODE if uok else BAR_FILL_ASCII
+        empty_ch = BAR_EMPTY_UNICODE if uok else BAR_EMPTY_ASCII
+        res_rows = [
+            ("cpu", cpu.get("band") or "steady", float(cpu.get("pct") or 0.0),
+             "load %.1f / %d cores" % (float(cpu.get("load_1m") or 0.0), int(cpu.get("cores") or 1))),
+        ]
+        caches = [c for c in (res.get("caches") or ()) if float(c.get("gb") or 0.0) >= 0.1]
+        cache_note = ""
+        if caches:
+            top_c = sorted(caches, key=lambda c: float(c.get("gb") or 0.0), reverse=True)[:4]
+            cache_note = "%scaches: %s" % (DOT, ", ".join("%s %.1f GB" % (c["name"], float(c["gb"])) for c in top_c))
+        res_rows.append((
+            "disk", disk.get("band") or "steady", float(disk.get("used_pct") or 0.0),
+            "%s free / %s%s" % (resources.fmt_gb(disk.get("free_gb")),
+                                resources.fmt_gb(disk.get("total_gb")), cache_note),
+        ))
+        for rlabel, rband, rpct, rtail in res_rows:
+            filled = max(0, min(10, int(round(rpct / 10.0))))
+            bar_plain = (fill_ch * filled) + (empty_ch * (10 - filled))
+            prefix = " %-8s  " % rlabel
+            band_col = rband.ljust(8)
+            mid = "  %s  %3.0f%%  %s" % (bar_plain, rpct, rtail)
+            plain = verdict.cut(prefix + band_col + mid, width)
+            hue = BAND_HUE.get(rband, GREEN)
+            spans = []
+            b_start = len(prefix)
+            b_end = b_start + len(rband)
+            if b_end <= len(plain):
+                spans.append((b_start, b_end, hue))
+            bar_start = len(prefix) + len(band_col) + 2
+            bar_end = min(len(plain), bar_start + filled)
+            if filled > 0 and bar_start < bar_end:
+                spans.append((bar_start, bar_end, hue))
+            out.append(_paint_spans(plain, spans, color))
+
     out += ["", block("YOU")]
-    you_pad = max([len(n) for n in top_names.values()] + [len(n) for n in all_names.values()] + [0])
+    you_pad = max([len(n) for n in top_names.values()] + [len(n) for n in all_names.values()]
+                  + [len(m.get("repo") or "") for m in moves if not m.get("sid")] + [0])
     ordered = sorted(moves, key=lambda m: m["rank"])
     if not ordered:
         out.append(" nothing")
@@ -404,9 +478,12 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         text = m["text"]
         if text.startswith(name):
             text = text[len(name):].lstrip(":").lstrip()
-        out.append(verdict.cut(" %s  %s" % (name.ljust(you_pad), text), width))
+        mark = ("\u2717" if uok else "x") if m["rank"] == 0 else "!"
+        mark_hue = RED if m["rank"] == 0 else YELLOW
+        plain_you = verdict.cut(" %s %s  %s" % (mark, name.ljust(you_pad), text), width)
+        out.append(_paint_spans(plain_you, [(1, 1 + len(mark), mark_hue)], color))
         if m.get("paste"):
-            out.append(" " * (you_pad + 3) + m["paste"])
+            out.append("    " + _paint(m["paste"], CYAN_BRIGHT, color))
 
     out += ["", block("SESSIONS")]
     all_visible_objs = list(top_sessions)
@@ -484,7 +561,8 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             continue
         next_act = (obj.get("charter") or {}).get("next_act")
         gtxt = report.gate_text(obj.get("gate_jobs")) if kind == "session" else ""
-        parts = [p for p in (fold_note, why, gtxt) if p]
+        cpu_badge = ("[%s]" % obj["cpu_tag"]) if obj.get("cpu_tag") else ""
+        parts = [p for p in (fold_note, cpu_badge, why, gtxt) if p]
         body = "  ".join(parts)
         pad_body = body.ljust(wpad) if next_act else body
         rest = ("  %-3s" % pct if pct_col else "") + "  " + pad_body
@@ -502,6 +580,10 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             idx_attn = plain.find(fold_note)
             if idx_attn >= 0:
                 spans.append((idx_attn, idx_attn + len(fold_note), RED))
+        if cpu_badge:
+            idx_cpu = plain.find(cpu_badge)
+            if idx_cpu >= 0:
+                spans.append((idx_cpu, idx_cpu + len(cpu_badge), YELLOW))
         out.append(_paint_spans(plain, spans, color))
     if not data_rows:
         out.append(" none")
@@ -519,9 +601,16 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             out.append(legend_plain)
 
     out += ["", block("CHANGES")]
-    feed = (list(reversed(change_lines(appended, previous, all_names, now, len(top_sessions))))
+    hosts = dict(meta.get("hosts") or {})
+    for s in meta.get("all_sessions") or ():
+        hosts.setdefault(s["sid"], s.get("host", "claude"))
+    for s in sessions:
+        hosts.setdefault(s["sid"], s.get("host", "claude"))
+    feed = (list(reversed(change_lines(appended, previous, all_names, now, len(top_sessions),
+                                        hosts=hosts, unicode_ok=uok)))
             + list(meta.get("earlier") or []))
-    out += [verdict.cut(" " + line, width) for line in feed[:CHANGES_MAX]] or [" none"]
+    ch_prefix = " \u00b7 " if uok else " . "
+    out += [_paint(verdict.cut(ch_prefix + line, width), DIM_GREY, color) for line in feed[:CHANGES_MAX]] or [" none"]
 
     out += ["", block("TOOLS")]
     tools = meta.get("tools") or []
@@ -605,25 +694,35 @@ def tick(args, now, previous, run=None):
     sightings = record.sightings(live, verdicts, now)
     appended = changes(previous, (lines_by_sid, sightings), top_all, now)
     record.append(appended)
-    moves = cli._moves(live, verdicts, now)
+    moves = cli._moves(live, verdicts, now, copy_safe=True)
+    res_data = meta.get("resources")
+    if res_data is None and getattr(args, "ps", None) is None:
+        res_data = resources.snapshot(now, sessions=sessions, allow_bg=(getattr(args, "ticks", None) is None))
+    you_moves = list(moves) + (resources.resource_moves(res_data) if res_data else [])
+    run_hosts = run.setdefault("hosts", {})
+    for s in sessions:
+        run_hosts[s["sid"]] = s.get("host", "claude")
     failed = None
     try:  # after the append; its own error line, so the read still counts (slice 5 ruling 1b, F8)
         headline.write(headline.facts(top_live, verdicts, moves, now, "watch", headline.watch_fresh_s(run["every"])))
     except Exception as exc:
         failed = "watch: headline.json was not written: %s" % exc
-    shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [], all_sessions=sessions)
+    shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [],
+                 resources=res_data, all_sessions=sessions, hosts=dict(run_hosts))
     run["snapshot"] = {
-        "live": live, "verdicts": verdicts, "moves": moves,
+        "live": live, "verdicts": verdicts, "moves": you_moves,
         "appended": appended, "previous": previous, "now": now, "shown": shown,
     }
     _lead(previous)
-    for line in screen(live, verdicts, moves, appended, previous, now, shown, width(), color()):
+    for line in screen(live, verdicts, you_moves, appended, previous, now, shown, width(), color()):
         print(line)
     if failed:  # after the screen, so a TTY's clear never wipes it (slice-5 review F1)
         sys.stdout.flush()
         print(failed, file=sys.stderr)
     names = report.names(live)
-    run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(top_live))))
+    uok = report.unicode_ok()
+    run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(top_live),
+                                                 hosts=run_hosts, unicode_ok=uok)))
                       + list(run.get("earlier") or []))[:CHANGES_MAX]
     return lines_by_sid, sightings, appended
 

@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 
-from observer import __version__, cursor, guard, headline, record, report, roots, sources, verdict
+from observer import __version__, cursor, guard, headline, record, report, resources, roots, sources, verdict
 
 PROG = "agentik-observer"
 VERBS = ("status", "report", "watch", "inspect", "findings", "doctor")
@@ -360,10 +360,11 @@ def look(args, now):
     meta["quotas"] = sources.quotas(harness_root, roots.session_roots(), now,
                                     observer_root=roots.observer_root(),
                                     agents_root=agents_root, agents_data=agents)
+    meta["resources"] = resources.snapshot(now, sessions=sessions, allow_bg=False) if args.ps is None else None
     return sessions, verdicts, meta
 
 
-def _moves(live, verdicts, now=None):
+def _moves(live, verdicts, now=None, copy_safe=False):
     top_live, _kids, _counts = report.hierarchy(live, verdicts)
     top_names = report.names(top_live)
     all_names = report.names(live)
@@ -371,7 +372,7 @@ def _moves(live, verdicts, now=None):
     for s in live:
         label = top_names.get(s["sid"]) or all_names.get(s["sid"])
         out.extend(verdict.moves(s, verdicts[s["sid"]], label, now))
-    return out + verdict.question_moves(top_live)
+    return out + verdict.question_moves(top_live, copy_safe=copy_safe)
 
 
 def footer(live, sessions, now, meta):
@@ -402,8 +403,10 @@ def status(args):
         shown, verdicts, all_sessions=sessions, show_all=args.all,
     )
     if args.json:
+        all_moves = _moves(live, verdicts, now) + resources.resource_moves(meta.get("resources"))
         out = {"now": sources.iso(now),
                "quotas": meta.get("quotas") or [],
+               "resources": meta.get("resources"),
                "gate_jobs": meta.get("gate_jobs") or [],
                "projects": report.projects_json(top_shown, verdicts, kids_map, counts_map),
                "sessions": [report.session_json(s, verdicts[s["sid"]], now,
@@ -412,7 +415,7 @@ def status(args):
                                                 child_counts_val=counts_map.get(s["sid"]))
                             for s in top_shown],
                "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
-                         for m in sorted(_moves(live, verdicts, now), key=lambda m: m["rank"])],
+                         for m in sorted(all_moves, key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
                "known": len(top_all), "anonymous_claudes": meta["anonymous"],
                "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
@@ -525,7 +528,7 @@ def inspect_cmd(args):
     for s in matches:
         smoves = verdict.moves(s, verdicts[s["sid"]], all_names.get(s["sid"]), now)
         if s.get("open_questions") and s.get("parent_cid") is None:
-            smoves.extend(verdict.question_moves([s]))
+            smoves.extend(verdict.question_moves([s], copy_safe=True))
         moves_by_sid[s["sid"]] = smoves
 
     if args.json:

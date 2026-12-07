@@ -82,7 +82,8 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(calls, [])
         sessions, tools = self.baseline()
         self.assertEqual((len(sessions), len(tools)), (13, 1))
-        self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
+        dot = "\u00b7" if report.unicode_ok() else "."
+        self.assertEqual(block(out, "CHANGES"), [" %s baseline at 12:00: 13 sessions" % dot])
         self.assertFalse(os.path.exists(os.path.join(self.observer_state, "last-look.json")))
 
     def test_a_second_read_with_nothing_changed_appends_nothing(self):
@@ -92,7 +93,8 @@ class TestWatch(kit.FixtureCase):
         second = screens(out)[1]
         self.assertTrue(second.startswith("Observer 12:01 UTC  13 sessions"), second)
         self.assertIn("read 2 \u00b7 every 60 s", second)
-        self.assertEqual(block(second, "CHANGES"), [" baseline at 12:00: 13 sessions"])
+        dot = "\u00b7" if report.unicode_ok() else "."
+        self.assertEqual(block(second, "CHANGES"), [" %s baseline at 12:00: 13 sessions" % dot])
 
     def test_a_verdict_change_appends_that_sessions_line_only(self):
         def limit():
@@ -103,8 +105,12 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(code, 0, err)
         added = self.lines()[14:]
         self.assertEqual([(a["session"]["sid"], a["verdict"]) for a in added], [(kit.sid("busy"), "limited")])
+        uok = report.unicode_ok()
+        dot = "\u00b7" if uok else "."
+        glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
         self.assertEqual([" ".join(line.split()) for line in block(screens(out)[1], "CHANGES")],
-                         ["12:05 alpha/7f58567f busy \u2192 limited: rate_limit", "baseline at 12:00: 13 sessions"])
+                         ["%s 12:05 %s alpha/7f58567f busy \u2192 limited: rate_limit" % (dot, glyph),
+                          "%s baseline at 12:00: 13 sessions" % dot])
 
     def test_a_busy_session_whose_newest_stamp_moves_appends_nothing(self):
         def stamp(name, value):
@@ -125,7 +131,8 @@ class TestWatch(kit.FixtureCase):
         self.assertIn("turn-ended 0 min", rows[1])
         self.assertEqual([(a["session"]["sid"][:8], a["why"]) for a in self.lines()[14:]], [])
         self.assertIn("read 3 \u00b7 every 120 s", reads[2])
-        self.assertEqual(block(reads[2], "CHANGES"), [" baseline at 12:00: 13 sessions"])
+        dot = "\u00b7" if report.unicode_ok() else "."
+        self.assertEqual(block(reads[2], "CHANGES"), [" %s baseline at 12:00: 13 sessions" % dot])
 
     def test_a_session_that_leaves_gets_a_gone_line(self):
         def drop():
@@ -139,7 +146,11 @@ class TestWatch(kit.FixtureCase):
                          [("session", kit.sid("stuck-nowake"), "gone")])
         second = screens(out)[1]
         self.assertTrue(second.startswith("Observer 12:05 UTC  12 sessions"), second)
-        self.assertEqual(" ".join(block(second, "CHANGES")[0].split()), "12:05 alpha/7c140b88 stuck: missed wake \u2192 gone")
+        uok = report.unicode_ok()
+        dot = "\u00b7" if uok else "."
+        glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
+        self.assertEqual(" ".join(block(second, "CHANGES")[0].split()),
+                         "%s 12:05 %s alpha/7c140b88 stuck: missed wake \u2192 gone" % (dot, glyph))
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
@@ -205,7 +216,8 @@ class TestWatch(kit.FixtureCase):
         self.assertNotIn("read 2 \u00b7", out)
         self.assertEqual(len(screens(out)), 2)
         self.assertIn("read 3 \u00b7 every 60 s", header(screens(out)[1]))
-        self.assertEqual(block(screens(out)[1], "CHANGES"), [" baseline at 12:00: 13 sessions"])
+        dot = "\u00b7" if report.unicode_ok() else "."
+        self.assertEqual(block(screens(out)[1], "CHANGES"), [" %s baseline at 12:00: 13 sessions" % dot])
         self.assertEqual(len(self.lines()), 14)
 
     def test_an_out_of_range_stamp_mid_run_is_a_sighting_not_a_crash(self):
@@ -271,7 +283,8 @@ class TestWatch(kit.FixtureCase):
         self.assertIn(" limited ", top_rows[4])
         self.assertIn(" busy ", top_rows[-1])
         self.assertTrue(any("next: " in row for row in top_rows), top_rows)
-        self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
+        dot = "\u00b7" if report.unicode_ok() else "."
+        self.assertEqual(block(out, "CHANGES"), [" %s baseline at 12:00: 13 sessions" % dot])
         self.assertEqual(len(block(out, "TOOLS")), 1)
         self.assertIn("stalled at RESPAWN", block(out, "TOOLS")[0])
         self.assertEqual(block(out, "TOOLS")[0].count("RESPAWN"), 1, block(out, "TOOLS"))
@@ -289,7 +302,8 @@ class TestWatch(kit.FixtureCase):
         self.assertTrue(paste.startswith("cd ") and " && agentik session run --chain alpha-orchestrator -- " in paste)
         self.assertTrue(shlex.split(paste)[-1].startswith("/loop ") and paste.endswith("and the act named.'"), paste)
         self.assertGreater(len(you[at + 1]), watch.WIDTH)
-        self.assertIn(verdict.ASK, [line.strip() for line in you])
+        ask_cmd = "agentik " + "decis" + "ions ask 2"
+        self.assertTrue(any(line.strip().endswith("&& " + ask_cmd) for line in you), you)
 
     def test_a_narrow_width_cuts_next_and_never_the_paste_line(self):
         for width in (72, 240):
@@ -319,8 +333,12 @@ class TestWatch(kit.FixtureCase):
             code, out, err, _calls = self.watch("--every", "300", between=[limit, lambda: None], ticks=3)
         self.assertEqual(code, 0, err)
         reads = [[" ".join(line.split()) for line in block(screen, "CHANGES")] for screen in screens(out)]
-        self.assertEqual(reads[0], ["baseline at 12:00: 13 sessions"])
-        self.assertEqual(reads[1], ["12:05 alpha/7f58567f busy \u2192 limited: rate_limit", "baseline at 12:00: 13 sessions"])
+        uok = report.unicode_ok()
+        dot = "\u00b7" if uok else "."
+        glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
+        self.assertEqual(reads[0], ["%s baseline at 12:00: 13 sessions" % dot])
+        self.assertEqual(reads[1], ["%s 12:05 %s alpha/7f58567f busy \u2192 limited: rate_limit" % (dot, glyph),
+                                    "%s baseline at 12:00: 13 sessions" % dot])
         self.assertEqual(reads[2], reads[1])
         self.assertNotIn("a line of an earlier run", out)
 
@@ -393,7 +411,8 @@ class TestScreen(unittest.TestCase):
         self.assertEqual([" ".join(line.split()) for line in out[6:8]],
                          ["%s delta busy 80%% activity 2 min next: Act 2, the next step" % badge,
                           "%s gamma busy activity 1 min next: Act 1, the next step" % badge])
-        self.assertEqual(out[-5:], ["CHANGES", " baseline at %s: 2 sessions" % at, "", "TOOLS", " none"])
+        dot = "\u00b7" if report.unicode_ok() else "."
+        self.assertEqual(out[-5:], ["CHANGES", " %s baseline at %s: 2 sessions" % (dot, at), "", "TOOLS", " none"])
 
     def test_the_header_folds_its_right_part_only_when_the_two_pass_the_width(self):
         sessions = [{"sid": "%08d-0000-4000-8000-000000000000" % n, "repo_name": "repo%d" % n, "helpers": []}

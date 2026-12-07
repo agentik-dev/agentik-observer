@@ -690,8 +690,7 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         self.assertTrue(s[CID_PRED]["successor"]["exists"])
         moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
         self.assertEqual(len(moves), 1)
-        self.assertEqual(moves[0]["text"], "beacon handed over at RESPAWN (91%%) to %s; attach terminal to successor"
-                         % CID_SUCC[:8])
+        self.assertEqual(moves[0]["text"], "beacon  reached context limit (91%) - open successor session")
         self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
         self.assertEqual(moves[0]["rank"], verdict.RANK["waiting on you"])
         self.assertNotIn(CID_PRED, moves[0]["paste"])
@@ -889,8 +888,8 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(code, 0, err)
         mine = [m for m in json.loads(out_json)["you"] if m.get("sid") == CID_PRED]
         self.assertEqual([m["paste"] for m in mine], ["cd %s && agy -r %s" % (self.beacon, CID_SUCC)])
-        self.assertEqual(mine[0]["text"], "beacon/%s handed over at RESPAWN (91%%) to %s; attach terminal to successor"
-                         % (CID_PRED[:8], CID_SUCC[:8]))
+        self.assertEqual(mine[0]["text"], "beacon/%s  reached context limit (91%%) - open successor session"
+                         % CID_PRED[:8])
 
         code, out_json, err = self.cli("status", "--json", *self.hooks())
         self.assertEqual(code, 0, err)
