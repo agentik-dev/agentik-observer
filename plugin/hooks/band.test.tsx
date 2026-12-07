@@ -29,12 +29,14 @@ const texted = (n: any): any[] =>
     : n.type === 'Text' ? [n] : texted(n.children)
 
 type Setup = { ageS?: number; files?: Record<string, string>; env?: Record<string, string>;
-  interactive?: boolean; beneath?: any }
+  interactive?: boolean; beneath?: any; legacy?: boolean }
 
 const start = async ($: any, on: any, surface: string, o: Setup = {}) => {
   const files = o.files ?? { [FILE]: HEADLINE }
   const reads: string[] = []
-  mock.env(on, o.env ?? { AGENTIK_OBSERVER_STATE: STATE, HOME })
+  const baseEnv = o.env ?? { AGENTIK_OBSERVER_STATE: STATE, HOME }
+  const env = o.legacy === false ? baseEnv : { AGENTIK_LEGACY_ABOVE_PROMPT: '1', ...baseEnv }
+  mock.env(on, env)
   const clock = mock.clock(on, { now: AT_MS + (o.ageS ?? 60) * 1000 })
   on('fs.read', ($$: any, e: any) => {
     reads.push(e.path)
@@ -192,6 +194,13 @@ for (const surface of SURFACES) {
 
   test(`not interactive: no timer, no read, nothing drawn (F7) (${surface})`, { timeoutMs: 1000 }, async ($: any, on: any) => {
     const s = await start($, on, surface, { interactive: false, beneath: ENGINE })
+    await s.clock.advance(90_000)
+    expect(s.reads).toEqual([])
+    nothing(await s.draw())
+  })
+
+  test(`retired by default without AGENTIK_LEGACY_ABOVE_PROMPT=1: no read, nothing drawn (${surface})`, { timeoutMs: 1000 }, async ($: any, on: any) => {
+    const s = await start($, on, surface, { legacy: false, beneath: ENGINE })
     await s.clock.advance(90_000)
     expect(s.reads).toEqual([])
     nothing(await s.draw())
