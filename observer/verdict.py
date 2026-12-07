@@ -370,15 +370,26 @@ def rule_worker_done(s, now, cfg):
             ev_path = tx.get("path") or (_path(s, "meter.json") if s.get("exists") else s.get("dir") or "")
             return Verdict("gone", "subagent parent gone", "",
                            [_ev(ev_path, "parent %s gone" % s["parent_cid"][:8])], [])
+        no_blocker = (
+            s.get("process") is None
+            and tx.get("open_ask_question") is None
+            and tx.get("pending_approval") is None
+            and not meter.get("tool_confirmation_pending")
+        )
         ended_at = tx.get("turn_ended_at")
-        if (ended_at is not None
-                and s.get("process") is None
-                and tx.get("open_ask_question") is None
-                and tx.get("pending_approval") is None
-                and not meter.get("tool_confirmation_pending")
-                and tx.get("error") is None):
+        if no_blocker and ended_at is not None and tx.get("error") is None:
             return Verdict("gone", "subagent completed", "",
                            [_ev(tx["path"], "turn ended at %s (%s)" % (hhmm(ended_at), age(now, ended_at)))], [])
+        if no_blocker and meter.get("handover_state") == "requested":
+            ev_path = tx.get("path") or (_path(s, "meter.json") if s.get("exists") else s.get("dir") or "")
+            return Verdict("gone", "subagent completed", "",
+                           [_ev(ev_path, "handover requested on subagent")], [])
+        top = newest(stamps(s))
+        top_at = top[1] if top else None
+        if no_blocker and top_at is not None and now - top_at > cfg["quiet"]:
+            ev_path = _stamp_path(s, top[0]) if top else (tx.get("path") or _path(s, "meter.json"))
+            return Verdict("gone", "subagent completed", "",
+                           [_ev(ev_path, "quiet since %s (%s)" % (hhmm(top_at), age(now, top_at)))], [])
     return None
 
 
@@ -431,6 +442,15 @@ def rule_helper_or_run(s, now, cfg):
             why = "failed (%s)" % reason if reason else "failed (%s)" % state
             return Verdict("stuck", why, S2, [_ev(ev_path, "%s: %s" % (what, why))], [])
         return Verdict("gone", "failed %s" % hhmm(ended), "", [_ev(ev_path, "%s failed" % what)], [])
+    if s.get("schema") == "agentik.harness.run/1":
+        exit_code = s.get("exit_code")
+        if exit_code not in (None, 0):
+            if ended is None or now - ended <= cfg["horizon"]:
+                why = "failed (exit %s)" % exit_code
+                return Verdict("stuck", why, S2, [_ev(ev_path, "%s: %s" % (what, why))], [])
+            return Verdict("gone", "failed %s" % hhmm(ended), "", [_ev(ev_path, "%s failed" % what)], [])
+        if state in ("ok", "done", "completed", "ended") and s.get("process") is None:
+            return Verdict("gone", "exec run completed", "", [_ev(ev_path, "%s completed" % what)], [])
     if state in ("ok", "done", "completed", "ended"):
         if ended is not None and now - ended <= cfg["quiet"]:
             return Verdict("idle", "completed %s" % age(now, ended), "",

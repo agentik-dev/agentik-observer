@@ -17,6 +17,7 @@ Every function here is pure: the sessions come from `sources.gather` with the
 CLI's git reads attached (`commits`, `since`, `seen`), the verdicts from
 `verdict.decide`.
 """
+import os
 import re
 import time
 
@@ -35,16 +36,106 @@ PHRASE = {"stuck": "%d stuck", "limited": "%d limited", "waiting on you": ("%d w
           "idle": "%d idle", "busy": "%d busy", "gone": "%d gone"}
 
 
+RESET = "\x1b[0m"
+HOST_STYLE = {
+    "claude": ("\u273b", "*", "\x1b[38;5;208m"),
+    "agy": ("\u2726", "+", "\x1b[38;5;75m"),
+    "api": ("\u25c8", "$", "\x1b[38;5;141m"),
+    "local": ("\u25c9", "o", "\x1b[38;5;114m"),
+}
+FOLD_OPEN_UNICODE, FOLD_OPEN_ASCII = "\u25be", "v"
+FOLD_CLOSED_UNICODE, FOLD_CLOSED_ASCII = "\u25b8", ">"
+CURSOR_UNICODE, CURSOR_ASCII = "\u276f", ">"
+TREE_BRANCH_ASCII, TREE_LAST_ASCII = "|-", "`-"
+
+
+def unicode_ok():
+    """False when TERM=dumb or LC_ALL/LC_CTYPE/LANG forces C/POSIX ASCII; else True."""
+    if os.environ.get("TERM") == "dumb":
+        return False
+    lc_all = os.environ.get("LC_ALL")
+    if lc_all is not None:
+        return lc_all.upper() not in ("C", "POSIX")
+    for var in ("LC_CTYPE", "LANG"):
+        if os.environ.get(var, "").upper() in ("C", "POSIX"):
+            return False
+    return True
+
+
+def host_badge(session, unicode_ok=True):
+    """Return `(glyph, short_tag)` identifying the session's vendor/harness host."""
+    host = (session.get("host") or "claude").lower()
+    is_exec = bool(session.get("is_script") or session.get("worker_role") == "script")
+    if host == "claude":
+        return ("\u273b" if unicode_ok else "*", "exec" if is_exec else "claude")
+    if host == "agy":
+        return ("\u2726" if unicode_ok else "+", "exec" if is_exec else "agy")
+    if host == "api":
+        return ("\u25c8" if unicode_ok else "$", "api")
+    if host == "local":
+        return ("\u25c9" if unicode_ok else "o", "local")
+    return ("\u25c7" if unicode_ok else "?", host)
+
+
+def host_hue(session):
+    """ANSI SGR foreground sequence for a session's host badge."""
+    host = (session.get("host") or "claude").lower()
+    return HOST_STYLE.get(host, (None, None, ""))[2]
+
+
+def format_badge(session, unicode_ok=True):
+    """Plain `glyph short_tag` string for `session`."""
+    glyph, tag = host_badge(session, unicode_ok=unicode_ok)
+    return "%s %s" % (glyph, tag)
+
+
+def paint_badge(session, unicode_ok=True, color=False, width=0):
+    """Render `format_badge` with optional ANSI color and plain-width right padding."""
+    plain = format_badge(session, unicode_ok=unicode_ok)
+    hue = host_hue(session)
+    painted = (hue + plain + RESET) if (color and hue) else plain
+    pad = max(0, width - len(plain))
+    return painted + (" " * pad)
+
+
+def host_legend(unicode_ok=True, color=False, prefix="hosts: "):
+    """Compact 1-line host badge legend."""
+    sep = " \u00b7 " if unicode_ok else " | "
+    items = [paint_badge({"host": h}, unicode_ok=unicode_ok, color=color)
+             for h in ("claude", "agy", "api", "local")]
+    return prefix + sep.join(items)
+
+
+def tree_conn(is_last, unicode_ok=True):
+    """Tree connector glyph (`├─` / `└─`)."""
+    return TREE_LAST if is_last else TREE_BRANCH
+
+
 def names(sessions):
-    """Each session's label: its repo's name, with the sid's first 8 when the name repeats."""
+    """Each session's label: its repo's name, with `worker_name` or the sid's first 8 when the name repeats."""
     counts = {}
+    bases = {}
+    tags = {}
     for s in sessions:
-        base = s.get("repo_name") or s["sid"][:8]
+        base = s.get("repo_name") or s.get("worker_name") or s["sid"][:8]
+        bases[s["sid"]] = base
         counts[base] = counts.get(base, 0) + 1
+        use_worker = bool(
+            s.get("worker_name")
+            and (s.get("is_script") or s.get("worker_role") == "script"
+                 or (s.get("host") in ("api", "local") and s.get("parent_cid") is None))
+        )
+        tags[s["sid"]] = s["worker_name"] if use_worker else s["sid"][:8]
+    pair_counts = {}
+    for s in sessions:
+        key = (bases[s["sid"]], tags[s["sid"]])
+        pair_counts[key] = pair_counts.get(key, 0) + 1
     out = {}
     for s in sessions:
-        base = s.get("repo_name") or s["sid"][:8]
-        out[s["sid"]] = base if counts[base] == 1 or base == s["sid"][:8] else "%s/%s" % (base, s["sid"][:8])
+        sid = s["sid"]
+        base = bases[sid]
+        tag = tags[sid] if pair_counts[(base, tags[sid])] == 1 else sid[:8]
+        out[sid] = base if counts[base] == 1 or base == tag else "%s/%s" % (base, tag)
     return out
 
 
@@ -591,8 +682,9 @@ def _child_label(child):
     return child["sid"][:8]
 
 
-def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show_all=False):
-    """`status`'s table: sid cut to 8, repo, model, zone, verdict, evidence; helpers and workers under their seat.
+def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show_all=False,
+          collapsed=False, color=False):
+    """`status`'s table: sid cut to 8, host, repo, model, zone, verdict, evidence; helpers and workers under their seat.
 
     The evidence column is cut at the verdict's width (`verdict.WHY_CUT`) with `…`, as the verdict
     column is; `status --json` keeps the whole text."""
@@ -607,9 +699,16 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
     else:
         ordered_items = [(None, top_sessions)]
 
-    rows = [("sid", "repo", "model", "zone", "verdict", "evidence")]
+    uok = unicode_ok()
+    all_objs = list(top_sessions)
+    for s in top_sessions:
+        all_objs.extend(kids_map.get(s["sid"]) or [])
+    badge_w = max([len(format_badge(o, unicode_ok=uok)) for o in all_objs] + [8])
+
+    rows = [("sid", "host", "repo", "model", "zone", "verdict", "evidence")]
     extra = {}
     group_headers = {}
+    row_sessions = {}
     for proj, members in ordered_items:
         if proj is not None:
             group_headers[len(rows)] = "[%s]" % proj
@@ -619,9 +718,10 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
             zone_col = (s.get("meter") or {}).get("zone")
             if not zone_col and s.get("cost_usd") is not None:
                 zone_col = "$%.2f" % s["cost_usd"]
-            rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
-                         zone_col or "-", head,
+            rows.append((s["sid"][:8], format_badge(s, unicode_ok=uok), s.get("repo_name") or "-",
+                         model_short(s.get("model")), zone_col or "-", head,
                          verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
+            row_sessions[len(rows) - 1] = s
             sublines = []
             lin = s.get("lineage")
             if lin and lin.get("label"):
@@ -638,17 +738,26 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
                 sublines.append("  " + gtxt)
             kids = kids_map.get(s["sid"]) or []
             counts = counts_map.get(s["sid"]) or {}
+            has_attn = (counts.get("attention") or 0) > 0
+            is_collapsed = bool(collapsed and kids and not has_attn)
             summary = child_summary_text(counts, include_done=True)
-            if kids:
-                if counts.get("done") and not show_all:
+            if is_collapsed:
+                fch = FOLD_CLOSED_UNICODE if uok else FOLD_CLOSED_ASCII
+                sublines.append("  %s children: %s" % (fch, summary or ("%d" % len(kids))))
+            elif kids:
+                if collapsed and has_attn:
+                    fch = FOLD_OPEN_UNICODE if uok else FOLD_OPEN_ASCII
+                    sublines.append("  %s children: %s" % (fch, summary))
+                elif counts.get("done") and not show_all:
                     sublines.append("  children: %s" % summary)
                 for idx, c in enumerate(kids):
-                    conn = TREE_LAST if idx == len(kids) - 1 else TREE_BRANCH
+                    conn = tree_conn(idx == len(kids) - 1, unicode_ok=uok)
                     cv = verdict_by_sid[c["sid"]]
                     czone = (c.get("meter") or {}).get("zone") or (
                         "$%.2f" % c["cost_usd"] if c.get("cost_usd") is not None else "-")
-                    sublines.append("  %s %s  %s  %s  %s" % (
-                        conn, _child_label(c), model_short(c.get("model")), czone, verdicts.label(cv)))
+                    cbadge = paint_badge(c, unicode_ok=uok, color=color, width=badge_w)
+                    sublines.append("  %s %s  %s  %s  %s  %s" % (
+                        conn, cbadge, _child_label(c), model_short(c.get("model")), czone, verdicts.label(cv)))
             elif summary:
                 sublines.append("  children: %s" % summary)
             if not s.get("has_helper_children"):
@@ -662,13 +771,23 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
                 sublines.append("  helpers: %d open call%s; helper activity %s" % (
                     len(s["calls"]), "" if len(s["calls"]) == 1 else "s", verdicts.age(now, helper)))
             extra[len(rows) - 1] = sublines
-    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    widths = [max(len(r[i]) for r in rows) for i in range(6)]
     out = []
     for i, row in enumerate(rows):
         if i in group_headers:
             out.append(group_headers[i])
-        out.append("  ".join(cell.ljust(widths[j]) for j, cell in enumerate(row[:5])) + "  " + row[5])
+        cells = []
+        for j, cell in enumerate(row[:6]):
+            if j == 1 and i in row_sessions and color:
+                hue = host_hue(row_sessions[i])
+                painted = (hue + cell + RESET) if hue else cell
+                cells.append(painted + (" " * max(0, widths[j] - len(cell))))
+            else:
+                cells.append(cell.ljust(widths[j]))
+        out.append("  ".join(cells) + "  " + row[6])
         out.extend(extra.get(i, []))
+    if len(rows) > 1:
+        out.append(host_legend(unicode_ok=uok, color=color, prefix="hosts: "))
     return [line.rstrip() for line in out]
 
 

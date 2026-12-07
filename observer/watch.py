@@ -35,14 +35,20 @@ read still counts, so no record line repeats.
 test hooks. A first read that fails exits 2 as `status` does; a later one,
 whatever it raised, prints one stderr line and the loop goes on.
 """
+import io
 import os
 import re
+import select
 import shutil
 import sys
+import termios
 import threading
 import time
+import tty
 
 from observer import cli, guard, headline, record, report, roots, sources, verdict
+
+host_badge = report.host_badge
 
 sleep = time.sleep
 CLEAR = "\x1b[H\x1b[2J"
@@ -214,6 +220,111 @@ def _helper_text(session, counts=None):
     return " \u00b7 ".join(parts)
 
 
+class ViewState:
+    """Interactive expand/collapse, completed-child, and cursor state for `watch`."""
+
+    def __init__(self, expanded_all=True, show_done_children=False, interactive=False, cursor_sid=None):
+        self.expanded_all = expanded_all
+        self.row_overrides = {}
+        self.show_done_children = show_done_children
+        self.interactive = interactive
+        self.cursor_sid = cursor_sid
+
+    def is_expanded(self, sid, has_attention=False):
+        if sid in self.row_overrides:
+            return self.row_overrides[sid]
+        if has_attention:
+            return True
+        return self.expanded_all
+
+    def apply_key(self, key, visible_parents, parents_with_children, counts_map=None):
+        if not key:
+            return "none"
+        if key in ("q", "Q"):
+            return "quit"
+        if key in ("r", "R"):
+            return "refresh"
+        if key in (" ", "e", "E"):
+            self.expanded_all = not self.expanded_all
+            self.row_overrides.clear()
+            return "redraw"
+        if key in ("d", "D"):
+            self.show_done_children = not self.show_done_children
+            return "redraw"
+        if key in ("j", "\x1b[B", "\x1bOB"):
+            if not visible_parents:
+                return "none"
+            if self.cursor_sid not in visible_parents:
+                self.cursor_sid = visible_parents[0]
+            else:
+                idx = visible_parents.index(self.cursor_sid)
+                self.cursor_sid = visible_parents[min(idx + 1, len(visible_parents) - 1)]
+            return "redraw"
+        if key in ("k", "\x1b[A", "\x1bOA"):
+            if not visible_parents:
+                return "none"
+            if self.cursor_sid not in visible_parents:
+                self.cursor_sid = visible_parents[0]
+            else:
+                idx = visible_parents.index(self.cursor_sid)
+                self.cursor_sid = visible_parents[max(idx - 1, 0)]
+            return "redraw"
+        if key in ("\r", "\n", "\t"):
+            target = (self.cursor_sid if self.cursor_sid in visible_parents
+                      else (visible_parents[0] if visible_parents else None))
+            if target and target in parents_with_children:
+                attn = ((counts_map or {}).get(target) or {}).get("attention", 0) > 0
+                self.row_overrides[target] = not self.is_expanded(target, has_attention=attn)
+                return "redraw"
+            return "none"
+        if len(key) == 1 and "1" <= key <= "9":
+            n = int(key) - 1
+            if 0 <= n < len(parents_with_children):
+                target = parents_with_children[n]
+                attn = ((counts_map or {}).get(target) or {}).get("attention", 0) > 0
+                self.row_overrides[target] = not self.is_expanded(target, has_attention=attn)
+                return "redraw"
+            return "none"
+        return "none"
+
+
+def visible_order(sessions, verdict_by_sid, all_sessions=None, show_done=False):
+    """Compute hierarchy, grouped display order, visible parent sids, and parents with children."""
+    top_sessions, kids_map, counts_map = report.hierarchy(
+        sessions, verdict_by_sid, all_sessions=all_sessions, show_all=show_done,
+    )
+    top_names = report.names(top_sessions)
+    use_projects = report.has_project_groups(top_sessions)
+    if use_projects:
+        grouped = report.project_groups(top_sessions, verdict_by_sid, kids_map, counts_map, by_urgency=True)
+    else:
+        flat = sorted(top_sessions, key=lambda s: (
+            ORDER.index(verdict_by_sid[s["sid"]].name)
+            if verdict_by_sid[s["sid"]].name in ORDER else len(ORDER),
+            top_names[s["sid"]],
+        ))
+        grouped = [(None, flat)]
+    visible_parents = [s["sid"] for _proj, members in grouped for s in members]
+    parents_with_children = [sid for sid in visible_parents if kids_map.get(sid)]
+    return top_sessions, kids_map, counts_map, use_projects, grouped, visible_parents, parents_with_children
+
+
+def _paint_spans(plain, spans, color):
+    """Wrap non-overlapping `(start, end, hue)` slices inside `plain` so `Visible == NO_COLOR`."""
+    if not color or not spans:
+        return plain
+    out = []
+    pos = 0
+    for start, end, hue in sorted(spans, key=lambda item: item[0]):
+        if not hue or start < pos or end > len(plain):
+            continue
+        out.append(plain[pos:start])
+        out.append(_paint(plain[start:end], hue, True))
+        pos = end
+    out.append(plain[pos:])
+    return "".join(out)
+
+
 def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width, color):
     """The live screen as lines; pure (slice 3 rulings 1, 4 and 5).
 
@@ -223,9 +334,29 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     `reads`, `every`, `tools` (the sightings), `quotas`, `all_sessions`, and
     `earlier` (the CHANGES lines of this run's earlier reads, newest first).
     """
-    top_sessions, kids_map, counts_map = report.hierarchy(
-        sessions, verdict_by_sid, all_sessions=meta.get("all_sessions"), show_all=False,
+    meta = meta or {}
+    uok = meta["unicode_ok"] if "unicode_ok" in meta else report.unicode_ok()
+    view = meta.get("view")
+    if view is not None:
+        show_done = view.show_done_children
+        interactive = view.interactive
+        cursor_sid = view.cursor_sid
+        is_expanded_fn = view.is_expanded
+    else:
+        collapsed = bool(meta.get("collapsed", False))
+        show_done = bool(meta.get("show_done_children", False))
+        interactive = bool(meta.get("interactive", False))
+        cursor_sid = meta.get("cursor_sid")
+        is_expanded_fn = lambda _sid, has_attn=False: True if (has_attn or not collapsed) else False
+
+    top_sessions, kids_map, counts_map, _use_projects, grouped, visible_parents, _with_kids = visible_order(
+        sessions, verdict_by_sid, all_sessions=meta.get("all_sessions"), show_done=show_done,
     )
+    if interactive and visible_parents and cursor_sid not in visible_parents:
+        cursor_sid = visible_parents[0]
+        if view is not None:
+            view.cursor_sid = cursor_sid
+
     all_names = report.names(sessions)
     top_names = report.names(top_sessions)
 
@@ -236,12 +367,21 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         report.clock(now), len(top_sessions), "" if len(top_sessions) == 1 else "s",
         DOT, DOT.join(report.phrases(top_sessions, verdict_by_sid)),
     )
-    right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
-    gap = width - len(left) - len(right)
-    if gap >= 2:
-        out = [left + " " * gap + right]
-    else:  # the two sides pass the width: the right goes on the next line, right-aligned (slice 4 ruling 4b)
-        out = [left, right.rjust(width)]
+    if interactive:
+        right = "read %d" % meta.get("reads", 1)
+        gap = width - len(left) - len(right)
+        out = [left + " " * gap + right] if gap >= 2 else [left, right.rjust(width)]
+        sub = "every %ds%s[space] fold all%s[j/k+enter] fold one%s[d] done%s[r] refresh%s[q] quit" % (
+            meta.get("every", 60), DOT, DOT, DOT, DOT, DOT,
+        )
+        out.append(verdict.cut(sub, width))
+    else:
+        right = "read %d%severy %d s%sCtrl-C stops" % (meta.get("reads", 1), DOT, meta.get("every", 60), DOT)
+        gap = width - len(left) - len(right)
+        if gap >= 2:
+            out = [left + " " * gap + right]
+        else:  # the two sides pass the width: the right goes on the next line, right-aligned (slice 4 ruling 4b)
+            out = [left, right.rjust(width)]
 
     quotas = meta.get("quotas") or []
     if quotas:
@@ -269,67 +409,114 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             out.append(" " * (you_pad + 3) + m["paste"])
 
     out += ["", block("SESSIONS")]
-    use_projects = report.has_project_groups(top_sessions)
-    if use_projects:
-        grouped = report.project_groups(top_sessions, verdict_by_sid, kids_map, counts_map, by_urgency=True)
-    else:
-        flat = sorted(top_sessions, key=lambda s: (
-            ORDER.index(verdict_by_sid[s["sid"]].name)
-            if verdict_by_sid[s["sid"]].name in ORDER else len(ORDER),
-            top_names[s["sid"]],
-        ))
-        grouped = [(None, flat)]
+    all_visible_objs = list(top_sessions)
+    for sid in visible_parents:
+        all_visible_objs.extend(kids_map.get(sid) or [])
+    badge_w = max([len(report.format_badge(o, unicode_ok=uok)) for o in all_visible_objs] + [8])
 
     row_items = []
     for proj, members in grouped:
         if proj is not None:
-            row_items.append(("project", proj, None, None, None, None))
+            row_items.append(("project", proj, None, None, None, None, None, None))
         for s in members:
-            v = verdict_by_sid[s["sid"]]
+            sid = s["sid"]
+            v = verdict_by_sid[sid]
             word, why = named(v.name, v.why)
             why = _unaged(why)
-            helper = _helper_text(s, counts_map.get(s["sid"]))
+            counts = counts_map.get(sid) or {}
+            helper = _helper_text(s, counts)
             if helper:
                 why = "%s \u00b7 %s" % (why, helper) if why else helper
-            lead_label = (" " + top_names[s["sid"]]) if proj is not None else top_names[s["sid"]]
-            row_items.append(("session", s, lead_label, word,
+            kids = kids_map.get(sid) or []
+            has_attn = (counts.get("attention") or 0) > 0
+            expanded = is_expanded_fn(sid, has_attn) if kids else False
+
+            cursor_ch = ((report.CURSOR_UNICODE if uok else report.CURSOR_ASCII)
+                         if (interactive and cursor_sid == sid) else " ")
+            if kids:
+                fold_ch = ((report.FOLD_OPEN_UNICODE if uok else report.FOLD_OPEN_ASCII) if expanded
+                           else (report.FOLD_CLOSED_UNICODE if uok else report.FOLD_CLOSED_ASCII))
+            else:
+                fold_ch = " "
+            indent_proj = " " if proj is not None else ""
+            prefix = "%s%s%s " % (cursor_ch, indent_proj, fold_ch)
+            badge_plain = report.format_badge(s, unicode_ok=uok)
+            badge_span = (len(prefix), len(prefix) + len(badge_plain), report.host_hue(s))
+            lead_label = "%s%s  %s" % (prefix, badge_plain.ljust(badge_w), top_names[sid])
+
+            fold_note = ""
+            if kids and not expanded:
+                if has_attn:
+                    fold_note = "[! %d needing attention, +%d]" % (counts["attention"], len(kids))
+                else:
+                    fold_note = "[+%d child%s]" % (len(kids), "" if len(kids) == 1 else "ren")
+
+            row_items.append(("session", s, lead_label, badge_span, word,
                               "80%" if "past 80%" in v.attributes else "",
-                              verdict.cut(why, WHY_SHORT)))
-            kids = kids_map.get(s["sid"]) or []
-            for idx, c in enumerate(kids):
-                conn = report.TREE_LAST if idx == len(kids) - 1 else report.TREE_BRANCH
-                cv = verdict_by_sid[c["sid"]]
-                cword, cwhy = named(cv.name, cv.why)
-                cwhy = _unaged(cwhy)
-                if c.get("cost_usd") is not None:
-                    cost_str = "$%.2f" % c["cost_usd"]
-                    cwhy = "%s \u00b7 %s" % (cost_str, cwhy) if cwhy else cost_str
-                indent = "   " if proj is not None else "  "
-                clabel = "%s%s %s" % (indent, conn, report._child_label(c))
-                row_items.append(("child", c, clabel, cword,
-                                  "80%" if "past 80%" in cv.attributes else "",
-                                  verdict.cut(cwhy, WHY_SHORT)))
+                              verdict.cut(why, WHY_SHORT), fold_note))
+            if kids and expanded:
+                for idx, c in enumerate(kids):
+                    conn = report.tree_conn(idx == len(kids) - 1, unicode_ok=uok)
+                    cv = verdict_by_sid[c["sid"]]
+                    cword, cwhy = named(cv.name, cv.why)
+                    cwhy = _unaged(cwhy)
+                    if c.get("cost_usd") is not None:
+                        cost_str = "$%.2f" % c["cost_usd"]
+                        cwhy = "%s \u00b7 %s" % (cost_str, cwhy) if cwhy else cost_str
+                    indent = "   " if proj is not None else "  "
+                    cprefix = "%s%s " % (indent, conn)
+                    cbadge_plain = report.format_badge(c, unicode_ok=uok)
+                    cbadge_span = (len(cprefix), len(cprefix) + len(cbadge_plain), report.host_hue(c))
+                    clabel = "%s%s  %s" % (cprefix, cbadge_plain.ljust(badge_w), report._child_label(c))
+                    row_items.append(("child", c, clabel, cbadge_span, cword,
+                                      "80%" if "past 80%" in cv.attributes else "",
+                                      verdict.cut(cwhy, WHY_SHORT), ""))
 
     data_rows = [r for r in row_items if r[0] in ("session", "child")]
     sess_rows = [r for r in data_rows if r[0] == "session"]
     npad = max([len(r[2]) for r in (sess_rows or data_rows)] + [0])
-    vpad = max([len(r[3]) for r in data_rows] + [0])
-    wpad = max([len(r[5]) for r in data_rows] + [0])
-    pct_col = any(r[4] for r in data_rows)
-    for kind, obj, lead_label, word, pct, why in row_items:
+    vpad = max([len(r[4]) for r in data_rows] + [0])
+    wpad = max([len(r[6]) for r in data_rows] + [0])
+    pct_col = any(r[5] for r in data_rows)
+    for kind, obj, lead_label, badge_span, word, pct, why, fold_note in row_items:
         if kind == "project":
             out.append(_paint(" [%s]" % obj, BOLD, color))
             continue
         next_act = (obj.get("charter") or {}).get("next_act")
         gtxt = report.gate_text(obj.get("gate_jobs")) if kind == "session" else ""
-        body = "%s  %s" % (why, gtxt) if (why and gtxt) else (why or gtxt)
+        parts = [p for p in (fold_note, why, gtxt) if p]
+        body = "  ".join(parts)
         pad_body = body.ljust(wpad) if next_act else body
         rest = ("  %-3s" % pct if pct_col else "") + "  " + pad_body
         if next_act:
             rest += "  next: %s" % next_act
-        out.append(_cut_painted(" %s  " % lead_label.ljust(npad), word.ljust(vpad), rest.rstrip(), width, color))
+        lead_padded = "%s  " % lead_label.ljust(npad)
+        plain = verdict.cut(lead_padded + word.ljust(vpad) + rest.rstrip(), width)
+        spans = [badge_span]
+        word_start = len(lead_padded)
+        word_bare = word.rstrip()
+        word_hue = HUE.get(word.split(" (")[0].split(":", 1)[0].strip())
+        if word_hue and word_bare:
+            spans.append((word_start, word_start + len(word_bare), word_hue))
+        if fold_note and fold_note.startswith("[! "):
+            idx_attn = plain.find(fold_note)
+            if idx_attn >= 0:
+                spans.append((idx_attn, idx_attn + len(fold_note), RED))
+        out.append(_paint_spans(plain, spans, color))
     if not data_rows:
         out.append(" none")
+    else:
+        legend_plain = verdict.cut(report.host_legend(unicode_ok=uok, color=False, prefix=" hosts: "), width)
+        if color:
+            legend_spans = []
+            for h in ("claude", "agy", "api", "local"):
+                tok = report.format_badge({"host": h}, unicode_ok=uok)
+                pos = legend_plain.find(tok)
+                if pos >= 0:
+                    legend_spans.append((pos, pos + len(tok), report.host_hue({"host": h})))
+            out.append(_paint_spans(legend_plain, legend_spans, True))
+        else:
+            out.append(legend_plain)
 
     out += ["", block("CHANGES")]
     feed = (list(reversed(change_lines(appended, previous, all_names, now, len(top_sessions))))
@@ -425,6 +612,10 @@ def tick(args, now, previous, run=None):
     except Exception as exc:
         failed = "watch: headline.json was not written: %s" % exc
     shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [], all_sessions=sessions)
+    run["snapshot"] = {
+        "live": live, "verdicts": verdicts, "moves": moves,
+        "appended": appended, "previous": previous, "now": now, "shown": shown,
+    }
     _lead(previous)
     for line in screen(live, verdicts, moves, appended, previous, now, shown, width(), color()):
         print(line)
@@ -437,21 +628,78 @@ def tick(args, now, previous, run=None):
     return lines_by_sid, sightings, appended
 
 
-def run(args):
-    """The loop: read, print, append, sleep; until `--ticks` reads or Ctrl-C."""
+def redraw(snap):
+    """Instant UI-only redraw from the cached tick snapshot without re-gathering."""
+    _lead(True if not color() else None)
+    for line in screen(snap["live"], snap["verdicts"], snap["moves"], snap["appended"],
+                       snap["previous"], snap["now"], snap["shown"], width(), color()):
+        print(line)
+    sys.stdout.flush()
+
+
+def _read_tty_key(fd):
+    """Read one keypress (including CSI/SS3 arrow sequences) from cbreak `fd`."""
+    try:
+        raw = os.read(fd, 1)
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw == b"\x1b":
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.02)
+        except (OSError, ValueError):
+            ready = []
+        if ready:
+            try:
+                nxt = os.read(fd, 1)
+            except OSError:
+                nxt = b""
+            if nxt in (b"[", b"O"):
+                try:
+                    r2, _, _ = select.select([fd], [], [], 0.02)
+                except (OSError, ValueError):
+                    r2 = []
+                if r2:
+                    try:
+                        fin = os.read(fd, 1)
+                    except OSError:
+                        fin = b""
+                    return "\x1b" + nxt.decode("ascii", "ignore") + fin.decode("ascii", "ignore")
+        return "\x1b"
+    return raw.decode("utf-8", "ignore")
+
+
+def run(args, read_key=None):
+    """The loop: read, print, append, sleep/wait for keypress; until `--ticks` reads, `q`, or Ctrl-C."""
     try:
         start = cli.parse_now(args.now) if args.now is not None else None
     except cli.UsageError as exc:
         print("observer: %s" % exc, file=sys.stderr)
         return 2
+    use_tty = (read_key is None and getattr(args, "ticks", None) is None and sys.stdin.isatty())
+    interactive = (read_key is not None) or use_tty
+    view = ViewState(expanded_all=not getattr(args, "collapsed", False), interactive=interactive)
     previous, reads, now = None, 0, start
-    run = {"reads": 1, "every": args.every, "earlier": []}
+    run_state = {"reads": 1, "every": args.every, "earlier": [], "view": view, "interactive": interactive}
+
+    fd = None
+    old_attrs = None
+    if use_tty:
+        try:
+            fd = sys.stdin.fileno()
+            old_attrs = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except (termios.error, OSError, io.UnsupportedOperation):
+            fd = None
+            old_attrs = None
+
     try:
         while True:
             now = start + reads * args.every if start is not None else time.time()
-            run["reads"] = reads + 1
+            run_state["reads"] = reads + 1
             try:
-                lines_by_sid, sightings, appended = tick(args, now, previous, run)
+                lines_by_sid, sightings, appended = tick(args, now, previous, run_state)
             except (ReadFailed, cli.UsageError, guard.GuardError, OSError) as exc:
                 reads += 1
                 if reads == 1:
@@ -470,8 +718,51 @@ def run(args):
             sys.stdout.flush()
             if args.ticks is not None and reads >= args.ticks:
                 return 0
-            sleep(args.every)
+            if not interactive:
+                sleep(args.every)
+                continue
+            deadline = time.monotonic() + args.every
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                if read_key is not None:
+                    key = read_key(remaining)
+                    if key is None:
+                        if remaining > 0 and not use_tty:
+                            sleep(remaining)
+                        break
+                else:
+                    if remaining <= 0:
+                        break
+                    try:
+                        ready, _, _ = select.select([fd], [], [], remaining)
+                    except (OSError, ValueError):
+                        break
+                    if not ready:
+                        break
+                    key = _read_tty_key(fd)
+                snap = run_state.get("snapshot")
+                if snap:
+                    _t, _km, counts_map, _up, _grp, vis_parents, with_kids = visible_order(
+                        snap["live"], snap["verdicts"],
+                        all_sessions=snap["shown"].get("all_sessions"), show_done=view.show_done_children,
+                    )
+                    action = view.apply_key(key, vis_parents, with_kids, counts_map=counts_map)
+                else:
+                    action = "quit" if key in ("q", "Q") else ("refresh" if key in ("r", "R") else "none")
+                if action == "quit":
+                    return 0
+                if action == "refresh":
+                    break
+                if action == "redraw" and snap:
+                    redraw(snap)
     except KeyboardInterrupt:
         at = now if start is not None else time.time()
         print("watch: stopped at %s after %d read%s" % (verdict.hhmm(at), reads, "" if reads == 1 else "s"))
         return 0
+    finally:
+        # `finally:` restores cbreak termios on normal exit, `q`, or KeyboardInterrupt (guard forbids `signal`).
+        if fd is not None and old_attrs is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+            except (termios.error, OSError):
+                pass

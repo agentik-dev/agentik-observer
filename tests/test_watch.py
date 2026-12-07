@@ -119,9 +119,9 @@ class TestWatch(kit.FixtureCase):
                                                                              "at": kit.NOW + 200})], ticks=3)
         self.assertEqual(code, 0, err)
         reads = screens(out)
-        rows = [[line for line in block(screen, "SESSIONS") if line.startswith(" alpha/7f58567f ")][0]
+        rows = [[line for line in block(screen, "SESSIONS") if " alpha/7f58567f " in line][0]
                 for screen in reads]
-        self.assertEqual([row.split()[1] for row in rows], ["busy", "busy", "busy"])
+        self.assertEqual([row.split("alpha/7f58567f", 1)[1].split()[0] for row in rows], ["busy", "busy", "busy"])
         self.assertIn("turn-ended 0 min", rows[1])
         self.assertEqual([(a["session"]["sid"][:8], a["why"]) for a in self.lines()[14:]], [])
         self.assertIn("read 3 \u00b7 every 120 s", reads[2])
@@ -261,12 +261,15 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(lines[1], "read 1 \u00b7 every 60 s \u00b7 Ctrl-C stops".rjust(watch.WIDTH))
         self.assertEqual([line for line in lines if line in watch.BLOCKS], list(watch.BLOCKS))
         rows = block(out, "SESSIONS")
-        top_rows = [r for r in rows if not r.lstrip().startswith(("\u251c\u2500", "\u2514\u2500"))]
+        self.assertTrue(rows[-1].startswith(" hosts: "))
+        data_rows = rows[:-1]
+        top_rows = [r for r in data_rows if not r.lstrip().startswith(("\u251c\u2500", "\u2514\u2500"))]
         self.assertEqual(len(top_rows), 13)
-        self.assertEqual(len(rows), 14)
-        self.assertEqual([row.split()[1] for row in top_rows[:4]], ["stuck:"] * 4)
-        self.assertEqual(top_rows[4].split()[1], "limited")
-        self.assertEqual(top_rows[-1].split()[1], "busy")
+        self.assertEqual(len(data_rows), 14)
+        for r in top_rows[:4]:
+            self.assertIn(" stuck: ", r)
+        self.assertIn(" limited ", top_rows[4])
+        self.assertIn(" busy ", top_rows[-1])
         self.assertTrue(any("next: " in row for row in top_rows), top_rows)
         self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
         self.assertEqual(len(block(out, "TOOLS")), 1)
@@ -386,9 +389,10 @@ class TestScreen(unittest.TestCase):
         self.assertTrue(out[0].startswith("Observer %s  2 sessions \u00b7 2 busy \u00b7 nothing stuck" % report.clock(kit.NOW)), out[0])
         self.assertEqual(len(out[0]), 100)
         self.assertEqual(out[2:5], ["YOU", " nothing", ""])
+        badge = report.format_badge({"host": "claude"}, unicode_ok=report.unicode_ok())
         self.assertEqual([" ".join(line.split()) for line in out[6:8]],
-                         ["delta busy 80% activity 2 min next: Act 2, the next step",
-                          "gamma busy activity 1 min next: Act 1, the next step"])
+                         ["%s delta busy 80%% activity 2 min next: Act 2, the next step" % badge,
+                          "%s gamma busy activity 1 min next: Act 1, the next step" % badge])
         self.assertEqual(out[-5:], ["CHANGES", " baseline at %s: 2 sessions" % at, "", "TOOLS", " none"])
 
     def test_the_header_folds_its_right_part_only_when_the_two_pass_the_width(self):

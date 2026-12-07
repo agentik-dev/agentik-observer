@@ -72,6 +72,8 @@ def build_parser():
                                         "verdict and evidence, helpers under their seat. Writes nothing.")
     status.add_argument("--json", action="store_true", help="the same facts as JSON")
     status.add_argument("--all", action="store_true", help="every session in the state root, the gone ones too")
+    status.add_argument("--collapsed", action="store_true",
+                        help="collapse child subagent and worker trees unless a child needs attention")
     _hooks(status)
 
     report = sub.add_parser("report", help="the twelve-line read, your moves first",
@@ -95,6 +97,8 @@ def build_parser():
                        help="seconds between redraws (default 60)")
     watch.add_argument("--ticks", metavar="N", type=_ticks,
                        help="test hook: stop after N reads instead of running until Ctrl-C")
+    watch.add_argument("--collapsed", action="store_true",
+                       help="start with child subagent and worker trees collapsed")
     _hooks(watch)
 
     inspect_p = sub.add_parser("inspect", help="one read: full untruncated diagnostic block for matching sessions",
@@ -414,7 +418,10 @@ def status(args):
                "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
-    for line in report.table(shown, verdicts, now, meta["agents"], all_sessions=sessions, show_all=args.all):
+    use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+    for line in report.table(shown, verdicts, now, meta["agents"], all_sessions=sessions,
+                             show_all=args.all, collapsed=getattr(args, "collapsed", False),
+                             color=use_color):
         print(line)
     print(footer(top_live, top_all, now, meta))
     return 0
