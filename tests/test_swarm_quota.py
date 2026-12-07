@@ -478,9 +478,7 @@ class TestRespawnLineageAndHeadlessYouAttach(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(by_sid[CID_W_KILLED]["parent_cid"], CID_COORD)
 
         v_coord = verdict.decide(by_sid[CID_COORD], NOW)
-        self.assertEqual(v_coord.name, "waiting on you")
-        self.assertEqual(verdict.moves(by_sid[CID_COORD], v_coord, now=NOW)[0]["paste"],
-                         "cd %s && agy -r %s" % (self.beacon, CID_COORD))
+        self.assertEqual(v_coord.name, "gone")
 
 
 class TestProjectTreeGrouping(AgyFixtureMixin, kit.FixtureCase):

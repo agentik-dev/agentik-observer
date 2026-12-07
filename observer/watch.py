@@ -120,12 +120,25 @@ def _sighting(line):
     return line["tool"], _same(what), tuple(e.get("path") for e in line.get("evidence") or [])
 
 
+STUCK_LABELS = {
+    "a": "stuck: respawn",
+    "b": "stuck: open call",
+    "c": "stuck: context",
+    "d": "stuck: missed wake",
+    "e": "stuck: batch",
+    "f": "stuck: batch",
+}
+
+
 def named(name, why):
-    """The verdict with its rule's letter (`stuck (a)`) and the why without it."""
+    """The verdict with its plain-English stuck label (`stuck: respawn`) and the why without `(a)`."""
     why = why or ""
     match = LETTER.match(why)
     if match:
-        return "%s (%s)" % (name, match.group(1)), why[match.end():]
+        letter = match.group(1)
+        if name == "stuck" and letter in STUCK_LABELS:
+            return STUCK_LABELS[letter], why[match.end():]
+        return "%s (%s)" % (name, letter), why[match.end():]
     return name, why
 
 
@@ -136,7 +149,7 @@ def _paint(text, hue, color):
 def _cut_hue(prefix, word, rest, width, color, hue_map):
     """`prefix + word + rest` cut to `width`, `word` painted via `hue_map` when `color` holds."""
     plain = verdict.cut(prefix + word + rest, width)
-    hue = hue_map.get(word.split(" (")[0].strip())
+    hue = hue_map.get(word.split(" (")[0].split(":", 1)[0].strip())
     if not color or not hue or len(plain) < len(prefix) + len(word.rstrip()):
         return plain
     bare = word.rstrip()
@@ -178,18 +191,26 @@ def change_lines(appended, previous, names, now, live_count):
 
 def _helper_text(session, counts=None):
     parts = []
+    csum = report.child_summary_text(counts, include_done=True)
     helpers = session.get("helpers") or []
-    if helpers:
+    if helpers and not csum and not session.get("has_helper_children"):
         first = helpers[0]
         text = "helper: %s, %s turns" % (first.get("what") or first.get("id") or "?", first.get("turns", "?"))
         parts.append(text + (" +%d" % (len(helpers) - 1) if len(helpers) > 1 else ""))
-    csum = report.child_summary_text(counts, include_done=True)
     if csum:
         parts.append("swarm: %s" % csum if session.get("is_swarm_coordinator") else "children: %s" % csum)
+    if session.get("host") == "api" and session.get("cost_usd") is not None:
+        parts.append("$%.2f" % session["cost_usd"])
     lin = session.get("lineage")
     if lin and lin.get("label"):
         hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
         parts.append("%s%s" % (lin["label"], hbase))
+    if session.get("host") == "agy" and session.get("parent_cid") is None:
+        proc = session.get("process")
+        if proc and proc.get("tty"):
+            parts.append("tab %s" % proc["tty"])
+        elif proc is None:
+            parts.append("detached")
     return " \u00b7 ".join(parts)
 
 
@@ -280,6 +301,9 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                 cv = verdict_by_sid[c["sid"]]
                 cword, cwhy = named(cv.name, cv.why)
                 cwhy = _unaged(cwhy)
+                if c.get("cost_usd") is not None:
+                    cost_str = "$%.2f" % c["cost_usd"]
+                    cwhy = "%s \u00b7 %s" % (cost_str, cwhy) if cwhy else cost_str
                 indent = "   " if proj is not None else "  "
                 clabel = "%s%s %s" % (indent, conn, report._child_label(c))
                 row_items.append(("child", c, clabel, cword,
@@ -287,7 +311,8 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                                   verdict.cut(cwhy, WHY_SHORT)))
 
     data_rows = [r for r in row_items if r[0] in ("session", "child")]
-    npad = max([len(r[2]) for r in data_rows] + [0])
+    sess_rows = [r for r in data_rows if r[0] == "session"]
+    npad = max([len(r[2]) for r in (sess_rows or data_rows)] + [0])
     vpad = max([len(r[3]) for r in data_rows] + [0])
     wpad = max([len(r[5]) for r in data_rows] + [0])
     pct_col = any(r[4] for r in data_rows)
@@ -296,7 +321,10 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             out.append(_paint(" [%s]" % obj, BOLD, color))
             continue
         next_act = (obj.get("charter") or {}).get("next_act")
-        rest = ("  %-3s" % pct if pct_col else "") + "  " + why.ljust(wpad)
+        gtxt = report.gate_text(obj.get("gate_jobs")) if kind == "session" else ""
+        body = "%s  %s" % (why, gtxt) if (why and gtxt) else (why or gtxt)
+        pad_body = body.ljust(wpad) if next_act else body
+        rest = ("  %-3s" % pct if pct_col else "") + "  " + pad_body
         if next_act:
             rest += "  next: %s" % next_act
         out.append(_cut_painted(" %s  " % lead_label.ljust(npad), word.ljust(vpad), rest.rstrip(), width, color))
@@ -384,10 +412,11 @@ def tick(args, now, previous, run=None):
         raise ReadFailed("the session state root is not readable: %s" % root)
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    top_all, _all_kids, _all_counts = report.hierarchy(sessions, verdicts, all_sessions=sessions, show_all=True)
     top_live, _kids, _counts = report.hierarchy(live, verdicts, all_sessions=sessions)
-    lines_by_sid = {s["sid"]: record.session_line(s, verdicts[s["sid"]], now) for s in sessions}
+    lines_by_sid = {s["sid"]: record.session_line(s, verdicts[s["sid"]], now) for s in top_all}
     sightings = record.sightings(live, verdicts, now)
-    appended = changes(previous, (lines_by_sid, sightings), sessions, now)
+    appended = changes(previous, (lines_by_sid, sightings), top_all, now)
     record.append(appended)
     moves = cli._moves(live, verdicts, now)
     failed = None

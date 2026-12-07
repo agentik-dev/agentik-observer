@@ -25,9 +25,13 @@ OBSERVER_NAME = "agentik-observer"
 HARNESS_ENV = "AGENTIK_HARNESS_STATE"
 HARNESS_NAME = "agentik-harness"
 
+AGENTS_ENV = "AGENTIK_AGENTS_STATE"
+AGENTS_NAME = "agentik-agents"
+
 AGY_DATA_ENV = "AGY_DATA_DIR"
 
 # How a root was found, as `resolve` reports it.
+BY_ARG = "arg"
 BY_ENV = "env"
 BY_NAME = "name"
 BY_OLD_NAME = "old name"
@@ -74,6 +78,22 @@ def resolve_harness():
     return resolve(HARNESS_ENV, HARNESS_NAME)
 
 
+def resolve_agents(arg=None, env=None):
+    """Resolve agentik-agents state root (`--agents-root` > `$AGENTIK_AGENTS_STATE` > `~/.local/state/agentik-agents`)."""
+    if arg:
+        return os.path.expanduser(arg), BY_ARG
+    environ = os.environ if env is None else env
+    override = environ.get(AGENTS_ENV)
+    if override:
+        return os.path.expanduser(override), BY_ENV
+    home = environ.get("XDG_STATE_HOME")
+    base = os.path.expanduser(home) if home else os.path.join(os.path.expanduser("~"), ".local", "state")
+    path = os.path.join(base, AGENTS_NAME)
+    if os.path.isdir(path):
+        return path, BY_NAME
+    return path, BY_DEFAULT
+
+
 def session_root():
     """The session plugin's state root, read only."""
     return resolve_session()[0]
@@ -111,6 +131,11 @@ def relay_root():
 def harness_root():
     """The harness's state root (Antigravity session meters and usage), read only."""
     return resolve_harness()[0]
+
+
+def agents_root(arg=None, env=None):
+    """The agentik-agents state root (API lane and local router), read only."""
+    return resolve_agents(arg=arg, env=env)[0]
 
 
 def observer_root():

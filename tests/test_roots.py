@@ -91,6 +91,36 @@ class TestRoots(unittest.TestCase):
                 self.assertEqual(roots.agy_data_dir(),
                                  os.path.join(self.tmp.name, ".gemini", "antigravity-cli"))
 
+    def test_resolve_agents_precedence(self):
+        arg_dir = os.path.join(self.tmp.name, "arg-agents")
+        env_dir = os.path.join(self.tmp.name, "env-agents")
+        xdg_dir = os.path.join(self.home, roots.AGENTS_NAME)
+        # Explicit arg wins over env and disk
+        self.assertEqual(
+            roots.resolve_agents(arg=arg_dir, env={roots.AGENTS_ENV: env_dir, "XDG_STATE_HOME": self.home}),
+            (arg_dir, roots.BY_ARG),
+        )
+        # Env wins over disk/default
+        os.makedirs(xdg_dir, exist_ok=True)
+        self.assertEqual(
+            roots.resolve_agents(env={roots.AGENTS_ENV: env_dir, "XDG_STATE_HOME": self.home}),
+            (env_dir, roots.BY_ENV),
+        )
+        # Empty env falls through to existing XDG state dir
+        self.assertEqual(
+            roots.resolve_agents(env={roots.AGENTS_ENV: "", "XDG_STATE_HOME": self.home}),
+            (xdg_dir, roots.BY_NAME),
+        )
+        # Absent dir returns BY_DEFAULT and creates nothing
+        absent_base = os.path.join(self.tmp.name, "absent-base")
+        self.assertEqual(
+            roots.resolve_agents(env={"XDG_STATE_HOME": absent_base}),
+            (os.path.join(absent_base, roots.AGENTS_NAME), roots.BY_DEFAULT),
+        )
+        self.assertFalse(os.path.exists(absent_base))
+        with mock.patch.dict(os.environ, {roots.AGENTS_ENV: env_dir}):
+            self.assertEqual(roots.agents_root(), env_dir)
+
     def test_nothing_is_created(self):
         for resolver, *_ in ROOTS:
             resolver()

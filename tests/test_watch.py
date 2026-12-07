@@ -139,7 +139,7 @@ class TestWatch(kit.FixtureCase):
                          [("session", kit.sid("stuck-nowake"), "gone")])
         second = screens(out)[1]
         self.assertTrue(second.startswith("Observer 12:05 UTC  12 sessions"), second)
-        self.assertEqual(" ".join(block(second, "CHANGES")[0].split()), "12:05 alpha/7c140b88 stuck (d) \u2192 gone")
+        self.assertEqual(" ".join(block(second, "CHANGES")[0].split()), "12:05 alpha/7c140b88 stuck: missed wake \u2192 gone")
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
@@ -261,11 +261,13 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(lines[1], "read 1 \u00b7 every 60 s \u00b7 Ctrl-C stops".rjust(watch.WIDTH))
         self.assertEqual([line for line in lines if line in watch.BLOCKS], list(watch.BLOCKS))
         rows = block(out, "SESSIONS")
-        self.assertEqual(len(rows), 13)
-        self.assertEqual([row.split()[1] for row in rows[:4]], ["stuck"] * 4)
-        self.assertEqual(rows[4].split()[1], "limited")
-        self.assertEqual(rows[-1].split()[1], "busy")
-        self.assertTrue(any("next: " in row for row in rows), rows)
+        top_rows = [r for r in rows if not r.lstrip().startswith(("\u251c\u2500", "\u2514\u2500"))]
+        self.assertEqual(len(top_rows), 13)
+        self.assertEqual(len(rows), 14)
+        self.assertEqual([row.split()[1] for row in top_rows[:4]], ["stuck:"] * 4)
+        self.assertEqual(top_rows[4].split()[1], "limited")
+        self.assertEqual(top_rows[-1].split()[1], "busy")
+        self.assertTrue(any("next: " in row for row in top_rows), top_rows)
         self.assertEqual(block(out, "CHANGES"), [" baseline at 12:00: 13 sessions"])
         self.assertEqual(len(block(out, "TOOLS")), 1)
         self.assertIn("stalled at RESPAWN", block(out, "TOOLS")[0])
@@ -332,7 +334,7 @@ class TestWatch(kit.FixtureCase):
         painted = run({})
         self.assertTrue(painted.startswith(watch.CLEAR), painted[:20])
         self.assertIn(watch.BOLD + "YOU" + watch.RESET, painted)
-        self.assertIn(watch.RED + "stuck (a)" + watch.RESET, painted)
+        self.assertIn(watch.RED + "stuck: respawn" + watch.RESET, painted)
         self.assertIn(watch.YELLOW + "waiting on you" + watch.RESET, painted)
         plain = run({"NO_COLOR": "1"})
         self.assertNotIn("\x1b", plain)

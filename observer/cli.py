@@ -2,7 +2,7 @@
 
     agentik-observer [--version] <verb> [options]
 
-The verbs are `status`, `report`, `watch`, `findings` and `doctor`; `watch`
+The verbs are `status`, `report`, `watch`, `inspect`, `findings` and `doctor`; `watch`
 lives in `observer/watch.py`. Exit codes report the task, not the sessions'
 states: 0 done, 1 a check said no, 2 usage or an unreadable state root.
 
@@ -23,7 +23,7 @@ import time
 from observer import __version__, cursor, guard, headline, record, report, roots, sources, verdict
 
 PROG = "agentik-observer"
-VERBS = ("status", "report", "watch", "findings", "doctor")
+VERBS = ("status", "report", "watch", "inspect", "findings", "doctor")
 AGENTS = "agentik-agents"
 
 
@@ -54,6 +54,8 @@ def _hooks(parser):
     parser.add_argument("--now", metavar="ISO",
                         help="test hook: the clock, an ISO 8601 time (2026-10-16T12:00:00Z), "
                              "instead of the system's")
+    parser.add_argument("--agents-root", metavar="DIR",
+                        help="override the agentik-agents state directory")
 
 
 def build_parser():
@@ -95,6 +97,14 @@ def build_parser():
                        help="test hook: stop after N reads instead of running until Ctrl-C")
     _hooks(watch)
 
+    inspect_p = sub.add_parser("inspect", help="one read: full untruncated diagnostic block for matching sessions",
+                               description="One read: full untruncated details for sessions matching a sid "
+                                           "prefix, worker name, or repo name. Writes nothing.")
+    inspect_p.add_argument("target", help="sid prefix, worker name, or repo name")
+    inspect_p.add_argument("--all", action="store_true", help="include gone sessions too")
+    inspect_p.add_argument("--json", action="store_true", help="the same facts as JSON")
+    _hooks(inspect_p)
+
     findings = sub.add_parser("findings", help="the tool lines of the record, for agentik-hq",
                               description="The record's tool lines: each sighting of a tool the "
                                           "observer reads misbehaving, one line per sighting. Writes nothing.")
@@ -106,6 +116,8 @@ def build_parser():
                                         "config path it resolved. Writes nothing. Exits 0 when the "
                                         "session state root is readable, 2 when it is not.")
     doctor.add_argument("--json", action="store_true", help="the same facts as JSON")
+    doctor.add_argument("--agents-root", metavar="DIR",
+                        help="override the agentik-agents state directory")
     return parser
 
 
@@ -290,6 +302,7 @@ def look(args, now):
     """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable."""
     session_root = roots.session_root()
     harness_root = roots.harness_root()
+    agents_root = roots.agents_root(getattr(args, "agents_root", None))
     if not _readable(session_root) and not _readable(harness_root):
         print("observer: the session state root is not readable: %s" % session_root, file=sys.stderr)
         return None
@@ -299,7 +312,7 @@ def look(args, now):
     sessions, meta = sources.gather(
         session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents,
         harness_root=harness_root, agy_data_dir=roots.agy_data_dir(),
-        allow_lsof=(args.ps is None),
+        agents_root=agents_root, allow_lsof=(args.ps is None),
     )
     dirty = {}
     for s in sessions:
@@ -328,9 +341,21 @@ def look(args, now):
     for s in sessions:
         if s["sid"] not in verdicts:
             verdicts[s["sid"]] = verdict.decide(s, now, cfg)
+    for s in sessions:
+        pcid = s.get("parent_cid")
+        if pcid is None or s.get("worker_role") != "subagent" or s.get("process") is not None:
+            continue
+        if verdicts[s["sid"]].name == "gone":
+            continue
+        anc = report._top_ancestor(s, by_sid)
+        parent = by_sid.get(anc) if anc else by_sid.get(pcid)
+        if parent is not None and verdicts[parent["sid"]].name == "gone":
+            s["parent_gone"] = True
+            verdicts[s["sid"]] = verdict.decide(s, now, cfg)
 
     meta["quotas"] = sources.quotas(harness_root, roots.session_roots(), now,
-                                    observer_root=roots.observer_root())
+                                    observer_root=roots.observer_root(),
+                                    agents_root=agents_root, agents_data=agents)
     return sessions, verdicts, meta
 
 
@@ -366,6 +391,7 @@ def status(args):
         return 2
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    top_all, _all_kids, _all_counts = report.hierarchy(sessions, verdicts, all_sessions=sessions, show_all=True)
     top_live, _live_kids, _live_counts = report.hierarchy(live, verdicts, all_sessions=sessions)
     shown = sessions if args.all else live
     top_shown, kids_map, counts_map = report.hierarchy(
@@ -374,6 +400,7 @@ def status(args):
     if args.json:
         out = {"now": sources.iso(now),
                "quotas": meta.get("quotas") or [],
+               "gate_jobs": meta.get("gate_jobs") or [],
                "projects": report.projects_json(top_shown, verdicts, kids_map, counts_map),
                "sessions": [report.session_json(s, verdicts[s["sid"]], now,
                                                 children=kids_map.get(s["sid"]),
@@ -383,13 +410,13 @@ def status(args):
                "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
                          for m in sorted(_moves(live, verdicts, now), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
-               "known": len(sessions), "anonymous_claudes": meta["anonymous"],
+               "known": len(top_all), "anonymous_claudes": meta["anonymous"],
                "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     for line in report.table(shown, verdicts, now, meta["agents"], all_sessions=sessions, show_all=args.all):
         print(line)
-    print(footer(top_live, sessions, now, meta))
+    print(footer(top_live, top_all, now, meta))
     return 0
 
 
@@ -435,10 +462,10 @@ def report_verb(args):
         print("observer: headline.json was not written: %s" % exc, file=sys.stderr)
         code = 2
     try:
-        record.append([record.session_line(s, verdicts[s["sid"]], now) for s in live] + tools)
+        record.append([record.session_line(s, verdicts[s["sid"]], now) for s in top_live] + tools)
         if not args.peek:
             per = {}
-            for s in live:
+            for s in top_live:
                 charter = s.get("charter") or {}
                 commits = s.get("commits") or []
                 old = s.get("seen") or {}
@@ -449,6 +476,70 @@ def report_verb(args):
         print("observer: the record or the cursor was not written: %s" % exc, file=sys.stderr)
         return 2
     return code
+
+
+def _matches_target(s, query):
+    q = query.strip().lower()
+    if not q:
+        return False
+    sid = (s.get("sid") or "").lower()
+    if sid.startswith(q):
+        return True
+    q_worker = q.lstrip("@")
+    wname = (s.get("worker_name") or "").lower()
+    if wname and (wname == q_worker or wname.startswith(q_worker)):
+        return True
+    rname = (s.get("repo_name") or "").lower()
+    return bool(rname and rname == q)
+
+
+def inspect_cmd(args):
+    query = (args.target or "").strip()
+    if not query:
+        print("observer: inspect: target must not be empty", file=sys.stderr)
+        return 2
+    try:
+        now = parse_now(args.now)
+        seen = look(args, now)
+    except UsageError as exc:
+        print("observer: %s" % exc, file=sys.stderr)
+        return 2
+    if seen is None:
+        return 2
+    sessions, verdicts, _meta = seen
+    live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    pool = sessions if args.all else live
+    matches = [s for s in pool if _matches_target(s, query)]
+    _top, kids_map, counts_map = report.hierarchy(
+        pool, verdicts, all_sessions=sessions, show_all=args.all,
+    )
+    all_names = report.names(pool)
+    moves_by_sid = {}
+    for s in matches:
+        smoves = verdict.moves(s, verdicts[s["sid"]], all_names.get(s["sid"]), now)
+        if s.get("open_questions") and s.get("parent_cid") is None:
+            smoves.extend(verdict.question_moves([s]))
+        moves_by_sid[s["sid"]] = smoves
+
+    if args.json:
+        print(json.dumps(
+            report.inspect_json(matches, verdicts, kids_map, counts_map, moves_by_sid, query, now),
+            indent=2, sort_keys=True,
+        ))
+        return 0 if matches else 1
+
+    if not matches:
+        gone_matches = [s for s in sessions if verdicts[s["sid"]].name == "gone" and _matches_target(s, query)]
+        if gone_matches and not args.all:
+            print("inspect: no live session matched %r (%d gone; pass --all to include)" % (
+                query, len(gone_matches)), file=sys.stderr)
+        else:
+            print("inspect: no session matched %r" % query, file=sys.stderr)
+        return 1
+
+    for line in report.inspect_lines(matches, verdicts, kids_map, moves_by_sid, now):
+        print(line)
+    return 0
 
 
 def findings(args):
@@ -483,6 +574,8 @@ def main(argv=None):
         return status(args)
     if args.verb == "report":
         return report_verb(args)
+    if args.verb == "inspect":
+        return inspect_cmd(args)
     if args.verb == "findings":
         return findings(args)
     from observer import watch  # here, not at the top: watch reads through this module

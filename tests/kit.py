@@ -120,12 +120,14 @@ class FixtureCase(unittest.TestCase):
         self.relay_root = os.path.join(self.base, "state", self.RELAY)
         self.harness_root = os.path.join(self.tmp, "harness-absent")
         self.agy_data = os.path.join(self.tmp, "agy-data-absent")
+        self.agents_root = os.path.join(self.tmp, "agents-absent")
         self.addCleanup(time.tzset)
         env = mock.patch.dict(os.environ, {
             "AGENTIK_SESSION_STATE": self.session_root,
             "AGENTIK_RELAY_STATE": self.relay_root,
             "AGENTIK_HARNESS_STATE": self.harness_root,
             "AGY_DATA_DIR": self.agy_data,
+            "AGENTIK_AGENTS_STATE": self.agents_root,
             "AGENTIK_OBSERVER_STATE": self.observer_state,
             "PATH": os.pathsep.join([self.bin, os.path.dirname(GIT), "/usr/bin", "/bin"]),
             "TZ": "UTC",
