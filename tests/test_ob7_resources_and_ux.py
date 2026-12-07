@@ -343,10 +343,54 @@ class TestResourcesAndCpuTagging(AgyFixtureMixin, kit.FixtureCase):
 
         # Test guard-protected cache write & fresh read
         cfile = os.path.join(self.observer_state, resources.CACHE_NAME)
-        guard.write(cfile, json.dumps({"at": int(NOW), "caches": fake_res["caches"]}) + "\n")
+        guard.write(cfile, json.dumps({"schema": resources.CACHE_SCHEMA, "at": int(NOW),
+                                       "caches": fake_res["caches"]}) + "\n")
         got = resources.read_cache(cfile, NOW + 60)
         self.assertEqual(got, fake_res["caches"])
         self.assertIsNone(resources.read_cache(cfile, NOW + 400))
+
+    def test_apfs_mounted_volume_uses_df_pk_and_invalidates_old_cache_schema(self):
+        df_out = (
+            "Filesystem     1024-blocks       Used Available Capacity  Mounted on\n"
+            "/dev/disk3s7    1948455240   18999784 350890668     6%    /Volumes/GoCache\n"
+        )
+        # APFS container disk_usage where total - free would falsely report ~1522.9 GB
+        fake_container = resources.shutil.disk_usage("/")
+        fake_usage = type(fake_container)(1995500000000, 1635200000000, 360300000000)
+
+        def fake_run(argv, timeout=guard.TIMEOUT):
+            if argv == ["df", "-Pk", "/Volumes/GoCache"]:
+                return guard.Result(0, df_out, "")
+            return guard.Result(1, "", "unexpected")
+
+        # Stale cache without schema="agentik.observer.resources/2" must be invalidated immediately
+        cfile = os.path.join(self.observer_state, resources.CACHE_NAME)
+        guard.write(cfile, json.dumps({
+            "at": int(NOW),
+            "caches": [{"name": "go", "label": "go build cache", "gb": 1522.9,
+                        "bytes": 1635201515520, "clean_cmd": resources.RECLAIM_CMD, "warn_gb": 15.0}],
+        }) + "\n")
+        self.assertIsNone(resources.read_cache(cfile, NOW + 10))
+
+        with mock.patch.object(resources.os.path, "ismount", side_effect=lambda p: p == "/Volumes/GoCache"), \
+                mock.patch.object(resources.shutil, "disk_usage", return_value=fake_usage), \
+                mock.patch.object(guard, "run", side_effect=fake_run):
+            snap = resources.snapshot(NOW + 10, cfg={"languages": ["go"]}, home=self.tmp,
+                                      check_volumes=True, cpath=cfile, allow_bg=False)
+        go = [c for c in snap["caches"] if c["name"] == "go"][0]
+        self.assertEqual(go["bytes"], 18999784 * 1024)
+        self.assertEqual(go["gb"], 18.12)
+        self.assertEqual(resources.fmt_gb(go["gb"]), "18.1 GB")
+
+        # When df -Pk fails, fall back to bounded dir walk (never total - free)
+        spec = {"name": "go", "paths": [self.alpha], "volume": "/Volumes/GoCache"}
+        with mock.patch.object(resources.os.path, "ismount", return_value=True), \
+                mock.patch.object(resources.shutil, "disk_usage", side_effect=AssertionError("must not use total-free")), \
+                mock.patch.object(guard, "run", return_value=guard.Result(1, "", "df failed")), \
+                mock.patch.object(resources, "_dir_size_bounded", return_value=(4096, 2)) as walk:
+            self.assertEqual(resources._measure_spec_bytes(spec, quick_only=True), (None, 0))
+            self.assertEqual(resources._measure_spec_bytes(spec, quick_only=False), (4096, 2))
+            walk.assert_called_once_with([self.alpha])
 
 
 if __name__ == "__main__":

@@ -211,6 +211,10 @@ class TestRun(unittest.TestCase):
         ["tmux", "ls"],
         ["kill", "-9", "1"],
         ["/bin/ps"],
+        ["df"],
+        ["df", "-h", "/"],
+        ["df", "-Pk", "relative"],
+        ["/bin/df", "-Pk", "/"],
         "ps -ax",
         [],
     )
@@ -228,12 +232,14 @@ class TestRun(unittest.TestCase):
                      ["git", "-C", "repo", "worktree", "list", "--porcelain"],
                      ["git", "-C", "repo", "rev-parse", "--show-toplevel"],
                      ["git", "log", "-n", "5", "-3", "main"],
-                     ["agentik-agents", "status", "--json", "--since", "30"]):
+                     ["agentik-agents", "status", "--json", "--since", "30"],
+                     ["df", "-Pk", "/Volumes/GoCache"]):
             self.assertEqual(guard.check(argv), argv)
 
     def test_the_table_holds_exactly_the_forms_sources_runs(self):
         self.assertEqual(sorted(guard.ALLOWED_ARGV),
-                         ["agentik-agents", "agentik-harness", "agy", "lsof", "ps"])
+                         ["agentik-agents", "agentik-harness", "agy", "df", "lsof", "ps"])
+        self.assertEqual(guard.ALLOWED_ARGV["df"], [["df", "-Pk", guard.MOUNT]])
         self.assertEqual(guard.ALLOWED_ARGV["ps"], [readers.PS_ARGV, readers.PS_TTY_ARGV, readers.PS_CPU_ARGV])
         self.assertEqual(guard.ALLOWED_ARGV["agentik-harness"], [readers.HARNESS_REFRESH_ARGV])
         self.assertEqual(guard.ALLOWED_ARGV["agy"], [readers.AGY_USAGE_ARGV])

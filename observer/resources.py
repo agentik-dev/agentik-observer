@@ -21,6 +21,7 @@ CACHE_TTL_S = 300.0
 SCAN_MAX_SECONDS = 1.5
 SCAN_MAX_ENTRIES = 25000
 CACHE_NAME = "resources-cache.json"
+CACHE_SCHEMA = "agentik.observer.resources/2"
 RECLAIM_CMD = "agentik session machine reclaim --dry-run"
 UV_PRUNE_CMD = "uv cache prune"
 HEAVY_PROCS = frozenset({"go", "compile", "link", "make", "pytest", "cargo", "rustc", "tsc", "node"})
@@ -373,14 +374,29 @@ def _cache_specs(cfg, home, sessions=None, check_volumes=True):
     return specs
 
 
+def _volume_used_bytes(vol):
+    """Return used bytes on mounted `vol` via `df -Pk`, or None on failure."""
+    try:
+        res = guard.run(["df", "-Pk", vol], timeout=2)
+    except guard.GuardError:
+        return None
+    if res.code != 0 or not res.out:
+        return None
+    lines = [ln for ln in res.out.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    parts = lines[-1].split()
+    if len(parts) < 5 or not parts[2].isdigit():
+        return None
+    return int(parts[2]) * 1024
+
+
 def _measure_spec_bytes(spec, quick_only=False):
     vol = spec.get("volume")
     if vol and os.path.ismount(vol):
-        try:
-            usage = shutil.disk_usage(vol)
-            return max(0, usage.total - usage.free), 1
-        except OSError:
-            pass
+        used = _volume_used_bytes(vol)
+        if used is not None:
+            return used, 1
     if quick_only:
         return None, 0
     return _dir_size_bounded(spec.get("paths") or [])
@@ -419,6 +435,8 @@ def read_cache(path, now, ttl=CACHE_TTL_S):
         return None
     if not isinstance(data, dict):
         return None
+    if data.get("schema") != CACHE_SCHEMA:
+        return None
     at = data.get("at")
     caches = data.get("caches")
     if not isinstance(at, (int, float)) or isinstance(at, bool) or not isinstance(caches, list):
@@ -443,7 +461,7 @@ def refresh_caches_async(specs, now, path=None):
         def _worker():
             try:
                 caches = _measure_all_caches(specs)
-                guard.write(target, json.dumps({"at": int(now), "caches": caches}, sort_keys=True) + "\n")
+                guard.write(target, json.dumps({"schema": CACHE_SCHEMA, "at": int(now), "caches": caches}, sort_keys=True) + "\n")
             except Exception:
                 pass
 
