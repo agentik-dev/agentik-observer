@@ -79,7 +79,7 @@ class TestHeadlineFixture(kit.FixtureCase):
     def look(self):
         args = types.SimpleNamespace(ps=self.ps_path, now=kit.NOW_ISO)
         sessions, verdicts, _meta = cli.look(args, kit.NOW)
-        live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+        live = [s for s in sessions if verdicts[s["sid"]].name != "gone" and s.get("parent_cid") is None]
         return live, verdicts, cli._moves(live, verdicts, kit.NOW)
 
     def file(self):

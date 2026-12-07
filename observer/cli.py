@@ -54,6 +54,8 @@ def _hooks(parser):
     parser.add_argument("--now", metavar="ISO",
                         help="test hook: the clock, an ISO 8601 time (2026-10-16T12:00:00Z), "
                              "instead of the system's")
+    parser.add_argument("--agents-root", metavar="DIR",
+                        help="override the agentik-agents state directory")
 
 
 def build_parser():
@@ -106,6 +108,8 @@ def build_parser():
                                         "config path it resolved. Writes nothing. Exits 0 when the "
                                         "session state root is readable, 2 when it is not.")
     doctor.add_argument("--json", action="store_true", help="the same facts as JSON")
+    doctor.add_argument("--agents-root", metavar="DIR",
+                        help="override the agentik-agents state directory")
     return parser
 
 
@@ -290,6 +294,7 @@ def look(args, now):
     """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable."""
     session_root = roots.session_root()
     harness_root = roots.harness_root()
+    agents_root = roots.agents_root(getattr(args, "agents_root", None))
     if not _readable(session_root) and not _readable(harness_root):
         print("observer: the session state root is not readable: %s" % session_root, file=sys.stderr)
         return None
@@ -299,7 +304,7 @@ def look(args, now):
     sessions, meta = sources.gather(
         session_root, roots.relay_root(), ps_text, now, cfg["horizon"], agents,
         harness_root=harness_root, agy_data_dir=roots.agy_data_dir(),
-        allow_lsof=(args.ps is None),
+        agents_root=agents_root, allow_lsof=(args.ps is None),
     )
     dirty = {}
     for s in sessions:
@@ -330,7 +335,8 @@ def look(args, now):
             verdicts[s["sid"]] = verdict.decide(s, now, cfg)
 
     meta["quotas"] = sources.quotas(harness_root, roots.session_roots(), now,
-                                    observer_root=roots.observer_root())
+                                    observer_root=roots.observer_root(),
+                                    agents_root=agents_root, agents_data=agents)
     return sessions, verdicts, meta
 
 
@@ -366,6 +372,7 @@ def status(args):
         return 2
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    top_all, _all_kids, _all_counts = report.hierarchy(sessions, verdicts, all_sessions=sessions, show_all=True)
     top_live, _live_kids, _live_counts = report.hierarchy(live, verdicts, all_sessions=sessions)
     shown = sessions if args.all else live
     top_shown, kids_map, counts_map = report.hierarchy(
@@ -374,6 +381,7 @@ def status(args):
     if args.json:
         out = {"now": sources.iso(now),
                "quotas": meta.get("quotas") or [],
+               "gate_jobs": meta.get("gate_jobs") or [],
                "projects": report.projects_json(top_shown, verdicts, kids_map, counts_map),
                "sessions": [report.session_json(s, verdicts[s["sid"]], now,
                                                 children=kids_map.get(s["sid"]),
@@ -383,13 +391,13 @@ def status(args):
                "moves": [{k: m[k] for k in m if k != "paste"}  # status --json unchanged (slice 3 ruling 2)
                          for m in sorted(_moves(live, verdicts, now), key=lambda m: m["rank"])],
                "tools": record.sightings(live, verdicts, now),
-               "known": len(sessions), "anonymous_claudes": meta["anonymous"],
+               "known": len(top_all), "anonymous_claudes": meta["anonymous"],
                "anonymous_agys": meta.get("anonymous_agys", 0), "agents": meta["agents"]}
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     for line in report.table(shown, verdicts, now, meta["agents"], all_sessions=sessions, show_all=args.all):
         print(line)
-    print(footer(top_live, sessions, now, meta))
+    print(footer(top_live, top_all, now, meta))
     return 0
 
 
@@ -435,10 +443,10 @@ def report_verb(args):
         print("observer: headline.json was not written: %s" % exc, file=sys.stderr)
         code = 2
     try:
-        record.append([record.session_line(s, verdicts[s["sid"]], now) for s in live] + tools)
+        record.append([record.session_line(s, verdicts[s["sid"]], now) for s in top_live] + tools)
         if not args.peek:
             per = {}
-            for s in live:
+            for s in top_live:
                 charter = s.get("charter") or {}
                 commits = s.get("commits") or []
                 old = s.get("seen") or {}

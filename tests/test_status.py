@@ -34,7 +34,7 @@ class TestStatus(kit.FixtureCase):
         self.assertEqual(len(rows), 13)
         self.assertEqual({sid: rows[sid]["name"] for sid in want}, want)
         self.assertEqual(facts["known"], 15)
-        self.assertEqual(facts["anonymous_claudes"], 2)
+        self.assertEqual(facts["anonymous_claudes"], 1)
 
     def test_all_shows_the_gone_too(self):
         facts = self.status_json("--all")
@@ -46,7 +46,8 @@ class TestStatus(kit.FixtureCase):
         lines = out.splitlines()
         self.assertTrue(lines[0].startswith("sid"))
         seat = next(i for i, line in enumerate(lines) if line.startswith(kit.sid("waiting-helper")[:8]))
-        self.assertTrue(lines[seat + 1].startswith("  helper "))
+        self.assertTrue(lines[seat + 1].startswith("  children: 1 working, 1 completed"))
+        self.assertIn("\u2514\u2500 build the parser slice (a320d34d)", lines[seat + 2])
         self.assertIn("13 live of 15 known", lines[-1])
 
     def test_the_evidence_column_cuts_sids_to_8(self):

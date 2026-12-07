@@ -485,7 +485,7 @@ class TestMixedClaudeAndAgyCLI(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(code, 0, err)
         facts = json.loads(out_json)
         self.assertEqual(facts["known"], 20)
-        self.assertEqual(facts["anonymous_claudes"], 2)
+        self.assertEqual(facts["anonymous_claudes"], 1)
         self.assertEqual(facts["anonymous_agys"], 1)
         by_sid = {r["sid"]: r for r in facts["sessions"]}
         self.assertEqual(len(by_sid), 17)

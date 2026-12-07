@@ -24,8 +24,9 @@ class TestProcesses(kit.FixtureCase):
     def test_a_shell_holding_the_text_is_not_a_claude(self):
         rows = self.rows()
         self.assertFalse(rows[6230]["claude"])
+        self.assertFalse(rows[1964]["claude"])
         claudes = [r for r in rows.values() if r["claude"]]
-        self.assertEqual(sum(1 for r in claudes if not r["sid"]), 2)
+        self.assertEqual(sum(1 for r in claudes if not r["sid"]), 1)
         self.assertNotIn(kit.sid("gone"), {r["sid"] for r in claudes})
 
     def test_the_launcher_and_its_chain(self):
@@ -454,7 +455,7 @@ class TestGather(kit.FixtureCase):
         sessions, meta = self.gather()
         self.assertEqual(len(sessions), 15)
         self.assertEqual(len(self.live(sessions)), 13)
-        self.assertEqual(meta["anonymous"], 2)
+        self.assertEqual(meta["anonymous"], 1)
 
     def test_the_live_count_with_the_tail(self):
         self.put_tail()

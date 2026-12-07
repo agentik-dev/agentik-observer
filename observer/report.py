@@ -206,11 +206,32 @@ def night_text(night):
     return text + (" (%s)" % ", ".join(rows) if rows else "")
 
 
+def gate_text(gate_jobs):
+    """Compact passive gate status note (`gate: make check running`, `gate: 1 queued`)."""
+    if not gate_jobs:
+        return ""
+    running = [g for g in gate_jobs if g.get("state") == "running"]
+    queued = [g for g in gate_jobs if g.get("state") == "queued"]
+    if running:
+        kind = running[0].get("kind") or "job"
+        text = "gate: %s running" % kind
+        if len(running) > 1:
+            text += " (+%d)" % (len(running) - 1)
+        if queued:
+            text += ", %d queued" % len(queued)
+        return text
+    if queued:
+        return "gate: %d queued" % len(queued)
+    return ""
+
+
 def session_text(s, v, now, name):
     head = verdicts.label(v)
     if v.attributes:
         head += " (%s)" % ", ".join(v.attributes)
     parts = [head]
+    if s.get("host") == "api" and s.get("cost_usd") is not None:
+        parts.append("$%.2f" % s["cost_usd"])
     commits, since, seen = s.get("commits"), s.get("since"), s.get("seen")
     if commits is not None:
         if since is not None:
@@ -230,6 +251,9 @@ def session_text(s, v, now, name):
             parts.append("+%d done" % (charter["done"] - (seen.get("done") or 0)))
     if s.get("night"):
         parts.append(night_text(s["night"]))
+    gtxt = gate_text(s.get("gate_jobs"))
+    if gtxt:
+        parts.append(gtxt)
     if charter and charter.get("next_act") and (seen is None or seen.get("next") != charter["next_act"]):
         parts.append("next: %s" % verdicts.cut(charter["next_act"], SUBJECT_CUT))
     return "%s: %s" % (name, "; ".join(parts))
@@ -378,7 +402,28 @@ def project_groups(top_sessions, verdict_by_sid, children_map=None, counts_map=N
 
 
 def fmt_quota_metrics(q):
-    """Format `5h: 25% (resets 1h00m) · 7d: 10% (-4% pace)` for one quota bucket."""
+    """Format quota metrics for subscription (`5h`/`7d`), `api-lane` (`usd`), or `local-lane` (`local`)."""
+    kind = q.get("kind")
+    if kind == "usd":
+        day_usd = q.get("day_usd") or 0.0
+        day_cap = q.get("day_cap_usd")
+        if day_cap is not None and day_cap > 0:
+            pct = q.get("day_pct") if q.get("day_pct") is not None else (day_usd / day_cap * 100.0)
+            day_str = "$%.2f/$%.2f (%.0f%%)" % (day_usd, day_cap, pct)
+        else:
+            day_str = "$%.2f" % day_usd
+        mo_usd = q.get("month_usd") or 0.0
+        mo_cap = q.get("month_cap_usd")
+        mo_str = ("$%.2f/$%.2f" % (mo_usd, mo_cap)) if (mo_cap is not None and mo_cap > 0) else ("$%.2f" % mo_usd)
+        text = "day: %s  mo: %s  running: %d" % (day_str, mo_str, q.get("running") or 0)
+        lr = q.get("last_refusal")
+        if lr:
+            reason = lr.get("reason") if isinstance(lr, dict) else str(lr)
+            if reason:
+                text += "  last refusal: %s" % reason
+        return text
+    if kind == "local":
+        return "active: %d  30m: %d reqs" % (q.get("active") or 0, q.get("reqs_30m") or 0)
     parts = []
     if q.get("used_5h_pct") is None:
         parts.append("5h: n/a")
@@ -479,10 +524,16 @@ def session_json(s, v, now, children=None, verdict_by_sid=None, child_counts_val
         "helpers": [{"id": h.get("id"), "state": h.get("state"), "what": h.get("what"), "turns": h.get("turns"),
                      "last_tool": h.get("last_tool"), "last_tool_at": h.get("last_tool_at")}
                     for h in s.get("helpers") or []],
+        "gate_jobs": list(s.get("gate_jobs") or []),
         "open_calls": len(s.get("calls") or []),
         "open_questions": s.get("open_questions") or [],
         "commits": [{"sha": c[0], "subject": c[1]} for c in s.get("commits") or []],
     }
+    for extra_key in ("cost_usd", "reason", "script", "what"):
+        if s.get(extra_key) is not None:
+            out[extra_key] = s[extra_key]
+    if s.get("is_helper"):
+        out["is_helper"] = True
     if child_counts_val and sum(child_counts_val.values()) > 0:
         out["child_counts"] = child_counts_val
     return out
@@ -565,14 +616,20 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
         for s in members:
             v = verdict_by_sid[s["sid"]]
             head = verdicts.label(v) + (" (%s)" % ", ".join(v.attributes) if v.attributes else "")
+            zone_col = (s.get("meter") or {}).get("zone")
+            if not zone_col and s.get("cost_usd") is not None:
+                zone_col = "$%.2f" % s["cost_usd"]
             rows.append((s["sid"][:8], s.get("repo_name") or "-", model_short(s.get("model")),
-                         (s.get("meter") or {}).get("zone") or "-", head,
+                         zone_col or "-", head,
                          verdicts.cut(_evidence_text(v), verdicts.WHY_CUT)))  # slice 4 ruling 3
             sublines = []
             lin = s.get("lineage")
             if lin and lin.get("label"):
                 hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
                 sublines.append("  lineage: %s%s" % (lin["label"], hbase))
+            gtxt = gate_text(s.get("gate_jobs"))
+            if gtxt:
+                sublines.append("  " + gtxt)
             kids = kids_map.get(s["sid"]) or []
             counts = counts_map.get(s["sid"]) or {}
             summary = child_summary_text(counts, include_done=True)
@@ -582,16 +639,18 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
                 for idx, c in enumerate(kids):
                     conn = TREE_LAST if idx == len(kids) - 1 else TREE_BRANCH
                     cv = verdict_by_sid[c["sid"]]
-                    czone = (c.get("meter") or {}).get("zone") or "-"
+                    czone = (c.get("meter") or {}).get("zone") or (
+                        "$%.2f" % c["cost_usd"] if c.get("cost_usd") is not None else "-")
                     sublines.append("  %s %s  %s  %s  %s" % (
                         conn, _child_label(c), model_short(c.get("model")), czone, verdicts.label(cv)))
             elif summary:
                 sublines.append("  children: %s" % summary)
-            for h in s.get("helpers") or []:
-                at = sources.parse_iso(h.get("last_tool_at"))
-                sublines.append("  helper %s %s: %s; %s turns; %s %s" % (
-                    str(h.get("id"))[:8], h.get("state"), h.get("what"), h.get("turns"),
-                    h.get("last_tool") or "-", verdicts.age(now, at)))
+            if not s.get("has_helper_children"):
+                for h in s.get("helpers") or []:
+                    at = sources.parse_iso(h.get("last_tool_at"))
+                    sublines.append("  helper %s %s: %s; %s turns; %s %s" % (
+                        str(h.get("id"))[:8], h.get("state"), h.get("what"), h.get("turns"),
+                        h.get("last_tool") or "-", verdicts.age(now, at)))
             if not agents_present and s.get("calls"):
                 helper = (s.get("helper_activity") or {}).get("at")
                 sublines.append("  helpers: %d open call%s; helper activity %s" % (

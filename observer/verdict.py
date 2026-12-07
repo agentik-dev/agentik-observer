@@ -344,6 +344,64 @@ def rule_worker_done(s, now, cfg):
     return None
 
 
+def rule_helper_or_run(s, now, cfg):
+    """Verdict for nested Claude/local/API helper children, parentless API-lane runs, and script runs."""
+    is_synth = (
+        s.get("is_helper")
+        or s.get("is_script")
+        or s.get("host") in ("api", "local")
+        or str(s.get("sid") or "").startswith("pid-")
+    )
+    if not is_synth:
+        return None
+    state = (s.get("state") or "").lower()
+    last_at = s.get("last_tool_at") or s.get("ended") or s.get("started")
+    ev_path = s.get("source_path") or s.get("dir") or ""
+    what = s.get("what") or s.get("worker_name") or s["sid"]
+    ended = s.get("ended")
+    reason = s.get("reason")
+    if s.get("is_helper"):
+        if state in ("done", "ok", "completed", "killed", "skipped", "ended"):
+            return Verdict("gone", "%s (%s)" % (state, what), "", [_ev(ev_path, "%s: %s" % (state, what))], [])
+        if state in ("busy", "running", "starting"):
+            if last_at is not None and now - last_at > cfg["quiet"]:
+                return Verdict("stuck", "quiet since %s (%s)" % (hhmm(last_at), age(now, last_at)), S2,
+                               [_ev(ev_path, "%s quiet since %s (%s)" % (what, hhmm(last_at), age(now, last_at)))], [])
+            why = "%s %s" % (s.get("last_tool") or state, age(now, last_at)) if last_at is not None else state
+            return Verdict("busy", why, "", [_ev(ev_path, "%s (%s)" % (what, state))], [])
+        if state == "quiet":
+            if last_at is not None and now - last_at > cfg["quiet"]:
+                return Verdict("gone", "quiet past %d min" % (cfg["quiet"] // 60), "",
+                               [_ev(ev_path, "%s quiet" % what)], [])
+            return Verdict("idle", "quiet %s" % age(now, last_at) if last_at is not None else "quiet",
+                           "", [_ev(ev_path, "%s (quiet)" % what)], [])
+        if state in ("orphan", "failed", "wall", "timeout", "leak", "ceiling", "error"):
+            detail = reason or state
+            return Verdict("stuck", "%s: %s" % (state, detail) if reason else state, S2,
+                           [_ev(ev_path, "%s (%s)" % (what, detail))], [])
+        return Verdict("gone", state or "ended", "", [_ev(ev_path, what)], [])
+
+    if state in ("running", "busy", "starting"):
+        if last_at is not None and now - last_at > cfg["quiet"] and s.get("process") is None:
+            return Verdict("stuck", "quiet since %s (%s)" % (hhmm(last_at), age(now, last_at)), S2,
+                           [_ev(ev_path, "%s quiet since %s (%s)" % (what, hhmm(last_at), age(now, last_at)))], [])
+        ref = s.get("started") or last_at
+        why = "%s %s" % (what, age(now, ref)) if ref is not None else what
+        return Verdict("busy", why, "", [_ev(ev_path, "%s (%s)" % (what, state))], [])
+    if state in ("failed", "wall", "timeout", "leak", "ceiling", "error"):
+        if ended is None or now - ended <= cfg["horizon"]:
+            why = "failed (%s)" % reason if reason else "failed (%s)" % state
+            return Verdict("stuck", why, S2, [_ev(ev_path, "%s: %s" % (what, why))], [])
+        return Verdict("gone", "failed %s" % hhmm(ended), "", [_ev(ev_path, "%s failed" % what)], [])
+    if state in ("ok", "done", "completed", "ended"):
+        if ended is not None and now - ended <= cfg["quiet"]:
+            return Verdict("idle", "completed %s" % age(now, ended), "",
+                           [_ev(ev_path, "%s completed at %s" % (what, hhmm(ended)))], [])
+        return Verdict("gone", "completed %s" % (hhmm(ended) if ended else ""), "",
+                       [_ev(ev_path, "%s completed" % what)], [])
+    return Verdict("gone", state or "ended", "", [_ev(ev_path, what)], [])
+
+
 def rule_gone(s, now, cfg):
     every = stamps(s)
     top = newest(every)
@@ -615,7 +673,7 @@ def rule_stuck_b(s, now, cfg):
             return None
         if tool in HELPER_TOOLS:
             calls, fresh = helper_signs(s, now, cfg)
-            if calls or fresh:
+            if calls or fresh or s.get("working_children_count"):
                 return None
         why = "(b) %s %s call open since %s (%s)" % (article(tool), tool, hhmm(at), age(now, at))
         ev = [_stamp_ev(s, ("activity.json", at), now), _ev(_path(s, "meter.json"), "ts %s" % hhmm(ts))]
@@ -773,7 +831,7 @@ def rule_waiting_on_you(s, now, cfg):
                                [_ev(ev_path, "idle since %s (%s)" % (hhmm(turn_at), age(now, turn_at)))], [])
         return None
     ended = quiet_after_turn(s, now, cfg)
-    if ended is not None and not wake_pending(s, now):
+    if ended is not None and not wake_pending(s, now) and not (s.get("working_children_count") or 0):
         return Verdict("waiting on you", "no loop armed since %s" % hhmm(ended), S2,
                        [_stamp_ev(s, ("turn-ended.json", ended), now, "turn ended"),
                         _stamp_ev(s, ("activity.json", _at(s.get("activity"))), now)
@@ -890,8 +948,13 @@ def rule_waiting_on_helper(s, now, cfg):
                            [_ev(ev_path, "%d active worker%s" % (n_children, "" if n_children == 1 else "s"))], [])
         return None
     calls, fresh_helper = helper_signs(s, now, cfg)
-    if not calls and not fresh_helper:
+    n_children = s.get("working_children_count") or 0
+    if not calls and not fresh_helper and not n_children:
         return None
+    if not calls and not fresh_helper and n_children > 0:
+        ev_path = _path(s, "meter.json") if s.get("exists") else (s.get("dir") or "")
+        return Verdict("waiting on a helper", "%d working child%s" % (n_children, "" if n_children == 1 else "ren"),
+                       "", [_ev(ev_path, "%d active helper%s" % (n_children, "" if n_children == 1 else "s"))], [])
     helper = _at(s.get("helper_activity"))
     ev = [_ev(c["path"], "%s: an open call since %s (%s)" % (helper_name(c), hhmm(c["at"]), age(now, c["at"])))
           for c in calls]
@@ -952,8 +1015,8 @@ def rule_unknown(s, now, cfg):
     return Verdict("unknown", "no rule fired", "", ev, [])
 
 
-RULES = (rule_superseded, rule_worker_done, rule_handed_over, rule_gone, rule_limited, rule_selector,
-         rule_stuck_a, rule_stuck_b, rule_stuck_c, rule_stuck_d, rule_stuck_e, rule_stuck_f,
+RULES = (rule_superseded, rule_worker_done, rule_helper_or_run, rule_handed_over, rule_gone, rule_limited,
+         rule_selector, rule_stuck_a, rule_stuck_b, rule_stuck_c, rule_stuck_d, rule_stuck_e, rule_stuck_f,
          rule_waiting_on_you, rule_waiting_on_helper, rule_idle, rule_busy)
 
 
@@ -1215,6 +1278,12 @@ def moves(session, verdict, name=None, now=None):
     name = name or session.get("repo_name") or session["sid"][:8]
     if is_agy(session):
         return _agy_moves(session, verdict, name)
+    if (session.get("host") in ("api", "local") or session.get("is_script")
+            or str(session.get("sid") or "").startswith("pid-")):
+        if verdict.name in RANK:
+            return [_move(RANK[verdict.name], session["sid"], session.get("repo_name"),
+                          "%s: %s" % (name, verdict.why))]
+        return []
     v, why = verdict.name, verdict.why
     text, paste = None, None
     if v == "stuck":

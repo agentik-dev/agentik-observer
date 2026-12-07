@@ -51,6 +51,9 @@ AGY_RATE_LIMIT_RE = re.compile(r"rate[_\s-]?limit|quota|429|resource[_\s-]?exhau
 AGY_CLAUDE_BUCKET_RE = re.compile(r"claude|opus|sonnet|haiku|gpt|3p|\bo[134](?:-|\b)", re.IGNORECASE)
 SID = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 GLOB_WORD = re.compile(r"\S*\*\S*")
+CLAUDE_NON_SESSION_FLAGS = frozenset({"--chrome-native-host", "--version", "-v", "--help", "-h"})
+CLAUDE_NON_SESSION_SUBCMDS = frozenset({"mcp", "plugin", "auth", "update", "doctor"})
+GATE_ID_RE = re.compile(r"^\d{8}-\d{6}-[1-9]\d{0,11}$")
 
 
 # ---- time ------------------------------------------------------------------
@@ -275,14 +278,24 @@ def processes(ps_text):
         prog = os.path.basename(words[0])
         if prog == "claude":
             options, prompt = _claude_args(words[1:])
+            first_word = prompt.split()[0] if prompt else ""
+            if any(flag in options for flag in CLAUDE_NON_SESSION_FLAGS):
+                continue
+            if (first_word in CLAUDE_NON_SESSION_SUBCMDS
+                    and "-p" not in options and "--print" not in options
+                    and not any(k in options for k in ("--session-id", "--resume", "-r"))):
+                continue
             sid = options.get("--session-id") or options.get("--resume") or options.get("-r")
             parent = by_pid.get(row["ppid"])
             launcher = _launcher(parent["command"].split()) if parent else None
             if launcher:
                 launcher["pid"] = parent["pid"]
             model = options.get("--model")
+            add_dir = options.get("--add-dir")
             row.update({"claude": True, "sid": sid if isinstance(sid, str) and SID.match(sid) else None,
                         "model": model if isinstance(model, str) else None,
+                        "bare": "--bare" in options,
+                        "add_dir": add_dir if isinstance(add_dir, str) and add_dir else None,
                         "resumed": "--resume" in options or "-r" in options,
                         "prompt": prompt, "loop": prompt if prompt.startswith("/loop") else None,
                         "glob": loop_glob(prompt), "launcher": launcher})
@@ -642,6 +655,7 @@ def _test_sandbox_roots(state_roots):
             parts = cand.split(os.sep)
             for idx, part in enumerate(parts):
                 if part in ("f", "harness", "harness-absent", "agy-data", "agy-data-absent",
+                            "agents", "agents-absent", "agentik-agents",
                             "state", "session", "sessions", "observer"):
                     root = os.sep.join(parts[:idx])
                     if root and root not in _TEMP_PREFIXES and os.path.basename(root) != "T":
@@ -1440,13 +1454,167 @@ def claude_code_quota(session_roots_list, now):
     return chosen
 
 
-def quotas(harness_root, session_roots_list, now, observer_root=None, include_standalone=False):
-    """Normalized multi-bucket quota rows (`gemini`, `claude (agy)`, `claude (code)`); `[]` when unconfigured."""
+def _count_live_api_shards(agents_root):
+    """Count running API-lane shards directly from `<agents_root>/api/live/*/*.json`."""
+    if not agents_root:
+        return 0
+    base = os.path.join(agents_root, "api", "live")
+    total = 0
+    try:
+        sessions = os.listdir(base)
+    except OSError:
+        return 0
+    for session in sessions:
+        sdir = os.path.join(base, session)
+        if not os.path.isdir(sdir):
+            continue
+        try:
+            names = os.listdir(sdir)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            rec = read_json(os.path.join(sdir, name))
+            if isinstance(rec, dict) and not rec.get("ended"):
+                total += len([r for r in (rec.get("running") or []) if isinstance(r, dict)])
+    return total
+
+
+def _api_lane_quota(agents_root, agents_data, now):
+    """Build normalized `api_lane` USD quota dict, or None when unconfigured."""
+    spend_path = os.path.join(agents_root, "api", "spend.json") if agents_root else None
+    spend = read_json(spend_path) if spend_path and os.path.isfile(spend_path) else None
+    if not isinstance(spend, dict):
+        spend = None
+    refusal_path = os.path.join(agents_root, "api", "last-refusal.json") if agents_root else None
+    last_ref_doc = read_json(refusal_path) if refusal_path and os.path.isfile(refusal_path) else None
+    api_lane_data = (agents_data or {}).get("api_lane")
+    if not isinstance(api_lane_data, dict):
+        api_lane_data = None
+    if spend is None and api_lane_data is None:
+        return None
+
+    dt = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    today_str = dt.strftime("%Y-%m-%d")
+    month_str = dt.strftime("%Y-%m")
+
+    day_usd = _figure((api_lane_data or {}).get("spent_today_usd"))
+    if day_usd is None:
+        if spend and spend.get("day") == today_str:
+            day_usd = _figure(spend.get("day_usd"))
+        elif spend:
+            day_usd = 0.0
+    if day_usd is None:
+        day_usd = 0.0
+
+    month_usd = _figure((api_lane_data or {}).get("spent_month_usd"))
+    if month_usd is None:
+        if spend and spend.get("month") == month_str:
+            month_usd = _figure(spend.get("month_usd"))
+        elif spend:
+            month_usd = 0.0
+    if month_usd is None:
+        month_usd = 0.0
+
+    day_cap = (
+        _figure((api_lane_data or {}).get("day_ceiling_usd"))
+        or _figure((api_lane_data or {}).get("day_cap_usd"))
+        or _figure((spend or {}).get("max_day_usd"))
+        or _figure((spend or {}).get("day_cap_usd"))
+    )
+    month_cap = (
+        _figure((api_lane_data or {}).get("month_ceiling_usd"))
+        or _figure((api_lane_data or {}).get("month_cap_usd"))
+        or _figure((spend or {}).get("max_month_usd"))
+        or _figure((spend or {}).get("month_cap_usd"))
+    )
+
+    running = (api_lane_data or {}).get("running")
+    if isinstance(running, bool) or not isinstance(running, int) or running < 0:
+        running = _count_live_api_shards(agents_root)
+
+    last_refusal = (
+        (api_lane_data or {}).get("last_refusal")
+        or (spend or {}).get("last_refusal")
+        or (last_ref_doc if isinstance(last_ref_doc, dict) else None)
+    )
+
+    day_pct = (day_usd / day_cap * 100.0) if (day_cap and day_cap > 0) else 0.0
+    month_pct = (month_usd / month_cap * 100.0) if (month_cap and month_cap > 0) else 0.0
+    peak_pct = max(day_pct, month_pct)
+    if peak_pct >= 92.0:
+        band_name = "reserve"
+    elif peak_pct >= 82.0:
+        band_name = "conserve"
+    elif peak_pct >= 65.0:
+        band_name = "paced"
+    else:
+        band_name = "steady"
+
+    return {
+        "id": "api_lane",
+        "label": "api-lane",
+        "kind": "usd",
+        "band": band_name,
+        "day_usd": round(day_usd, 2),
+        "day_cap_usd": round(day_cap, 2) if day_cap is not None else None,
+        "day_pct": round(day_pct, 1) if day_cap is not None else None,
+        "month_usd": round(month_usd, 2),
+        "month_cap_usd": round(month_cap, 2) if month_cap is not None else None,
+        "month_pct": round(month_pct, 1) if month_cap is not None else None,
+        "running": int(running),
+        "last_refusal": last_refusal,
+        "source": spend_path if spend is not None else None,
+    }
+
+
+def _local_lane_quota(agents_root, agents_data, now):
+    """Build normalized `local_lane` quota dict from `route/requests.jsonl` and active local helpers."""
+    req_path = os.path.join(agents_root, "route", "requests.jsonl") if agents_root else None
+    recent_30m = 0
+    if req_path and os.path.isfile(req_path):
+        try:
+            lines = guard.read_tail(req_path, cap=256 * 1024)
+        except OSError:
+            lines = []
+        for raw in lines:
+            row = _row(raw)
+            if row is None:
+                continue
+            ts = epoch(row.get("ts"))
+            if ts is None:
+                ts = parse_iso(row.get("iso"))
+            if ts is not None and -60 <= now - ts <= 1800:
+                recent_30m += 1
+
+    active_local = sum(
+        1 for r in ((agents_data or {}).get("agents") or [])
+        if isinstance(r, dict) and r.get("lane") == "local" and r.get("state") in ("busy", "running")
+    )
+    if recent_30m == 0 and active_local == 0:
+        return None
+    return {
+        "id": "local_lane",
+        "label": "local-lane",
+        "kind": "local",
+        "band": "steady",
+        "active": active_local,
+        "reqs_30m": recent_30m,
+        "source": req_path if (req_path and os.path.isfile(req_path)) else None,
+    }
+
+
+def quotas(harness_root, session_roots_list, now, observer_root=None, include_standalone=False,
+           agents_root=None, agents_data=None):
+    """Normalized multi-bucket quota rows (`gemini`, `claude (agy)`, `claude (code)`, `api-lane`, `local-lane`); `[]` when unconfigured."""
     usage = agy_usage(harness_root, observer_root=observer_root)
     harness_present = bool(harness_root and os.path.isdir(harness_root))
+    agents_present = bool(agents_root and os.path.isdir(agents_root))
+    has_api_data = bool((agents_data or {}).get("api_lane"))
     multi_roots = len(session_roots_list or ()) > 1
     env_forced = os.environ.get("AGENTIK_OBSERVER_QUOTAS") == "1"
-    if not (usage or harness_present or multi_roots or include_standalone or env_forced):
+    if not (usage or harness_present or agents_present or has_api_data or multi_roots or include_standalone or env_forced):
         return []
 
     out = []
@@ -1484,6 +1652,13 @@ def quotas(harness_root, session_roots_list, now, observer_root=None, include_st
                 cc["used_7d"], cc["reset_7d"], now, source_path=cc["path"],
                 window=cc.get("window"),
             ))
+
+    api_row = _api_lane_quota(agents_root, agents_data, now)
+    if api_row is not None:
+        out.append(api_row)
+    local_row = _local_lane_quota(agents_root, agents_data, now)
+    if local_row is not None:
+        out.append(local_row)
     return out
 
 
@@ -2599,29 +2774,888 @@ def _gather_agy(harness_root, agy_data_dir, agys, unbound_agy_rows, procs, seen_
     return out, unmatched_agys
 
 
+def _synthetic_session(sid, host="claude", **fields):
+    """Build a normalized session dict with default absent stamps for helper/API/script rows."""
+    base = {
+        "sid": sid, "host": host, "dir": "", "exists": False, "readable": False, "errors": [],
+        "activity": None, "helper_activity": None, "turn_ended": None, "calls": [], "limited": None,
+        "respawn": None, "charter_path": None, "charter": None, "meter": None, "request": None,
+        "respawn_config": None, "born": None, "root_exists": True, "process": None,
+        "cwd": None, "profile": None, "model": None, "chain": None,
+        "repo": None, "repo_name": None, "project": "unassigned", "project_tree": False,
+        "parent_cid": None, "predecessor_cid": None, "lineage": None,
+        "started": None, "ended": None, "transcript": None,
+        "wake_stop": None, "wake_pending": None, "call_returned": None,
+        "ledger_rows": [], "ledger_path": None, "chain_lines": [],
+        "stops": [], "night": None, "night_pid_alive": None, "band": None,
+        "open_questions": [], "seat": None, "helpers": [], "dirty": None, "gate_jobs": [],
+        "is_helper": False, "is_script": False, "worker_name": None, "worker_role": None,
+        "script": None, "cost_usd": None, "what": None, "state": None, "reason": None,
+        "last_tool": None, "last_tool_at": None, "source_path": None,
+    }
+    base.update(fields)
+    return base
+
+
+def _resolve_ws_location(cands, allowed_sandboxes, state_roots, project_cache):
+    """Resolve `(cwd, repo, repo_name, project, project_tree)` from ordered workspace candidates."""
+    cwd = None
+    bare_repo_name = None
+    for cand in cands:
+        if not isinstance(cand, str) or not cand.strip():
+            continue
+        cand = cand.strip()
+        if cand.startswith("/"):
+            if not is_ignored_workspace(cand, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+                cwd = cand
+                break
+        elif bare_repo_name is None:
+            bare_repo_name = cand
+    repo = find_repo(cwd) if cwd else None
+    if repo and is_ignored_workspace(repo, allowed_sandboxes=allowed_sandboxes, state_roots=state_roots):
+        repo = None
+    repo_name = (
+        os.path.basename(repo) if repo
+        else (os.path.basename(os.path.normpath(cwd)) if cwd else bare_repo_name)
+    )
+    project, project_tree = derive_project(cwd, repo=repo, cache=project_cache)
+    return cwd, repo, repo_name, project, project_tree
+
+
+def _helper_worker_name(row):
+    """Compact display label for a Claude/local/API helper row from `agents_status`."""
+    if isinstance(row.get("worker_name"), str) and row["worker_name"].strip():
+        return row["worker_name"].strip()
+    what = (row.get("what") or "").strip() if isinstance(row.get("what"), str) else ""
+    agent_type = (row.get("agent_type") or row.get("type") or "").strip()
+    if row.get("lane") == "api" and what.startswith("api "):
+        return what[4:].strip() or what
+    if agent_type and what and not what.startswith(agent_type):
+        return ("%s: %s" % (agent_type, what))[:40]
+    return what or agent_type or str(row.get("id") or "?")[:8]
+
+
+def _pid_is_live(pid, live_pids):
+    """True when `pid` is alive in `live_pids`, or when no `ps` listing was supplied."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if not live_pids:
+        return True
+    return pid in live_pids
+
+
+def _gather_api_lane(agents_root, by_sid, live_pids, nts, questions, now, horizon,
+                     allowed_sandboxes, state_roots, project_cache):
+    """Read `<agents_root>/api/` (`live/`, `fanouts/`, `runs/`) for attached children and parentless runs."""
+    out = []
+    claimed_pids = set()
+    by_id = {}
+    if not agents_root:
+        return out, by_id, claimed_pids
+    api_dir = os.path.join(agents_root, "api")
+    if not os.path.isdir(api_dir):
+        return out, by_id, claimed_pids
+
+    runs_by_id = {}
+    runs_by_fanout = {}
+    runs_dir = os.path.join(api_dir, "runs")
+    try:
+        run_names = sorted(os.listdir(runs_dir))
+    except OSError:
+        run_names = []
+    for rname in run_names:
+        rpath = os.path.join(runs_dir, rname, "run.json")
+        if not os.path.isfile(rpath):
+            continue
+        doc = read_json(rpath)
+        if not isinstance(doc, dict):
+            continue
+        rid = doc.get("id") or rname
+        doc = dict(doc, _path=rpath, id=rid)
+        runs_by_id[rid] = doc
+        fid = doc.get("fanout")
+        if isinstance(fid, str) and fid:
+            runs_by_fanout.setdefault(fid, []).append(doc)
+        rpid = doc.get("pid")
+        if doc.get("ended") is None and doc.get("state") in (None, "running") and _pid_is_live(rpid, live_pids):
+            if isinstance(rpid, int) and not isinstance(rpid, bool) and rpid > 0:
+                claimed_pids.add(rpid)
+
+    fanouts = {}
+    fdir = os.path.join(api_dir, "fanouts")
+    try:
+        fnames = sorted(os.listdir(fdir))
+    except OSError:
+        fnames = []
+    for fid in fnames:
+        sub = os.path.join(fdir, fid)
+        if not os.path.isdir(sub):
+            continue
+        start_doc = read_json(os.path.join(sub, "start.json"))
+        end_doc = read_json(os.path.join(sub, "fanout.json"))
+        if isinstance(start_doc, dict) or isinstance(end_doc, dict):
+            fanouts[fid] = {
+                "start": start_doc if isinstance(start_doc, dict) else None,
+                "end": end_doc if isinstance(end_doc, dict) else None,
+                "start_path": os.path.join(sub, "start.json"),
+                "end_path": os.path.join(sub, "fanout.json"),
+            }
+            if isinstance(start_doc, dict) and not end_doc:
+                spid = start_doc.get("pid")
+                if _pid_is_live(spid, live_pids) and isinstance(spid, int) and spid > 0:
+                    claimed_pids.add(spid)
+
+    live_by_fanout = {}
+    live_dir = os.path.join(api_dir, "live")
+    try:
+        sess_names = sorted(os.listdir(live_dir))
+    except OSError:
+        sess_names = []
+    for sess in sess_names:
+        spath = os.path.join(live_dir, sess)
+        if not os.path.isdir(spath):
+            continue
+        try:
+            lnames = sorted(n for n in os.listdir(spath) if n.endswith(".json") and not n.startswith("."))
+        except OSError:
+            lnames = []
+        for lname in lnames:
+            lpath = os.path.join(spath, lname)
+            rec = read_json(lpath)
+            if not isinstance(rec, dict):
+                continue
+            fid = rec.get("fanout") or lname[:-5]
+            rec = dict(rec, _path=lpath, _dir_session=sess, fanout=fid)
+            live_by_fanout[fid] = rec
+            if not rec.get("ended"):
+                lpid = rec.get("pid")
+                if _pid_is_live(lpid, live_pids) and isinstance(lpid, int) and lpid > 0:
+                    claimed_pids.add(lpid)
+
+    def _add_session(obj):
+        out.append(obj)
+        by_id[obj["sid"]] = obj
+
+    def _make_shard_child(run_id, kind, run_doc, parent_sid, fallback_rec=None, src_path=None):
+        run_doc = run_doc or {}
+        fallback_rec = fallback_rec or {}
+        label = run_doc.get("label") or ""
+        wname = ("%s: %s" % (kind, label)) if label else kind
+        started = parse_iso(run_doc.get("started")) or parse_iso(fallback_rec.get("beat"))
+        ended = parse_iso(run_doc.get("ended"))
+        cost = _figure(run_doc.get("cost_usd"))
+        if cost is None:
+            cost = _figure(fallback_rec.get("spent_usd"))
+        parent_obj = by_sid.get(parent_sid) or by_id.get(parent_sid)
+        cands = [run_doc.get("cwd"), run_doc.get("worktree"), run_doc.get("repo"), fallback_rec.get("cwd")]
+        dirs = run_doc.get("dirs")
+        if isinstance(dirs, list) and dirs:
+            cands.append(dirs[0])
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            cands, allowed_sandboxes, state_roots, project_cache,
+        )
+        if not cwd and parent_obj:
+            cwd = parent_obj.get("cwd")
+            repo = parent_obj.get("repo")
+            repo_name = parent_obj.get("repo_name")
+            project = parent_obj.get("project") or project
+            project_tree = parent_obj.get("project_tree") or project_tree
+        state = run_doc.get("state") or "running"
+        return _synthetic_session(
+            run_id, host="api", parent_cid=parent_sid, is_helper=True,
+            worker_name=wname, worker_role="api_shard",
+            model=run_doc.get("model"),
+            started=started, ended=ended,
+            last_tool_at=ended or parse_iso(fallback_rec.get("beat")) or started,
+            cost_usd=cost,
+            what=("api %s: %s" % (kind, label)) if label else ("api %s" % kind),
+            state=state, reason=run_doc.get("reason"),
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            source_path=run_doc.get("_path") or src_path,
+        )
+
+    handled_runs = set()
+    all_fids = sorted(set(live_by_fanout) | set(fanouts))
+    for fid in all_fids:
+        lrec = live_by_fanout.get(fid)
+        finfo = fanouts.get(fid) or {}
+        sdoc = finfo.get("start") or {}
+        edoc = finfo.get("end") or {}
+        f_runs = runs_by_fanout.get(fid) or []
+        sess = (lrec or {}).get("session") or edoc.get("session") or sdoc.get("session") or (lrec or {}).get("_dir_session") or "none"
+        attached = isinstance(sess, str) and sess != "none" and sess in by_sid
+
+        if attached:
+            if lrec and not lrec.get("ended"):
+                beat = parse_iso(lrec.get("beat"))
+                running_items = [r for r in (lrec.get("running") or []) if isinstance(r, dict) and r.get("run")]
+                lpid = lrec.get("pid")
+                rec_live = (
+                    not live_pids
+                    or (isinstance(lpid, int) and lpid in live_pids)
+                    or any((runs_by_id.get(r["run"]) or {}).get("pid") in live_pids for r in running_items)
+                    or (beat is not None and now - beat <= 120)
+                )
+                if rec_live:
+                    if running_items:
+                        for item in running_items:
+                            rid = item["run"]
+                            if rid in by_sid or rid in by_id:
+                                continue
+                            handled_runs.add(rid)
+                            kind = item.get("type") or (runs_by_id.get(rid) or {}).get("type") or "api"
+                            _add_session(_make_shard_child(
+                                rid, kind, runs_by_id.get(rid), sess, fallback_rec=lrec, src_path=lrec["_path"],
+                            ))
+                            by_sid[sess]["has_helper_children"] = True
+                    elif (lrec.get("queued") or 0) > 0 and fid not in by_sid and fid not in by_id:
+                        pobj = by_sid[sess]
+                        _add_session(_synthetic_session(
+                            fid, host="api", parent_cid=sess, is_helper=True,
+                            worker_name="api %s" % fid[:8], worker_role="api_shard",
+                            started=parse_iso(sdoc.get("at")) or beat, last_tool_at=beat,
+                            cost_usd=_figure(lrec.get("spent_usd")),
+                            what="api fanout (%d queued)" % lrec["queued"], state="running",
+                            cwd=pobj.get("cwd"), repo=pobj.get("repo"), repo_name=pobj.get("repo_name"),
+                            project=pobj.get("project") or "unassigned", project_tree=pobj.get("project_tree", False),
+                            source_path=lrec["_path"],
+                        ))
+                        by_sid[sess]["has_helper_children"] = True
+            for rdoc in f_runs:
+                handled_runs.add(rdoc["id"])
+            continue
+
+        # Parentless API-lane fanout (`session == "none"` or parent session unknown)
+        if fid in by_sid or fid in by_id:
+            continue
+        beat = parse_iso((lrec or {}).get("beat"))
+        started = parse_iso(sdoc.get("at")) or parse_iso(edoc.get("started")) or beat
+        ended = parse_iso(edoc.get("ended")) or parse_iso((lrec or {}).get("ended"))
+        running_items = [r for r in ((lrec or {}).get("running") or []) if isinstance(r, dict) and r.get("run")]
+        live_flag = False
+        if lrec and not lrec.get("ended"):
+            lpid = lrec.get("pid")
+            live_flag = (
+                not live_pids
+                or (isinstance(lpid, int) and lpid in live_pids)
+                or any((runs_by_id.get(r["run"]) or {}).get("pid") in live_pids for r in running_items)
+                or (beat is not None and now - beat <= 120)
+            )
+        elif not edoc and sdoc:
+            spid = sdoc.get("pid")
+            live_flag = (
+                (isinstance(spid, int) and (not live_pids or spid in live_pids))
+                or any(_pid_is_live(r.get("pid"), live_pids) and r.get("ended") is None for r in f_runs)
+            )
+
+        if not live_flag:
+            ref_at = ended or beat or started
+            if ref_at is None or now - ref_at > horizon:
+                for rdoc in f_runs:
+                    handled_runs.add(rdoc["id"])
+                continue
+
+        shards = edoc.get("shards") if isinstance(edoc.get("shards"), list) else []
+        failed_shards = [sh for sh in shards if isinstance(sh, dict) and sh.get("state") not in ("ok", "skipped")]
+        if not failed_shards:
+            failed_shards = [r for r in f_runs if r.get("state") not in (None, "running", "ok", "skipped")]
+        reason = next((sh.get("reason") for sh in failed_shards if sh.get("reason")), None)
+
+        if live_flag:
+            state = "running"
+        elif edoc:
+            state = "failed" if ((edoc.get("failed") or 0) > 0 or failed_shards) else "ok"
+        elif failed_shards:
+            state = "failed"
+        elif f_runs and all(r.get("state") == "ok" for r in f_runs):
+            state = "ok"
+        else:
+            state = "failed" if reason else "ok"
+
+        cost = _figure(edoc.get("spent_usd"))
+        if cost is None and lrec:
+            cost = _figure(lrec.get("spent_usd"))
+        if cost is None and f_runs:
+            costs = [_figure(r.get("cost_usd")) for r in f_runs if _figure(r.get("cost_usd")) is not None]
+            cost = round(sum(costs), 6) if costs else None
+
+        model = None
+        label = edoc.get("tag") or sdoc.get("tag")
+        if len(shards) == 1 and isinstance(shards[0], dict):
+            model = shards[0].get("model")
+            label = label or shards[0].get("label") or shards[0].get("type")
+        elif len(f_runs) == 1:
+            model = f_runs[0].get("model")
+            label = label or f_runs[0].get("label") or f_runs[0].get("type")
+        elif len(running_items) == 1:
+            r0 = runs_by_id.get(running_items[0]["run"]) or {}
+            model = r0.get("model")
+            label = label or r0.get("label") or running_items[0].get("type")
+
+        cands = [
+            edoc.get("cwd"), sdoc.get("cwd"), (lrec or {}).get("cwd"),
+            edoc.get("repo"), sdoc.get("repo"),
+        ]
+        for container in (edoc, sdoc, lrec or {}):
+            dirs = container.get("dirs")
+            if isinstance(dirs, list) and dirs:
+                cands.append(dirs[0])
+        for rdoc in f_runs:
+            cands.extend([rdoc.get("cwd"), rdoc.get("worktree"), rdoc.get("repo")])
+            if isinstance(rdoc.get("dirs"), list) and rdoc["dirs"]:
+                cands.append(rdoc["dirs"][0])
+
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            cands, allowed_sandboxes, state_roots, project_cache,
+        )
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+
+        src_path = (finfo.get("end_path") if edoc else None) or (lrec or {}).get("_path") or (finfo.get("start_path") if sdoc else None)
+        _add_session(_synthetic_session(
+            fid, host="api", parent_cid=None, is_helper=False,
+            worker_name=label or fid, model=model,
+            started=started, ended=ended, last_tool_at=ended or beat or started,
+            cost_usd=cost, what=label or "api fanout", state=state, reason=reason,
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            night=night, open_questions=questions.get(repo, []) if repo else [],
+            source_path=src_path,
+        ))
+        if live_flag and len(running_items) > 1:
+            for item in running_items:
+                rid = item["run"]
+                if rid in by_sid or rid in by_id:
+                    continue
+                handled_runs.add(rid)
+                kind = item.get("type") or (runs_by_id.get(rid) or {}).get("type") or "api"
+                _add_session(_make_shard_child(
+                    rid, kind, runs_by_id.get(rid), fid, fallback_rec=lrec, src_path=(lrec or {}).get("_path"),
+                ))
+        for rdoc in f_runs:
+            handled_runs.add(rdoc["id"])
+
+    # Standalone runs in `<agents_root>/api/runs/*/run.json` without a fanout/live record
+    for rid, rdoc in sorted(runs_by_id.items()):
+        if rid in handled_runs or rid in by_sid or rid in by_id:
+            continue
+        sess = rdoc.get("session")
+        attached = isinstance(sess, str) and sess != "none" and sess in by_sid
+        started = parse_iso(rdoc.get("started"))
+        ended = parse_iso(rdoc.get("ended"))
+        state = rdoc.get("state") or "running"
+        rpid = rdoc.get("pid")
+        is_live = state == "running" and ended is None and (
+            _pid_is_live(rpid, live_pids) or (started is not None and now - started <= 120)
+        )
+        if attached and not is_live:
+            continue
+        if not is_live:
+            ref_at = ended or started
+            if ref_at is None or now - ref_at > horizon:
+                continue
+        if attached:
+            kind = rdoc.get("type") or "api"
+            _add_session(_make_shard_child(rid, kind, rdoc, sess, src_path=rdoc["_path"]))
+            by_sid[sess]["has_helper_children"] = True
+            continue
+        cands = [rdoc.get("cwd"), rdoc.get("worktree"), rdoc.get("repo")]
+        if isinstance(rdoc.get("dirs"), list) and rdoc["dirs"]:
+            cands.append(rdoc["dirs"][0])
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            cands, allowed_sandboxes, state_roots, project_cache,
+        )
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+        label = rdoc.get("label") or rdoc.get("type") or rid
+        _add_session(_synthetic_session(
+            rid, host="api", parent_cid=None, is_helper=False,
+            worker_name=label, model=rdoc.get("model"),
+            started=started, ended=ended, last_tool_at=ended or started,
+            cost_usd=_figure(rdoc.get("cost_usd")), what="api %s" % label,
+            state="running" if is_live else (state if state != "running" else "failed"),
+            reason=rdoc.get("reason") or ("process gone" if (not is_live and state == "running") else None),
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            night=night, open_questions=questions.get(repo, []) if repo else [],
+            source_path=rdoc["_path"],
+        ))
+    return out, by_id, claimed_pids
+
+
+def _attach_agents_helpers(agents, by_sid, api_by_id, nts, questions, now,
+                           allowed_sandboxes, state_roots, project_cache):
+    """Turn attached `agents_status` helpers/shards into nested child session dicts."""
+    out = []
+    for row in (agents or {}).get("agents") or []:
+        if not isinstance(row, dict):
+            continue
+        lane = row.get("lane") or "helper"
+        if lane == "seat":
+            continue
+        cid = row.get("id") or row.get("agent_id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        parent_sid = row.get("parent")
+        if not parent_sid and lane == "api" and row.get("session_id") not in (None, "none"):
+            parent_sid = row.get("session_id")
+
+        started = parse_iso(row.get("started"))
+        if started is None and _figure(row.get("elapsed_s")) is not None:
+            started = now - float(row["elapsed_s"])
+        last_tool_at = parse_iso(row.get("last_tool_at"))
+        cost = _figure(row.get("cost_usd"))
+
+        if cid in api_by_id:
+            existing = api_by_id[cid]
+            if not existing.get("model") and row.get("model"):
+                existing["model"] = row["model"]
+            if existing.get("cost_usd") is None and cost is not None:
+                existing["cost_usd"] = cost
+            if not existing.get("last_tool") and row.get("last_tool"):
+                existing["last_tool"] = row["last_tool"]
+            if existing.get("last_tool_at") is None and last_tool_at is not None:
+                existing["last_tool_at"] = last_tool_at
+            if not existing.get("what") and row.get("what"):
+                existing["what"] = row["what"]
+            continue
+
+        if isinstance(parent_sid, str) and parent_sid in by_sid and cid not in by_sid:
+            pobj = by_sid[parent_sid]
+            host = "api" if lane == "api" else ("local" if lane == "local" else "claude")
+            child = _synthetic_session(
+                cid, host=host, parent_cid=parent_sid, is_helper=True,
+                worker_name=_helper_worker_name(row), worker_role=lane,
+                model=row.get("model"), started=started,
+                last_tool=row.get("last_tool"), last_tool_at=last_tool_at or started,
+                cost_usd=cost, what=row.get("what"), state=row.get("state") or "busy",
+                cwd=pobj.get("cwd"), repo=pobj.get("repo"), repo_name=pobj.get("repo_name"),
+                project=pobj.get("project") or "unassigned", project_tree=pobj.get("project_tree", False),
+                source_path=pobj.get("dir") or None,
+            )
+            pobj["has_helper_children"] = True
+            out.append(child)
+            by_sid[cid] = child
+        elif lane == "api" and cid not in by_sid and row.get("state") in ("running", "busy", "orphan"):
+            cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+                [row.get("cwd"), row.get("repo")], allowed_sandboxes, state_roots, project_cache,
+            )
+            night = nts.get(os.path.realpath(repo)) if repo else None
+            if repo and repo not in questions:
+                questions[repo] = open_questions(repo)
+            top = _synthetic_session(
+                cid, host="api", parent_cid=None, is_helper=False,
+                worker_name=_helper_worker_name(row), model=row.get("model"),
+                started=started, last_tool=row.get("last_tool"),
+                last_tool_at=last_tool_at or started, cost_usd=cost,
+                what=row.get("what"), state=row.get("state") or "running",
+                cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+                night=night, open_questions=questions.get(repo, []) if repo else [],
+            )
+            out.append(top)
+            by_sid[cid] = top
+    return out
+
+
+def _gather_harness_runs(harness_root, by_sid, claimed_pids, live_pids, nts, questions,
+                         now, horizon, allowed_sandboxes, state_roots, project_cache):
+    """Read `<harness_root>/runs/*.json` (`agentik.harness.run/1`) script and exec runs."""
+    out = []
+    if not harness_root:
+        return out
+    rdir = os.path.join(harness_root, "runs")
+    try:
+        names = sorted(n for n in os.listdir(rdir) if n.endswith(".json") and not n.startswith("."))
+    except OSError:
+        return out
+    for name in names:
+        rpath = os.path.join(rdir, name)
+        doc = read_json(rpath)
+        if not isinstance(doc, dict) or doc.get("schema") != "agentik.harness.run/1":
+            continue
+        rid = doc.get("run_id") or name[:-5]
+        if not isinstance(rid, str) or not rid or rid in by_sid:
+            continue
+        pid = doc.get("pid")
+        started = parse_iso(doc.get("started_at")) or epoch(doc.get("started_at"))
+        ended = parse_iso(doc.get("ended_at")) or epoch(doc.get("ended_at"))
+        exit_code = doc.get("exit_code")
+        is_running = (
+            ended is None and exit_code is None
+            and _pid_is_live(pid, live_pids)
+        )
+        if is_running and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            claimed_pids.add(pid)
+        if not is_running:
+            ref_at = ended or started
+            if ref_at is None or now - ref_at > horizon:
+                continue
+
+        lane = doc.get("lane")
+        host = "api" if lane == "api" else ("local" if lane == "local" else (doc.get("host") or "claude"))
+        parent_sid = doc.get("parent_sid")
+        attached = isinstance(parent_sid, str) and parent_sid in by_sid
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            [doc.get("cwd"), doc.get("repo")], allowed_sandboxes, state_roots, project_cache,
+        )
+        if not cwd and attached:
+            pobj = by_sid[parent_sid]
+            cwd = pobj.get("cwd")
+            repo = pobj.get("repo")
+            repo_name = pobj.get("repo_name")
+            project = pobj.get("project") or project
+            project_tree = pobj.get("project_tree") or project_tree
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+
+        state = "running" if is_running else ("ok" if exit_code == 0 else "failed")
+        label = doc.get("label") or doc.get("script") or rid
+        obj = _synthetic_session(
+            rid, host=host, parent_cid=parent_sid if attached else None,
+            is_helper=attached, is_script=not attached,
+            worker_name=label, worker_role="script" if not attached else "exec",
+            script=doc.get("script"), model=doc.get("model"),
+            started=started, ended=ended, last_tool_at=ended or started,
+            cost_usd=_figure(doc.get("cost_usd")),
+            what=label, state=state,
+            reason=("exit %d" % exit_code) if (not is_running and exit_code not in (None, 0)) else None,
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            night=night, open_questions=questions.get(repo, []) if repo else [],
+            source_path=rpath,
+        )
+        if attached:
+            by_sid[parent_sid]["has_helper_children"] = True
+        out.append(obj)
+        by_sid[rid] = obj
+    return out
+
+
+_SHELL_PROGS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_SHELL_VALUED = frozenset({"-o", "+o"})
+
+
+def _script_name_from_cmd(command):
+    """Extract launching script/make name from an ancestor `ps` command line; None for interactive shells."""
+    words = (command or "").split()
+    if not words:
+        return None
+    raw0 = words[0]
+    if raw0.startswith("-"):  # login shell (`-zsh`, `-bash`)
+        return None
+    prog = os.path.basename(raw0)
+    if prog.endswith(".sh") or prog.endswith(".py"):
+        return prog
+    if prog in ("make", "gmake"):
+        target = None
+        i = 1
+        while i < len(words):
+            w = words[i]
+            if w in ("-C", "-f", "-I", "-o", "-W"):
+                i += 2
+                continue
+            if w.startswith("-") or "=" in w:
+                i += 1
+                continue
+            target = w
+            break
+        return ("make %s" % target) if target else "make"
+    if prog in _SHELL_PROGS:
+        i = 1
+        while i < len(words):
+            w = words[i]
+            if w in _SHELL_VALUED:
+                i += 2
+                continue
+            if w in ("-c", "-lc", "-ic"):
+                if i + 1 < len(words):
+                    sub = _script_name_from_cmd(" ".join(words[i + 1:]))
+                    if sub:
+                        return sub
+                return None
+            if w.startswith("-") or w.startswith("+"):
+                i += 1
+                continue
+            return os.path.basename(w)
+        return None
+    if prog.startswith("python"):
+        i = 1
+        while i < len(words):
+            w = words[i]
+            if w in ("-X", "-W", "-Q"):
+                i += 2
+                continue
+            if w == "-m" and i + 1 < len(words):
+                mod = words[i + 1]
+                if mod == "claude_session":
+                    return None
+                return mod
+            if w == "-c":
+                return None
+            if w.startswith("-"):
+                i += 1
+                continue
+            return os.path.basename(w)
+        return None
+    return None
+
+
+def _correlate_unbound_claudes(unbound_rows, procs, out, by_sid, claimed_pids, nts, questions,
+                               now, allow_lsof, allowed_sandboxes, state_roots, project_cache):
+    """Attribute unbound `claude` processes via 6-hop `ps` ancestry and batched `lsof` cwd."""
+    if not unbound_rows:
+        return [], 0
+    by_pid = {p["pid"]: p for p in procs}
+    pid_to_sid = {}
+    for s in out:
+        proc = s.get("process")
+        if proc and proc.get("pid"):
+            pid_to_sid[proc["pid"]] = s["sid"]
+            launcher_pid = (proc.get("launcher") or {}).get("pid")
+            if launcher_pid:
+                pid_to_sid[launcher_pid] = s["sid"]
+        meter = s.get("meter") or {}
+        for k in ("agy_pid", "client_pid"):
+            if meter.get(k):
+                pid_to_sid[meter[k]] = s["sid"]
+
+    candidates = []
+    anonymous = 0
+    for row in unbound_rows:
+        pid = row["pid"]
+        # Check if claimed by an already-tracked `<harness_root>/runs` or `<agents_root>/api/runs` PID
+        cur = pid
+        claimed = False
+        for _ in range(4):
+            if cur in claimed_pids:
+                claimed = True
+                break
+            pnode = by_pid.get(cur)
+            if not pnode or pnode["ppid"] == cur or pnode["ppid"] <= 0:
+                break
+            cur = pnode["ppid"]
+        if claimed:
+            continue
+
+        parent_cid = None
+        script_name = None
+        cur = row["ppid"]
+        for _ in range(6):
+            if cur <= 1 or cur not in by_pid:
+                break
+            if parent_cid is None and cur in pid_to_sid:
+                parent_cid = pid_to_sid[cur]
+            pnode = by_pid[cur]
+            if script_name is None:
+                script_name = _script_name_from_cmd(pnode["command"])
+            if parent_cid is not None and script_name is not None:
+                break
+            if pnode["ppid"] == cur:
+                break
+            cur = pnode["ppid"]
+        candidates.append((row, parent_cid, script_name))
+
+    need_lsof = [r["pid"] for r, _pcid, _scr in candidates] if (allow_lsof and candidates) else []
+    lsof_map = lsof_cwds(need_lsof) if need_lsof else {}
+
+    extra = []
+    for row, parent_cid, script_name in candidates:
+        pid = row["pid"]
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            [lsof_map.get(pid), row.get("add_dir")], allowed_sandboxes, state_roots, project_cache,
+        )
+        if parent_cid is None and script_name is None and cwd is None:
+            anonymous += 1
+            continue
+        if not cwd and parent_cid and parent_cid in by_sid:
+            pobj = by_sid[parent_cid]
+            cwd = pobj.get("cwd")
+            repo = pobj.get("repo")
+            repo_name = pobj.get("repo_name")
+            project = pobj.get("project") or project
+            project_tree = pobj.get("project_tree") or project_tree
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+        host = "api" if row.get("bare") else "claude"
+        started = (now - row["elapsed"]) if row.get("elapsed") is not None else None
+        wname = script_name or ("claude --bare" if row.get("bare") else ("claude -p" if row.get("prompt") else "claude"))
+        sid = "pid-%d" % pid
+        obj = _synthetic_session(
+            sid, host=host, parent_cid=parent_cid,
+            is_helper=bool(parent_cid), is_script=bool(script_name and not parent_cid),
+            worker_name=wname, worker_role="helper" if parent_cid else "script",
+            script=script_name, model=row.get("model"), process=row,
+            started=started, last_tool_at=now,
+            what=wname, state="running",
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            night=night, open_questions=questions.get(repo, []) if repo else [],
+        )
+        if parent_cid and parent_cid in by_sid:
+            by_sid[parent_cid]["has_helper_children"] = True
+        extra.append(obj)
+        by_sid[sid] = obj
+    return extra, anonymous
+
+
+def _gate_command_kind(command, label=""):
+    """Classify a queued gate entry's command passively (no child commands)."""
+    if not isinstance(command, list):
+        return label or "gate job"
+    words = [str(c) for c in command]
+    for i in range(len(words) - 2):
+        if tuple(words[i:i + 3]) == ("gate", "land", "--in-job"):
+            return "gate land"
+        if tuple(words[i:i + 3]) == ("gate", "train", "--in-job"):
+            return "gate land"
+    for i in range(len(words) - 3):
+        if tuple(words[i:i + 4]) == ("gate", "run", "--check", "--in-job"):
+            return "make check"
+    for i in range(len(words) - 2):
+        if tuple(words[i:i + 3]) == ("gate", "publish", "--in-job"):
+            return "make check"
+    for i, w in enumerate(words):
+        if os.path.basename(w) in ("make", "gmake"):
+            target = next((x for x in words[i + 1:] if not x.startswith("-") and "=" not in x), "")
+            return ("make %s" % target) if target else "make"
+    for w in words:
+        if "make check" in w:
+            return "make check"
+    return label or " ".join(words)[:40]
+
+
+def _read_gate_jobs(session_root, live_pids, now, horizon):
+    """Passively read `<session_root>/gate/` (`runner.json`, `queue/*.json`, `*/check.json`)."""
+    if not session_root:
+        return []
+    gdir = os.path.join(session_root, "gate")
+    if not os.path.isdir(gdir):
+        return []
+    runner = read_json(os.path.join(gdir, "runner.json"))
+    running_ids = set()
+    if isinstance(runner, dict) and _pid_is_live(runner.get("pid"), live_pids):
+        raw_run = runner.get("running")
+        if isinstance(raw_run, str) and GATE_ID_RE.match(raw_run):
+            running_ids.add(raw_run)
+        elif isinstance(raw_run, list):
+            for item in raw_run:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and GATE_ID_RE.match(item["id"]):
+                    running_ids.add(item["id"])
+
+    jobs = {}
+    qdir = os.path.join(gdir, "queue")
+    try:
+        qnames = sorted(n for n in os.listdir(qdir) if n.endswith(".json") and GATE_ID_RE.match(n[:-5]))
+    except OSError:
+        qnames = []
+    for name in qnames:
+        gid = name[:-5]
+        entry = read_json(os.path.join(qdir, name))
+        if not isinstance(entry, dict):
+            continue
+        repo_raw = entry.get("top") or entry.get("repo")
+        jobs[gid] = {
+            "id": gid,
+            "state": "running" if gid in running_ids else "queued",
+            "kind": _gate_command_kind(entry.get("command"), entry.get("label") or ""),
+            "repo": repo_raw,
+            "caller": entry.get("caller"),
+            "chain": entry.get("chain"),
+        }
+
+    try:
+        gnames = sorted(n for n in os.listdir(gdir) if GATE_ID_RE.match(n))
+    except OSError:
+        gnames = []
+    for gid in gnames:
+        cpath = os.path.join(gdir, gid, "check.json")
+        if not os.path.isfile(cpath):
+            continue
+        rec = read_json(cpath)
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("exit") is not None or rec.get("ended") is not None:
+            continue
+        if os.path.isfile(os.path.join(gdir, gid, "result.json")) and gid not in running_ids:
+            continue
+        started = epoch(rec.get("started"))
+        if gid not in running_ids and started is not None and now - started > horizon:
+            continue
+        if gid in jobs:
+            jobs[gid]["state"] = "running"
+            jobs[gid]["kind"] = "make check"
+            if not jobs[gid].get("repo") and rec.get("worktree"):
+                jobs[gid]["repo"] = rec["worktree"]
+        else:
+            jobs[gid] = {
+                "id": gid,
+                "state": "running",
+                "kind": "make check",
+                "repo": rec.get("worktree"),
+                "caller": None,
+                "chain": None,
+            }
+    return [jobs[k] for k in sorted(jobs)]
+
+
+def _norm_repo_key(path):
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    base = _strip_worktree_suffix(os.path.abspath(path))
+    try:
+        return os.path.realpath(base)
+    except OSError:
+        return base
+
+
+def _attach_gate_jobs(sessions, gate_jobs):
+    """Attach matching `gate_jobs` to sessions and return top-level active summary list."""
+    if not gate_jobs:
+        return []
+    prepared = []
+    for job in gate_jobs:
+        pub = {"id": job["id"], "state": job["state"], "kind": job["kind"], "repo": job.get("repo")}
+        prepared.append((pub, _norm_repo_key(job.get("repo")), job.get("caller"), job.get("chain")))
+    for s in sessions:
+        s_repo = _norm_repo_key(s.get("repo") or s.get("cwd"))
+        s_sid = s.get("sid")
+        s_chain = s.get("chain")
+        matched = []
+        for pub, j_repo, j_caller, j_chain in prepared:
+            if (j_caller and j_caller == s_sid) or (j_chain and s_chain and j_chain == s_chain) or (
+                    j_repo and s_repo and j_repo == s_repo):
+                matched.append(dict(pub))
+        s["gate_jobs"] = matched
+    return [pub for pub, _jr, _jc, _jch in prepared]
+
+
 def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None,
-           harness_root=None, agy_data_dir=None, allow_lsof=False):
+           harness_root=None, agy_data_dir=None, agents_root=None, allow_lsof=False):
     """Every session the sources know of, joined: one dict per sid, sorted by sid.
 
     The universe is the union of the claude processes with a sid, the session
     state directories, the agy processes with a cid, the harness session
-    directories, and Antigravity brain conversations; `verdict.decide` says which
-    are gone. `agents` is `agents_status()`'s object, or None when the tool is
-    absent. No git read happens here. Returns `(sessions, meta)`.
+    directories, Antigravity brain conversations, API-lane runs, and
+    attributed script runs; `verdict.decide` says which are gone. `agents` is
+    `agents_status()`'s object, or None when the tool is absent. No git read
+    happens here. Returns `(sessions, meta)`.
     """
     procs = processes(ps_text)
     claudes = {}
     agys = {}
+    unbound_claude_rows = []
     unbound_agy_rows = []
     for row in procs:
-        if row["claude"] and row["sid"] and row["sid"] not in claudes:
-            claudes[row["sid"]] = row
+        if row["claude"]:
+            if row["sid"] and row["sid"] not in claudes:
+                claudes[row["sid"]] = row
+            elif not row["sid"]:
+                unbound_claude_rows.append(row)
         elif row["agy"]:
             if row["sid"] and row["sid"] not in agys:
                 agys[row["sid"]] = row
             elif not row["sid"]:
                 unbound_agy_rows.append(row)
-    anonymous = sum(1 for row in procs if row["claude"] and not row["sid"])
     anonymous_agys = len(unbound_agy_rows)
     live_pids = {row["pid"] for row in procs}
     led = ledger(session_root)
@@ -2630,7 +3664,9 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
     bnd = band(session_root)
     rows = (agents or {}).get("agents") or []
     root_exists = os.path.isdir(session_root)
-    state_roots = tuple(r for r in (session_root, relay_root, harness_root, agy_data_dir, roots.observer_root()) if r)
+    state_roots = tuple(
+        r for r in (session_root, relay_root, harness_root, agy_data_dir, agents_root, roots.observer_root()) if r
+    )
     allowed_sandboxes = _test_sandbox_roots(state_roots)
     project_cache = {}
     questions = {}
@@ -2692,7 +3728,7 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             "night_pid_alive": (night["pid"] in live_pids) if night and isinstance(night.get("pid"), int) else None,
             "band": session_band(bnd, sid), "open_questions": questions.get(repo, []) if repo else [],
             "seat": next((r for r in rows if r.get("id") == sid and not r.get("parent")), None),
-            "helpers": [r for r in rows if r.get("parent") == sid], "dirty": None,
+            "helpers": [r for r in rows if r.get("parent") == sid], "dirty": None, "gate_jobs": [],
         })
         out.append(session)
     if harness_root is not None or agy_data_dir is not None or agys or unbound_agy_rows:
@@ -2700,7 +3736,39 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
             harness_root, agy_data_dir, agys, unbound_agy_rows, procs, seen_sids, live_pids,
             nts, questions, now, horizon, allow_lsof, allowed_sandboxes, state_roots, project_cache,
         )
+        for item in agy_out:
+            item.setdefault("gate_jobs", [])
         out.extend(agy_out)
-        out.sort(key=lambda s: s["sid"])
+
+    by_sid = {s["sid"]: s for s in out}
+    api_out, api_by_id, claimed_pids = _gather_api_lane(
+        agents_root, by_sid, live_pids, nts, questions, now, horizon,
+        allowed_sandboxes, state_roots, project_cache,
+    )
+    out.extend(api_out)
+    by_sid.update(api_by_id)
+
+    helper_out = _attach_agents_helpers(
+        agents, by_sid, api_by_id, nts, questions, now,
+        allowed_sandboxes, state_roots, project_cache,
+    )
+    out.extend(helper_out)
+
+    harness_out = _gather_harness_runs(
+        harness_root, by_sid, claimed_pids, live_pids, nts, questions,
+        now, horizon, allowed_sandboxes, state_roots, project_cache,
+    )
+    out.extend(harness_out)
+
+    unbound_out, anonymous = _correlate_unbound_claudes(
+        unbound_claude_rows, procs, out, by_sid, claimed_pids, nts, questions,
+        now, allow_lsof, allowed_sandboxes, state_roots, project_cache,
+    )
+    out.extend(unbound_out)
+
+    gate_jobs = _read_gate_jobs(session_root, live_pids, now, horizon)
+    gate_summary = _attach_gate_jobs(out, gate_jobs)
+
+    out.sort(key=lambda s: s["sid"])
     return out, {"anonymous": anonymous, "anonymous_agys": anonymous_agys, "ledger_errors": led["errors"],
-                 "agents": agents is not None, "root_exists": root_exists}
+                 "agents": agents is not None, "root_exists": root_exists, "gate_jobs": gate_summary}
