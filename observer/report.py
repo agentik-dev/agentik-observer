@@ -178,6 +178,33 @@ def headline(sessions, verdict_by_sid, now):
     return text
 
 
+def compact_glyph_summary(sessions, verdict_by_sid, moves=(), unicode_ok=True):
+    """Compact glyph count summary: e.g. `◉12 ⏸8 ⧖1 ⚖2` (`✗N` shown only when stuck > 0)."""
+    total = len(sessions)
+    stuck = sum(1 for s in sessions if verdict_by_sid[s["sid"]].name == "stuck")
+    wait_you = sum(1 for s in sessions if verdict_by_sid[s["sid"]].name == "waiting on you")
+    wait_helper = sum(1 for s in sessions if verdict_by_sid[s["sid"]].name == "waiting on a helper")
+    questions = open_questions(sessions)
+    if questions == 0 and moves:
+        questions = sum(1 for m in moves if m.get("rank") == verdicts.RANK["question"]
+                        and not str(m.get("repo") or "").startswith("disk"))
+    g_total = "\u25c9" if unicode_ok else "o"
+    g_stuck = "\u2717" if unicode_ok else "x"
+    g_you = "\u23f8" if unicode_ok else "||"
+    g_helper = "\u29d6" if unicode_ok else "~"
+    g_q = "\u2696" if unicode_ok else "?"
+    parts = ["%s%d" % (g_total, total)]
+    if stuck > 0:
+        parts.append("%s%d" % (g_stuck, stuck))
+    if wait_you > 0:
+        parts.append("%s%d" % (g_you, wait_you))
+    if wait_helper > 0:
+        parts.append("%s%d" % (g_helper, wait_helper))
+    if questions > 0:
+        parts.append("%s%d" % (g_q, questions))
+    return " ".join(parts)
+
+
 BAND_RANKS = ("stuck", "limited", "waiting on you")
 NOTHING_WAITS = "nothing waits on you"
 
@@ -620,7 +647,7 @@ def session_json(s, v, now, children=None, verdict_by_sid=None, child_counts_val
         "open_questions": s.get("open_questions") or [],
         "commits": [{"sha": c[0], "subject": c[1]} for c in s.get("commits") or []],
     }
-    for extra_key in ("cost_usd", "reason", "script", "what"):
+    for extra_key in ("cost_usd", "reason", "script", "what", "cpu_tag", "cpu_pct"):
         if s.get(extra_key) is not None:
             out[extra_key] = s[extra_key]
     if s.get("is_helper"):
@@ -864,6 +891,8 @@ def inspect_lines(matches, verdict_by_sid, kids_map, moves_by_sid, now):
         out.append("Project / Repo: %s / %s (%s)" % (proj, repo_part, path_part))
         out.append("Model: %s" % (s.get("model") or "-"))
         out.append("Attachment: %s" % attachment_text(s))
+        if s.get("cpu_tag"):
+            out.append("CPU: [%s]" % s["cpu_tag"])
         if lin and lin.get("label"):
             hbase = " (%s)" % lin["handover_name"] if lin.get("handover_name") else ""
             out.append("Lineage: %s%s" % (lin["label"], hbase))
@@ -893,9 +922,10 @@ def inspect_lines(matches, verdict_by_sid, kids_map, moves_by_sid, now):
             for c in kids:
                 cv = verdict_by_sid[c["sid"]]
                 czone = _context_text(c)
-                out.append("  - %s  %s  %s  %s  %s" % (
+                ctag = ("  [%s]" % c["cpu_tag"]) if c.get("cpu_tag") else ""
+                out.append("  - %s  %s  %s  %s  %s%s" % (
                     _child_label(c), model_short(c.get("model")), czone, _verdict_inspect_text(cv),
-                    attachment_text(c)))
+                    attachment_text(c), ctag))
             for h in helpers:
                 at = sources.parse_iso(h.get("last_tool_at"))
                 out.append("  - helper %s %s: %s; %s turns; %s (%s)" % (

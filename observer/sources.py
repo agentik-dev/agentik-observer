@@ -28,6 +28,7 @@ LSOF = "lsof"
 HARNESS = "agentik-harness"
 PS_ARGV = ["ps", "-axo", "pid,ppid,etime,command"]
 PS_TTY_ARGV = ["ps", "-axo", "pid,tty"]
+PS_CPU_ARGV = ["ps", "-axo", "pid,ppid,%cpu,comm"]
 HARNESS_REFRESH_ARGV = ["agentik-harness", "band", "--refresh", "--json"]
 AGY_USAGE_ARGV = ["agy", "usage", "--json"]
 LSOF_TIMEOUT = 0.5
@@ -1108,6 +1109,32 @@ def ps_ttys():
     """Live `{pid: tty}` map from `ps -axo pid,tty` through the guard."""
     result = guard.run(PS_TTY_ARGV)
     return parse_ps_ttys(result.out) if result.code == 0 else {}
+
+
+def parse_ps_cpu(cpu_text):
+    """Parse `ps -axo pid,ppid,%cpu,comm` output into `[{pid, ppid, cpu, comm}, ...]`."""
+    rows = []
+    for line in (cpu_text or "").splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        try:
+            cpu_val = float(parts[2].replace(",", "."))
+        except ValueError:
+            continue
+        rows.append({
+            "pid": int(parts[0]),
+            "ppid": int(parts[1]),
+            "cpu": cpu_val,
+            "comm": parts[3].strip(),
+        })
+    return rows
+
+
+def ps_cpu():
+    """Live process CPU rows from `ps -axo pid,ppid,%cpu,comm` through the guard."""
+    result = guard.run(PS_CPU_ARGV)
+    return parse_ps_cpu(result.out) if result.code == 0 else []
 
 
 def lsof_cwds(pids, timeout=LSOF_TIMEOUT):
@@ -3774,7 +3801,7 @@ def _attach_gate_jobs(sessions, gate_jobs):
 
 def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None,
            harness_root=None, agy_data_dir=None, agents_root=None, allow_lsof=False,
-           ps_ttys_map=None):
+           ps_ttys_map=None, ps_cpu_rows=None):
     """Every session the sources know of, joined: one dict per sid, sorted by sid.
 
     The universe is the union of the claude processes with a sid, the session
@@ -3918,6 +3945,11 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
 
     gate_jobs = _read_gate_jobs(session_root, live_pids, now, horizon)
     gate_summary = _attach_gate_jobs(out, gate_jobs)
+
+    cpu_rows = ps_cpu_rows if ps_cpu_rows is not None else (ps_cpu() if allow_lsof else None)
+    if cpu_rows:
+        from observer import resources
+        resources.attach_session_cpu(out, cpu_rows)
 
     out.sort(key=lambda s: s["sid"])
     return out, {"anonymous": anonymous, "anonymous_agys": anonymous_agys, "ledger_errors": led["errors"],

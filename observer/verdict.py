@@ -1300,10 +1300,11 @@ def _agy_moves(session, verdict, name):
     tab_note = _agy_tab_action(proc) if proc is not None else None
     text, paste = None, None
     succ = handed_over(session)
-    ltag = _lineage_tag(session)
     if v == "waiting on you" and succ and why.startswith(HANDED):
         # The predecessor is spent: point the owner at the unattached successor, never back at it.
-        text = "%s %s; attach terminal to successor" % (name, why)
+        pct = (session.get("meter") or {}).get("pct_context")
+        pct_part = " (%.0f%%)" % pct if pct is not None else ""
+        text = "%s  reached context limit%s - open successor session" % (name, pct_part)
         paste = agy_resume_line(dict(session, sid=succ["cid"]))
     elif v == "waiting on you" and why == UNSPAWNED:
         text = "%s: %s; launch it from the written file" % (name, why)
@@ -1314,18 +1315,18 @@ def _agy_moves(session, verdict, name):
             pct = (session.get("meter") or {}).get("pct_context")
             if (session.get("meter") or {}).get("handover_state") == "requested":
                 action = "%s and run agentik harness respawn" % (tab_note or "resume")
-                text = "%s%s stalled at RESPAWN (%s%%): handover requested, no successor; %s" % (name, ltag, pct, action)
+                text = "%s stalled at RESPAWN (%s%%): handover requested, no successor; %s" % (name, pct, action)
             else:
                 action = "%s and hand over via charter" % (tab_note or "resume")
-                text = "%s%s stalled at RESPAWN (%s%%); %s" % (name, ltag, pct, action)
+                text = "%s stalled at RESPAWN (%s%%); %s" % (name, pct, action)
             paste = detached_resume
         elif letter == "c":
             action = "%s and update its charter" % (tab_note or "resume")
-            text = "%s%s is past its checkpoint and quiet; %s" % (name, ltag, action)
+            text = "%s is past its checkpoint and quiet; %s" % (name, action)
             paste = detached_resume
         elif letter == "b":
             detail = why[4:] if why.startswith("(b) ") else why
-            text = "%s%s: %s; %s" % (name, ltag, detail, tab_note or "inspect or resume in its terminal")
+            text = "%s: %s; %s" % (name, detail, tab_note or "inspect or resume in its terminal")
             paste = detached_resume
         elif letter == "e":
             night = session.get("night") or {}
@@ -1334,24 +1335,31 @@ def _agy_moves(session, verdict, name):
                                              "; ".join(res) or "the relay's status names its door")
             paste = res[0] if res else detached_resume
         else:
-            text = "%s%s: %s" % (name, ltag, why)
+            text = "%s: %s" % (name, why)
             if tab_note:
                 text += "; %s" % tab_note
             paste = detached_resume
     elif v == "limited":
         band = session.get("band") or {}
         reset = " (resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else ""
-        text = "%s%s hit %s; it waits on the reset%s or a model switch" % (name, ltag, why, reset)
+        text = "%s hit %s; it waits on the reset%s or a model switch" % (name, why, reset)
     elif v == "waiting on you":
         if why.startswith(SELECTOR):
-            text = "%s%s: %s; %s" % (name, ltag, why, tab_note or "answer it in its terminal")
+            text = "%s: %s; %s" % (name, why, tab_note or "answer it in its terminal")
         elif why.startswith("tool approval"):
             action = "%s to approve or deny" % tab_note if tab_note else "approve or deny in its terminal"
-            text = "%s%s: %s; %s" % (name, ltag, why, action)
+            text = "%s: %s; %s" % (name, why, action)
         elif why.startswith("headless coordinator finished"):
-            text = "%s%s: %s; %s" % (name, ltag, why, tab_note or "attach terminal")
+            at_hhmm = why[len("headless coordinator finished at "):] if why.startswith(
+                "headless coordinator finished at ") else ""
+            if proc is None:
+                text = ("%s  background run finished at %s - open session to review" % (name, at_hhmm)
+                        if at_hhmm else "%s  background run finished - open session to review" % name)
+            else:
+                text = ("%s  background run finished at %s - %s" % (name, at_hhmm, tab_note)
+                        if at_hhmm else "%s  background run finished - %s" % (name, tab_note))
         else:
-            text = "%s%s: %s; %s" % (name, ltag, why, tab_note or "resume in its terminal")
+            text = "%s: %s; %s" % (name, why, tab_note or "resume in its terminal")
         paste = detached_resume
     if text is None:
         return []
@@ -1448,7 +1456,7 @@ def moves(session, verdict, name=None, now=None):
     return [_move(RANK[v], session["sid"], session.get("repo_name"), text, paste)]
 
 
-def question_moves(sessions):
+def question_moves(sessions, copy_safe=False):
     """One move per repo with open questions, among the sessions given."""
     out, seen = [], set()
     for s in sessions:
@@ -1457,10 +1465,24 @@ def question_moves(sessions):
             continue
         seen.add(repo)
         qs = s["open_questions"]
-        more = " and %d more" % (len(qs) - 1) if len(qs) > 1 else ""
-        out.append(_move(RANK["question"], None, s.get("repo_name"),
-                         "%s has open question %s%s; %s in %s" % (s.get("repo_name"), qs[0], more, ASK,
-                                                                   s.get("repo_name")), ASK))
+        rname = s.get("repo_name") or os.path.basename(repo)
+        if copy_safe:
+            m = re.match(r"^(\d+)\.\s*(.*)$", str(qs[0]).strip())
+            more = " (+%d more)" % (len(qs) - 1) if len(qs) > 1 else ""
+            rpath = repo_path(s)
+            if m:
+                num, title = m.group(1), m.group(2)
+                text = "%s  open decision #%s: %s%s" % (rname, num, title, more)
+                cmd = "agentik decisions ask %s" % num
+            else:
+                text = "%s  open decision: %s%s" % (rname, str(qs[0]).strip(), more)
+                cmd = "agentik decisions ask"
+            paste = ("cd %s && %s" % (shlex.quote(rpath), cmd)) if rpath else cmd
+            out.append(_move(RANK["question"], None, rname, text, paste))
+        else:
+            more = " and %d more" % (len(qs) - 1) if len(qs) > 1 else ""
+            out.append(_move(RANK["question"], None, rname,
+                             "%s has open question %s%s; %s in %s" % (rname, qs[0], more, ASK, rname), ASK))
     return out
 
 
