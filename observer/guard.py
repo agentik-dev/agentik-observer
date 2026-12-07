@@ -34,6 +34,7 @@ from observer import roots
 PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy")
 TIMEOUT = 20
 TAIL_CAP = 65536
+HEAD_CAP = 32768
 
 GIT_VERBS = ("log", "status", "worktree", "rev-parse")
 # before the verb; `-C` takes the next argument
@@ -275,6 +276,22 @@ def append(path, text):
     finally:
         os.close(fd)
     return target
+
+
+def read_head_line(path, cap=HEAD_CAP):
+    """The first line of a file from offset 0, bounded to `cap` bytes."""
+    buf = bytearray()
+    with _open(path, "rb") as fh:
+        while len(buf) < cap:
+            chunk = fh.read(min(4096, cap - len(buf)))
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                buf.extend(chunk[:nl])
+                break
+            buf.extend(chunk)
+    return buf.decode("utf-8", errors="replace").rstrip("\r")
 
 
 def read_tail(path, cap=TAIL_CAP):

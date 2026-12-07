@@ -1920,6 +1920,9 @@ _SENDER_CID_RE = re.compile(r"\bsender=([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-
 _CALLER_CID_RE = re.compile(
     r'invoked by a caller agent \(name: "[^"]*", id: "([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"\)'
 )
+_ROOT_CID_RE = re.compile(
+    r'rootConversationId(?:\\?["\s:=])+([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})'
+)
 _SUBAGENT_JSON_RE = re.compile(r"\{[^{}]*\"conversationId\"\s*:\s*\"[0-9a-fA-F-]{36}\"[^{}]*\}", re.DOTALL)
 _FILE_URI_RE = re.compile(r"file://(/[^\"\s<>]+)")
 _GIT_C_RE = re.compile(r"\bgit\s+-C\s+([^\s\"';&|]+)")
@@ -1978,11 +1981,22 @@ def _extract_generic_json_objects(content):
     return objs
 
 
+def _cid_from_transcript_path(path):
+    """Extract `<cid>` from `.../brain/<cid>/.system_generated/logs/transcript.jsonl`, or None."""
+    parts = os.path.normpath(path).split(os.sep)
+    if len(parts) >= 5 and parts[-5] == "brain" and parts[-3:] == [".system_generated", "logs", "transcript.jsonl"]:
+        cand = parts[-4]
+        if SID.match(cand):
+            return cand
+    return None
+
+
 def agy_transcript(path, cap=guard.TAIL_CAP):
     """Structured turn state from an Antigravity `transcript.jsonl`'s last `cap` bytes.
 
-    Read strictly through `guard.read_tail`. Returns None when the file is absent,
-    unreadable, or holds no JSON objects.
+    Read strictly through `guard.read_tail` (and `guard.read_head_line` for `step_index == 0`
+    when the tail begins past step 0). Returns None when the file is absent, unreadable, or
+    holds no JSON objects.
     """
     if not path:
         return None
@@ -1990,9 +2004,11 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         lines = guard.read_tail(path, cap)
     except OSError:
         return None
-    rows = [r for r in (_row(line) for line in lines) if r is not None]
-    if not rows:
+    parsed_rows = [(line, r) for line in lines for r in (_row(line),) if r is not None]
+    if not parsed_rows:
         return None
+    rows = [r for _line, r in parsed_rows]
+    own_cid = _cid_from_transcript_path(path)
 
     last_at = None
     model = None
@@ -2016,6 +2032,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     is_swarm_coordinator = False
     is_swarm_worker = False
     caller_cid = None
+    fallback_root_cid = None
     pending_subagent_roles = []
     spawned_by_cid = {}
     killed_names = set()
@@ -2023,6 +2040,28 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     kill_all_subagents = False
     tool_hints = []
     prose_hints = []
+
+    if rows[0].get("step_index") != 0:
+        try:
+            head_line = guard.read_head_line(path)
+        except OSError:
+            head_line = ""
+        head_row = _row(head_line) if head_line else None
+        if head_row is not None and head_row.get("step_index") == 0:
+            head_type = head_row.get("type") or ""
+            head_content = str(head_row.get("content") or "")
+            if head_type == "SYSTEM_MESSAGE":
+                if "[swarm]" in head_content or "[board]" in head_content:
+                    is_swarm_worker = True
+                m_call = _CALLER_CID_RE.search(head_content) or _SENDER_CID_RE.search(head_content)
+                if m_call and SID.match(m_call.group(1)) and m_call.group(1) != own_cid:
+                    caller_cid = m_call.group(1)
+            elif head_type == "USER_INPUT" or head_row.get("source") == "USER_EXPLICIT":
+                seen_user_explicit = True
+                if _GOAL_CMD_RE.search(head_content):
+                    is_goal = True
+                if _SWARM_CMD_RE.search(head_content):
+                    is_swarm_coordinator = True
 
     def _add_hint(bucket, cand):
         if isinstance(cand, str) and cand.startswith("/") and _printable(cand):
@@ -2037,7 +2076,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
             for m in _FILE_URI_RE.finditer(line):
                 _add_hint(prose_hints, m.group(1))
 
-    for i, row in enumerate(rows):
+    for i, (raw_line, row) in enumerate(parsed_rows):
         at = parse_iso(row.get("created_at") or row.get("timestamp"))
         if at is None:
             at = epoch(row.get("at"))
@@ -2046,6 +2085,12 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         rtype = row.get("type") or ""
         status = str(row.get("status") or "").upper()
         content_str = str(row.get("content") or "")
+        if fallback_root_cid is None and (
+                "ANTIGRAVITY_SOURCE_METADATA" in content_str
+                or "ANTIGRAVITY_SOURCE_METADATA" in raw_line):
+            m_root = _ROOT_CID_RE.search(content_str) or _ROOT_CID_RE.search(raw_line)
+            if m_root and SID.match(m_root.group(1)) and m_root.group(1) != own_cid:
+                fallback_root_cid = m_root.group(1)
 
         if rtype == "PLANNER_RESPONSE":
             if isinstance(row.get("model"), str) and row["model"]:
@@ -2141,7 +2186,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                     is_swarm_worker = True
             if (row.get("step_index") == 0 or not seen_user_explicit) and caller_cid is None:
                 m_call = _CALLER_CID_RE.search(content_str) or _SENDER_CID_RE.search(content_str)
-                if m_call and SID.match(m_call.group(1)):
+                if m_call and SID.match(m_call.group(1)) and m_call.group(1) != own_cid:
                     caller_cid = m_call.group(1)
             if _SERVER_RESTART_RE.search(content_str):
                 canceled = True
@@ -2226,6 +2271,9 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
         if row.get("tool_confirmation_pending") is True:
             tool_name = row.get("tool") if isinstance(row.get("tool"), str) else None
             direct_approval = {"tool": tool_name, "at": at or last_at}
+
+    if caller_cid is None and fallback_root_cid is not None:
+        caller_cid = fallback_root_cid
 
     for entry in spawned_by_cid.values():
         if entry["cid"] in killed_cids or entry["name"] in killed_names:

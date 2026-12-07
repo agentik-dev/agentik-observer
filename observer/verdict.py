@@ -372,6 +372,7 @@ def rule_worker_done(s, now, cfg):
                            [_ev(ev_path, "parent %s gone" % s["parent_cid"][:8])], [])
         ended_at = tx.get("turn_ended_at")
         if (ended_at is not None
+                and s.get("process") is None
                 and tx.get("open_ask_question") is None
                 and tx.get("pending_approval") is None
                 and not meter.get("tool_confirmation_pending")
