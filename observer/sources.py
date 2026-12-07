@@ -45,6 +45,11 @@ CLAUDE_VALUED = ("--session-id", "--resume", "-r", "--model", "--permission-mode
 AGY_VALUED = ("--resume", "-r", "--conversation-id", "--session-id", "--model", "-m",
               "--add-dir", "--cwd", "--workspace", "--project-id", "--environment-id",
               "--output-format", "--input-format", "--permission-mode", "--settings")
+AUGGIE_VALUED = ("--session-id", "--conversation-id", "--resume", "-r", "--model", "-m",
+                 "--workspace", "--workspace-root", "--cwd", "--add-dir",
+                 "--output-format", "--input-format", "--print-file")
+AUGGIE_NON_SESSION_FLAGS = frozenset({"--version", "-v", "--help", "-h"})
+AUGGIE_NON_SESSION_SUBCMDS = frozenset({"login", "logout", "mcp"})
 AGY_MARKS = ("OK", "CHECKPOINT", "RESPAWN")
 AGY_WAITING_STATUSES = ("WAITING", "WAITING_FOR_USER", "WAITING_APPROVAL", "PENDING_APPROVAL", "PENDING")
 AGY_APPROVAL_STATUSES = ("WAITING_FOR_USER", "WAITING_APPROVAL", "PENDING_APPROVAL")
@@ -273,7 +278,7 @@ def processes(ps_text):
             continue
         rows.append({"pid": int(parts[0]), "ppid": int(parts[1]),
                      "elapsed": etime_seconds(parts[2]), "command": parts[3],
-                     "claude": False, "agy": False})
+                     "claude": False, "agy": False, "auggie": False})
     by_pid = {row["pid"]: row for row in rows}
     for row in rows:
         words = row["command"].split()
@@ -308,6 +313,26 @@ def processes(ps_text):
             model = options.get("--model") or options.get("-m")
             proc_cwd = options.get("--cwd") or options.get("--workspace") or options.get("--add-dir")
             row.update({"agy": True, "sid": sid if isinstance(sid, str) and SID.match(sid) else None,
+                        "model": model if isinstance(model, str) else None,
+                        "cwd": proc_cwd if isinstance(proc_cwd, str) and proc_cwd else None,
+                        "resumed": "--resume" in options or "-r" in options,
+                        "prompt": prompt, "loop": None, "glob": None, "launcher": None})
+        elif prog == "auggie":
+            options, prompt = _cli_args(words[1:], AUGGIE_VALUED)
+            first_word = prompt.split()[0] if prompt else ""
+            if any(flag in options for flag in AUGGIE_NON_SESSION_FLAGS):
+                continue
+            if (first_word in AUGGIE_NON_SESSION_SUBCMDS
+                    and "-p" not in options and "--print" not in options
+                    and not any(k in options for k in ("--session-id", "--conversation-id", "--resume", "-r"))):
+                continue
+            sid = (options.get("--session-id") or options.get("--conversation-id")
+                   or options.get("--resume") or options.get("-r"))
+            model = options.get("--model") or options.get("-m")
+            proc_cwd = (options.get("--workspace") or options.get("--workspace-root")
+                        or options.get("--cwd") or options.get("--add-dir"))
+            row.update({"auggie": True,
+                        "sid": sid if isinstance(sid, str) and sid and "/" not in sid else None,
                         "model": model if isinstance(model, str) else None,
                         "cwd": proc_cwd if isinstance(proc_cwd, str) and proc_cwd else None,
                         "resumed": "--resume" in options or "-r" in options,
@@ -1652,9 +1677,93 @@ def _local_lane_quota(agents_root, agents_data, now):
     }
 
 
+def auggie_usage(harness_root):
+    """Read `<harness_root>/auggie-usage.json` written by `agentik-harness`; None when absent/invalid."""
+    if not harness_root:
+        return None
+    path = os.path.join(harness_root, "auggie-usage.json")
+    if not os.path.isfile(path):
+        return None
+    value = read_json(path)
+    if not isinstance(value, dict):
+        return None
+    mtime = _mtime(path) or 0.0
+    reset_at = parse_iso(value.get("reset_at")) or epoch(value.get("reset_at"))
+    used_ratio = _figure(value.get("used_ratio"))
+    if used_ratio is not None:
+        used_ratio = round(max(0.0, min(1.0, used_ratio)), 4)
+    credits_used = _figure(value.get("credits_used"))
+    credits_ceiling = _figure(value.get("credits_ceiling"))
+    credits_remaining = _figure(value.get("credits_remaining"))
+    if used_ratio is None and credits_used is not None and credits_ceiling and credits_ceiling > 0:
+        used_ratio = round(max(0.0, min(1.0, credits_used / credits_ceiling)), 4)
+    elif used_ratio is None and credits_ceiling and credits_ceiling > 0 and credits_remaining is not None:
+        used_ratio = round(max(0.0, min(1.0, (credits_ceiling - credits_remaining) / credits_ceiling)), 4)
+    parsed = bool(value.get("parsed")) or (used_ratio is not None)
+    return {
+        "path": path,
+        "mtime": mtime,
+        "available": bool(value.get("available", True)),
+        "parsed": parsed,
+        "credits_used": credits_used,
+        "credits_ceiling": credits_ceiling,
+        "credits_remaining": credits_remaining,
+        "used_ratio": used_ratio,
+        "reset_at": reset_at,
+    }
+
+
+def _auggie_quota(harness_root, now):
+    """Build normalized `auggie` quota row from `<harness_root>/auggie-usage.json`, or None when absent."""
+    aug = auggie_usage(harness_root)
+    if aug is None:
+        return None
+    ratio = aug.get("used_ratio")
+    if not aug.get("parsed") or ratio is None:
+        return {
+            "id": "auggie",
+            "label": "auggie",
+            "kind": "auggie",
+            "band": "?",
+            "parsed": False,
+            "used_ratio": None,
+            "used_pct": None,
+            "credits_used": aug.get("credits_used"),
+            "credits_ceiling": aug.get("credits_ceiling"),
+            "credits_remaining": aug.get("credits_remaining"),
+            "reset_at": None,
+            "reset_in": None,
+            "source": aug["path"],
+        }
+    if ratio >= 0.95:
+        band_name = "reserve"
+    elif ratio >= 0.85:
+        band_name = "conserve"
+    elif ratio >= 0.65:
+        band_name = "paced"
+    else:
+        band_name = "steady"
+    reset_at = aug.get("reset_at")
+    return {
+        "id": "auggie",
+        "label": "auggie",
+        "kind": "auggie",
+        "band": band_name,
+        "parsed": True,
+        "used_ratio": ratio,
+        "used_pct": round(ratio * 100.0, 1),
+        "credits_used": aug.get("credits_used"),
+        "credits_ceiling": aug.get("credits_ceiling"),
+        "credits_remaining": aug.get("credits_remaining"),
+        "reset_at": iso(reset_at) if reset_at is not None else None,
+        "reset_in": fmt_countdown((reset_at - now) if reset_at is not None else None),
+        "source": aug["path"],
+    }
+
+
 def quotas(harness_root, session_roots_list, now, observer_root=None, include_standalone=False,
            agents_root=None, agents_data=None):
-    """Normalized multi-bucket quota rows (`gemini`, `claude (agy)`, `claude (code)`, `api-lane`, `local-lane`); `[]` when unconfigured."""
+    """Normalized multi-bucket quota rows (`gemini`, `claude (agy)`, `claude (code)`, `auggie`, `api-lane`, `local-lane`); `[]` when unconfigured."""
     usage = agy_usage(harness_root, observer_root=observer_root)
     harness_present = bool(harness_root and os.path.isdir(harness_root))
     agents_present = bool(agents_root and os.path.isdir(agents_root))
@@ -1706,6 +1815,9 @@ def quotas(harness_root, session_roots_list, now, observer_root=None, include_st
     local_row = _local_lane_quota(agents_root, agents_data, now)
     if local_row is not None:
         out.append(local_row)
+    aug_row = _auggie_quota(harness_root, now)
+    if aug_row is not None:
+        out.append(aug_row)
     return out
 
 
@@ -1806,6 +1918,7 @@ def agy_session_dir(harness_root, cid):
                       or _cid(raw.get("parentConversationId"), cid))
         out["meter"] = {
             "handover_state": raw.get("handover_state") if isinstance(raw.get("handover_state"), str) else None,
+            "handover_kind": raw.get("handover_kind") if isinstance(raw.get("handover_kind"), str) else None,
             "successor_cid": _cid(raw.get("successor_cid"), cid),
             "predecessor_cid": _cid(raw.get("predecessor_cid"), cid),
             "parent_cid": parent_cid,
@@ -2667,21 +2780,33 @@ def _link_successors(out, bound_cids, now):
     for session in out:
         session["successor"] = None
         session["parked_for_predecessor"] = False
+        session["successor_visited"] = False
     for session in out:
         meter = session.get("meter") or {}
         cid = meter.get("successor_cid")
         if not cid:
             continue
         other = by_cid.get(cid)
+        other_meter = (other or {}).get("meter") or {}
+        other_tx = (other or {}).get("agy_transcript") or {}
         at = _newest_at(other)
         handed = meter.get("handed_over_at")
         attached = cid in bound_cids
-        mode = ((other or {}).get("meter") or {}).get("session_mode") or meter.get("handover_mode")
-        turns = ((other or {}).get("agy_transcript") or {}).get("user_turns") or 0
+        mode = other_meter.get("session_mode") or meter.get("handover_mode")
+        turns = other_tx.get("user_turns") or 0
         if mode == "unattended":
             used = at is not None and handed is not None and at > handed + SUCCESSOR_SETTLE
         else:
-            used = turns >= 2
+            other_pid = other_meter.get("agy_pid")
+            pid_visited = bool(other_pid) and other_pid != meter.get("agy_pid")
+            other_updated = other_meter.get("ts_at") or other_meter.get("updated_at")
+            other_turn_ended = other_tx.get("turn_ended_at")
+            anchor = other_turn_ended if other_turn_ended is not None else handed
+            stamp_visited = (other_updated is not None and anchor is not None
+                             and other_updated > anchor + SUCCESSOR_SETTLE)
+            used = turns >= 2 or pid_visited or stamp_visited
+        if other is not None and (used or attached):
+            other["successor_visited"] = True
         active = attached or used
         session["successor"] = {"cid": cid, "exists": other is not None, "attached": attached,
                                 "active": active, "at": at, "mode": mode or "interactive",
@@ -3570,6 +3695,185 @@ def _script_name_from_cmd(command):
     return None
 
 
+def auggie_meters(harness_root):
+    """Read `<harness_root>/statusline/auggie-*.json` meter snapshots."""
+    out = {}
+    if not harness_root:
+        return out
+    sdir = os.path.join(harness_root, "statusline")
+    try:
+        names = sorted(n for n in os.listdir(sdir)
+                       if n.startswith("auggie-") and n.endswith(".json") and not n.startswith("."))
+    except OSError:
+        return out
+    for name in names:
+        mpath = os.path.join(sdir, name)
+        errors = []
+        raw = read_json(mpath, errors)
+        fallback_sid = name[len("auggie-"):-len(".json")]
+        if not isinstance(raw, dict):
+            if errors:
+                out[fallback_sid] = {"sid": fallback_sid, "path": mpath, "errors": errors, "meter": None}
+            continue
+        sid = str(raw.get("session_id") or raw.get("conversation_id") or fallback_sid).strip() or fallback_sid
+        tokens = _figure(raw.get("estimated_tokens"))
+        if tokens is None:
+            tokens = _figure(raw.get("tokens"))
+        ceiling = _figure(raw.get("ceiling_tokens"))
+        ratio = _figure(raw.get("ratio"))
+        if ratio is None and tokens is not None and ceiling is not None and ceiling > 0:
+            ratio = round(tokens / float(ceiling), 4)
+        pct = _figure(raw.get("pct_context"))
+        if pct is None and ratio is not None:
+            pct = round(ratio * 100.0, 1)
+        mark = _agy_mark(raw.get("zone") or raw.get("mark"), ratio)
+        ts_at = (epoch(raw.get("updated_at_epoch"))
+                 or parse_iso(raw.get("updated_at"))
+                 or parse_iso(raw.get("ts"))
+                 or _mtime(mpath))
+        ws = None
+        for key in ("workspace", "cwd", "repo"):
+            val = raw.get(key)
+            if isinstance(val, str) and val:
+                ws = val
+                break
+        meter = {
+            "conversation_id": sid,
+            "workspace": raw.get("workspace") if isinstance(raw.get("workspace"), str) else None,
+            "cwd": ws,
+            "model": raw.get("model") if isinstance(raw.get("model"), str) else None,
+            "agent_state": raw.get("agent_state") if isinstance(raw.get("agent_state"), str) else None,
+            "tool_confirmation_pending": bool(raw.get("tool_confirmation_pending", False)),
+            "estimated_tokens": int(tokens) if tokens is not None else None,
+            "ceiling_tokens": int(ceiling) if ceiling is not None else None,
+            "ratio": ratio,
+            "pct_context": pct,
+            "mark": mark,
+            "zone": mark,
+            "band": raw.get("band") if isinstance(raw.get("band"), str) else None,
+            "ts_at": ts_at,
+        }
+        out[sid] = {"sid": sid, "path": mpath, "errors": errors, "meter": meter}
+    return out
+
+
+def _gather_auggie(harness_root, procs, by_sid, claimed_pids, nts, questions,
+                   now, horizon, allow_lsof, allowed_sandboxes, state_roots, project_cache):
+    """Build session dicts for `auggie` processes and `<harness_root>/statusline/auggie-*.json` meters."""
+    by_pid = {p["pid"]: p for p in procs}
+    auggie_procs = []
+    for row in procs:
+        if not row.get("auggie"):
+            continue
+        cur = row["pid"]
+        claimed = False
+        for _ in range(4):
+            if cur in claimed_pids:
+                claimed = True
+                break
+            pnode = by_pid.get(cur)
+            if not pnode or pnode["ppid"] == cur or pnode["ppid"] <= 0:
+                break
+            cur = pnode["ppid"]
+        if not claimed:
+            auggie_procs.append(row)
+
+    meters = auggie_meters(harness_root)
+    if not auggie_procs and not meters:
+        return [], 0
+
+    need_lsof = [r["pid"] for r in auggie_procs if not r.get("cwd")] if (allow_lsof and auggie_procs) else []
+    lsof_map = lsof_cwds(need_lsof) if need_lsof else {}
+
+    bound_procs = {}
+    unbound_procs = []
+    for row in auggie_procs:
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            [row.get("cwd"), lsof_map.get(row["pid"])], allowed_sandboxes, state_roots, project_cache,
+        )
+        loc = (cwd, repo, repo_name, project, project_tree)
+        rsid = row.get("sid")
+        if rsid and rsid not in bound_procs:
+            bound_procs[rsid] = (row, loc)
+        else:
+            unbound_procs.append((row, loc))
+
+    out = []
+    used_unbound = set()
+
+    for msid in sorted(meters):
+        mrec = meters[msid]
+        meter = mrec["meter"]
+        ws_cand = (meter or {}).get("cwd")
+        cwd, repo, repo_name, project, project_tree = _resolve_ws_location(
+            [ws_cand], allowed_sandboxes, state_roots, project_cache,
+        )
+        proc = None
+        if msid in bound_procs:
+            proc, ploc = bound_procs.pop(msid)
+            if not cwd:
+                cwd, repo, repo_name, project, project_tree = ploc
+        else:
+            for idx, (row, ploc) in enumerate(unbound_procs):
+                if idx in used_unbound:
+                    continue
+                pcwd, prepo, prepo_name, _pproj, _ppt = ploc
+                if ((repo and prepo and repo == prepo)
+                        or (cwd and pcwd and cwd == pcwd)
+                        or (prepo_name and prepo_name == msid)):
+                    proc = row
+                    used_unbound.add(idx)
+                    if not cwd:
+                        cwd, repo, repo_name, project, project_tree = ploc
+                    break
+
+        ts_at = (meter or {}).get("ts_at")
+        if proc is None and (ts_at is None or now - ts_at > horizon) and not mrec["errors"]:
+            continue
+
+        sid = ("auggie:%s" % msid) if msid in by_sid else msid
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+        started = ((now - proc["elapsed"]) if (proc and proc.get("elapsed") is not None) else ts_at)
+        model = (meter or {}).get("model") or (proc or {}).get("model")
+        obj = _synthetic_session(
+            sid, host="auggie", dir=os.path.dirname(mrec["path"]),
+            exists=True, readable=True, errors=list(mrec["errors"]),
+            meter=meter, process=proc, model=model, started=started,
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            night=night, open_questions=questions.get(repo, []) if repo else [],
+            source_path=mrec["path"],
+        )
+        out.append(obj)
+        by_sid[sid] = obj
+
+    remaining = list(bound_procs.values()) + [
+        item for idx, item in enumerate(unbound_procs) if idx not in used_unbound
+    ]
+    anonymous_auggies = 0
+    for row, loc in remaining:
+        cwd, repo, repo_name, project, project_tree = loc
+        if not row.get("sid") and not cwd:
+            anonymous_auggies += 1
+            continue
+        raw_sid = row.get("sid") or ("auggie-%d" % row["pid"])
+        sid = ("auggie:%s" % raw_sid) if raw_sid in by_sid else raw_sid
+        night = nts.get(os.path.realpath(repo)) if repo else None
+        if repo and repo not in questions:
+            questions[repo] = open_questions(repo)
+        started = (now - row["elapsed"]) if row.get("elapsed") is not None else None
+        obj = _synthetic_session(
+            sid, host="auggie", process=row, model=row.get("model"), started=started,
+            cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
+            night=night, open_questions=questions.get(repo, []) if repo else [],
+        )
+        out.append(obj)
+        by_sid[sid] = obj
+
+    return out, anonymous_auggies
+
+
 def _correlate_unbound_claudes(unbound_rows, procs, out, by_sid, claimed_pids, nts, questions,
                                now, allow_lsof, allowed_sandboxes, state_roots, project_cache):
     """Attribute unbound `claude` processes via 6-hop `ps` ancestry and batched `lsof` cwd."""
@@ -3937,6 +4241,12 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
     )
     out.extend(harness_out)
 
+    auggie_out, anonymous_auggies = _gather_auggie(
+        harness_root, procs, by_sid, claimed_pids, nts, questions,
+        now, horizon, allow_lsof, allowed_sandboxes, state_roots, project_cache,
+    )
+    out.extend(auggie_out)
+
     unbound_out, anonymous = _correlate_unbound_claudes(
         unbound_claude_rows, procs, out, by_sid, claimed_pids, nts, questions,
         now, allow_lsof, allowed_sandboxes, state_roots, project_cache,
@@ -3952,5 +4262,6 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
         resources.attach_session_cpu(out, cpu_rows)
 
     out.sort(key=lambda s: s["sid"])
-    return out, {"anonymous": anonymous, "anonymous_agys": anonymous_agys, "ledger_errors": led["errors"],
+    return out, {"anonymous": anonymous, "anonymous_agys": anonymous_agys,
+                 "anonymous_auggies": anonymous_auggies, "ledger_errors": led["errors"],
                  "agents": agents is not None, "root_exists": root_exists, "gate_jobs": gate_summary}

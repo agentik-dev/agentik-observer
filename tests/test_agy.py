@@ -173,7 +173,12 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
             {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
              "created_at": _iso_offset(-300), "content": "Done."},
         ])
-        _s, v = self.decide_agy(CID_IDLE)
+        # Within quiet window with live agy -r process -> idle; detached finished -> gone
+        _s_det, v_det = self.decide_agy(CID_IDLE)
+        self.assertEqual(v_det.name, "gone")
+        self.assertEqual(v_det.why, "finished at 11:55")
+
+        _s, v = self.decide_agy(CID_IDLE, [" 8001 1 50:00 agy -r %s" % CID_IDLE])
         self.assertEqual(v.name, "idle")
 
         # Past quiet window with live agy -r process -> waiting on you
@@ -753,18 +758,42 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
     def test_interactive_successor_stays_unattached_on_stamps_alone(self):
         self.pred()
         for mode in ("interactive", None):  # an unknown mode reads as interactive
-            self.succ(session_mode=mode, updated_at_epoch=NOW - 90)  # a late hook stamp, long past the handover
+            # Inside settle window: still unvisited
+            self.succ(session_mode=mode, updated_at_epoch=NOW - 2400 + sources.SUCCESSOR_SETTLE)
             s, v = self.look()
             self.assertFalse(s[CID_PRED]["successor"]["active"], mode)
+            self.assertFalse(s[CID_SUCC]["successor_visited"], mode)
             self.assertEqual(s[CID_PRED]["successor"]["mode"], "interactive")
             self.assertEqual(v[CID_PRED].name, "waiting on you")
             moves = verdict.moves(s[CID_PRED], v[CID_PRED], now=NOW)
             self.assertEqual(moves[0]["paste"], "cd %s && agy -r %s" % (self.beacon, CID_SUCC))
 
+    def test_interactive_successor_is_active_when_visited_by_pid_or_late_stamp(self):
+        # 1. Distinct agy_pid on 1-turn interactive successor -> visited & predecessor superseded
+        self.pred(agy_pid=7001)
+        self.succ(session_mode="interactive", agy_pid=7002, updated_at_epoch=NOW - 2190)
+        self.user_rows(CID_SUCC, 1)  # 1 turn ended at NOW - 2200
+        s, v = self.look()
+        self.assertTrue(s[CID_PRED]["successor"]["active"])
+        self.assertTrue(s[CID_SUCC]["successor_visited"])
+        self.assertEqual(v[CID_PRED].name, "gone")
+        self.assertEqual(v[CID_PRED].why, "superseded by %s" % CID_SUCC[:8])
+        self.assertEqual(v[CID_SUCC].name, "gone")
+        self.assertTrue(v[CID_SUCC].why.startswith("finished at "))
+
+        # 2. Meter updated past turn_ended_at + SUCCESSOR_SETTLE without 2nd prompt -> visited
+        self.pred(agy_pid=None)
+        self.succ(session_mode="interactive", agy_pid=None, updated_at_epoch=NOW - 90)
+        s2, v2 = self.look()
+        self.assertTrue(s2[CID_PRED]["successor"]["active"])
+        self.assertTrue(s2[CID_SUCC]["successor_visited"])
+        self.assertEqual(v2[CID_PRED].name, "gone")
+        self.assertEqual(v2[CID_SUCC].name, "gone")
+
     def test_interactive_successor_is_active_after_a_second_user_turn(self):
         self.pred()
-        self.succ(session_mode="interactive", updated_at_epoch=NOW - 90)
-        self.user_rows(CID_SUCC, 1)  # the orient-and-park prompt alone
+        self.succ(session_mode="interactive", updated_at_epoch=NOW - 2190)
+        self.user_rows(CID_SUCC, 1)  # the orient-and-park prompt alone (turn ended at NOW - 2200)
         s, v = self.look()
         self.assertEqual(s[CID_PRED]["successor"]["turns"], 1)
         self.assertFalse(s[CID_PRED]["successor"]["active"])
@@ -774,6 +803,7 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         s, v = self.look()
         self.assertEqual(s[CID_PRED]["successor"]["turns"], 2)
         self.assertTrue(s[CID_PRED]["successor"]["active"])
+        self.assertTrue(s[CID_SUCC]["successor_visited"])
         self.assertEqual(v[CID_PRED].name, "gone")
         self.assertIn("2 user turns of its own", v[CID_PRED].evidence[0]["line"])
 
