@@ -47,22 +47,27 @@ import time
 import tty
 
 from observer import cli, guard, headline, record, report, resources, roots, sources, verdict
+from observer.agentik_term import term
 
 host_badge = report.host_badge
 
 sleep = time.sleep
 CLEAR = "\x1b[H\x1b[2J"
+HIDE_CURSOR = term.HIDE_CURSOR
+SHOW_CURSOR = term.SHOW_CURSOR
+SYNC_BEGIN = term.SYNC_BEGIN
+SYNC_END = term.SYNC_END
 NAME_ONLY = ("busy", "idle", "waiting on a helper")
 VANISHED = "no process and no state directory carry the sid"
 BLOCKS = ("YOU", "SESSIONS", "CHANGES", "TOOLS")
 QUOTA_BLOCK = "USAGE / QUOTA"
 RES_BLOCK = "RESOURCES"
 USAGE_REFRESH_TTL = 180
-BOLD, RED, GREEN, YELLOW, RESET = "\x1b[1m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[0m"
+BOLD, RED, GREEN, YELLOW, RESET = term.BOLD, term.RED, term.GREEN, term.YELLOW, term.RESET
 CYAN_BRIGHT = "\x1b[1;36m"
-DIM_GREY = "\x1b[38;5;244m"
-BAR_FILL_UNICODE, BAR_EMPTY_UNICODE = "\u2501", "\u2500"
-BAR_FILL_ASCII, BAR_EMPTY_ASCII = "#", "-"
+DIM_GREY = term.ansi256_sgr(244)
+BAR_FILL_UNICODE, BAR_EMPTY_UNICODE = term.GLYPHS_UTF8.bar_done, term.GLYPHS_UTF8.bar_left
+BAR_FILL_ASCII, BAR_EMPTY_ASCII = term.GLYPHS_ASCII.bar_done, term.GLYPHS_ASCII.bar_left
 HUE = {"stuck": RED, "waiting on you": YELLOW}
 BAND_HUE = {"steady": GREEN, "reserve": RED, "conserve": YELLOW, "paced": YELLOW}
 WIDTH = 100
@@ -70,8 +75,8 @@ CHANGES_MAX = 8
 DONE_MAX = 6
 WHY_SHORT = 40
 ORDER = ("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
-ARROW = "\u2192"
-DOT = " \u00b7 "
+ARROW = term.GLYPHS_UTF8.transition
+DOT = " %s " % term.GLYPHS_UTF8.note
 LETTER = re.compile(r"^\(([a-z])\) ")
 
 
@@ -345,6 +350,29 @@ def _paint_spans(plain, spans, color):
     return "".join(out)
 
 
+def _palette_from_mode(mode):
+    if isinstance(mode, term.Mode):
+        pal = term.palette_for(mode)
+        return {
+            "bold": pal[term.TokenTitle],
+            "red": pal[term.TokenBroken],
+            "green": pal[term.TokenOK],
+            "yellow": pal[term.TokenWarn],
+            "unknown": pal[term.TokenUnknown],
+            "cyan_bright": term.bold_fg_escape(mode, term.TokenAccent),
+            "dim_grey": pal[term.TokenMuted],
+        }
+    return {
+        "bold": BOLD,
+        "red": RED,
+        "green": GREEN,
+        "yellow": YELLOW,
+        "unknown": term.MAGENTA,
+        "cyan_bright": CYAN_BRIGHT,
+        "dim_grey": DIM_GREY,
+    }
+
+
 def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width, color, done=()):
     """The live screen as lines; pure (slice 3 rulings 1, 4 and 5).
 
@@ -355,7 +383,18 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     `earlier` (the CHANGES lines of this run's earlier reads, newest first).
     """
     meta = meta or {}
-    uok = meta["unicode_ok"] if "unicode_ok" in meta else report.unicode_ok()
+    mode = meta.get("mode") if isinstance(meta.get("mode"), term.Mode) else None
+    uok = meta["unicode_ok"] if "unicode_ok" in meta else (not mode.ascii if mode is not None else report.unicode_ok())
+    g = term.glyphs_for(not uok)
+    pal = _palette_from_mode(mode)
+    hue_map = {"stuck": pal["red"], "waiting on you": pal["yellow"], "unknown": pal["unknown"]}
+    band_hue_map = {
+        "steady": pal["green"],
+        "reserve": pal["red"],
+        "conserve": pal["yellow"],
+        "paced": pal["yellow"],
+        "?": pal["unknown"],
+    }
     view = meta.get("view")
     if view is not None:
         show_done = view.show_done_children
@@ -381,7 +420,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     top_names = report.names(top_sessions)
 
     def block(title):
-        return _paint(title, BOLD, color)
+        return _paint(title, pal["bold"], color)
 
     use_compact = bool(meta["compact"]) if "compact" in meta else (
         uok and (sys.stdout.isatty() or interactive or color)
@@ -391,7 +430,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         left_plain = "Observer %s   %s" % (report.clock(now), summary_plain)
         left_spans = []
         if color:
-            for pat, hue in ((r"\u2717\d+", RED), (r"\u23f8\d+", YELLOW)):
+            for pat, hue in ((r"\u2717\d+", pal["red"]), (r"\u23f8\d+", pal["yellow"])):
                 for m_span in re.finditer(pat, left_plain):
                     left_spans.append((m_span.start(), m_span.end(), hue))
         left = _paint_spans(left_plain, left_spans, color)
@@ -426,15 +465,15 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             qprefix = " %s  " % q["label"].ljust(qpad)
             bword = q["band"].ljust(bpad)
             qrest = "  " + report.fmt_quota_metrics(q)
-            out.append(_cut_hue(qprefix, bword, qrest, width, color, BAND_HUE))
+            out.append(_cut_hue(qprefix, bword, qrest, width, color, band_hue_map))
 
     res = meta.get("resources")
     if res:
         out += ["", block(RES_BLOCK)]
         cpu = res.get("cpu") or {}
         disk = res.get("disk") or {}
-        fill_ch = BAR_FILL_UNICODE if uok else BAR_FILL_ASCII
-        empty_ch = BAR_EMPTY_UNICODE if uok else BAR_EMPTY_ASCII
+        fill_ch = g.bar_done
+        empty_ch = g.bar_left
         res_rows = [
             ("cpu", cpu.get("band") or "steady", float(cpu.get("pct") or 0.0),
              "load %.1f / %d cores" % (float(cpu.get("load_1m") or 0.0), int(cpu.get("cores") or 1))),
@@ -456,7 +495,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             band_col = rband.ljust(8)
             mid = "  %s  %3.0f%%  %s" % (bar_plain, rpct, rtail)
             plain = verdict.cut(prefix + band_col + mid, width)
-            hue = BAND_HUE.get(rband, GREEN)
+            hue = band_hue_map.get(rband, pal["green"])
             spans = []
             b_start = len(prefix)
             b_end = b_start + len(rband)
@@ -479,12 +518,12 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         text = m["text"]
         if text.startswith(name):
             text = text[len(name):].lstrip(":").lstrip()
-        mark = ("\u2717" if uok else "x") if m["rank"] == 0 else "!"
-        mark_hue = RED if m["rank"] == 0 else YELLOW
+        mark = g.broken if m["rank"] == 0 else g.attention
+        mark_hue = pal["red"] if m["rank"] == 0 else pal["yellow"]
         plain_you = verdict.cut(" %s %s  %s" % (mark, name.ljust(you_pad), text), width)
         out.append(_paint_spans(plain_you, [(1, 1 + len(mark), mark_hue)], color))
         if m.get("paste"):
-            out.append("    " + _paint(m["paste"], CYAN_BRIGHT, color))
+            out.append("    " + _paint(m["paste"], pal["cyan_bright"], color))
 
     out += ["", block("SESSIONS")]
     all_visible_objs = list(top_sessions)
@@ -509,8 +548,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             has_attn = (counts.get("attention") or 0) > 0
             expanded = is_expanded_fn(sid, has_attn) if kids else False
 
-            cursor_ch = ((report.CURSOR_UNICODE if uok else report.CURSOR_ASCII)
-                         if (interactive and cursor_sid == sid) else " ")
+            cursor_ch = (g.cursor if (interactive and cursor_sid == sid) else " ")
             if kids:
                 fold_ch = ((report.FOLD_OPEN_UNICODE if uok else report.FOLD_OPEN_ASCII) if expanded
                            else (report.FOLD_CLOSED_UNICODE if uok else report.FOLD_CLOSED_ASCII))
@@ -519,7 +557,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             indent_proj = " " if proj is not None else ""
             prefix = "%s%s%s " % (cursor_ch, indent_proj, fold_ch)
             badge_plain = report.format_badge(s, unicode_ok=uok)
-            badge_span = (len(prefix), len(prefix) + len(badge_plain), report.host_hue(s))
+            badge_span = (len(prefix), len(prefix) + len(badge_plain), report.host_hue(s, mode=mode))
             lead_label = "%s%s  %s" % (prefix, badge_plain.ljust(badge_w), top_names[sid])
 
             fold_note = ""
@@ -534,7 +572,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                               verdict.cut(why, WHY_SHORT), fold_note))
             if kids and expanded:
                 for idx, c in enumerate(kids):
-                    conn = report.tree_conn(idx == len(kids) - 1, unicode_ok=uok)
+                    conn = report.tree_conn(idx == len(kids) - 1, unicode_ok=uok, mode=mode)
                     cv = verdict_by_sid[c["sid"]]
                     cword, cwhy = named(cv.name, cv.why)
                     cwhy = _unaged(cwhy)
@@ -544,7 +582,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                     indent = "   " if proj is not None else "  "
                     cprefix = "%s%s " % (indent, conn)
                     cbadge_plain = report.format_badge(c, unicode_ok=uok)
-                    cbadge_span = (len(cprefix), len(cprefix) + len(cbadge_plain), report.host_hue(c))
+                    cbadge_span = (len(cprefix), len(cprefix) + len(cbadge_plain), report.host_hue(c, mode=mode))
                     clabel = "%s%s  %s" % (cprefix, cbadge_plain.ljust(badge_w), report._child_label(c))
                     row_items.append(("child", c, clabel, cbadge_span, cword,
                                       "80%" if "past 80%" in cv.attributes else "",
@@ -558,7 +596,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     pct_col = any(r[5] for r in data_rows)
     for kind, obj, lead_label, badge_span, word, pct, why, fold_note in row_items:
         if kind == "project":
-            out.append(_paint(" [%s]" % obj, BOLD, color))
+            out.append(_paint(" [%s]" % obj, pal["bold"], color))
             continue
         next_act = (obj.get("charter") or {}).get("next_act")
         gtxt = report.gate_text(obj.get("gate_jobs")) if kind == "session" else ""
@@ -574,17 +612,17 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         spans = [badge_span]
         word_start = len(lead_padded)
         word_bare = word.rstrip()
-        word_hue = HUE.get(word.split(" (")[0].split(":", 1)[0].strip())
+        word_hue = hue_map.get(word.split(" (")[0].split(":", 1)[0].strip())
         if word_hue and word_bare:
             spans.append((word_start, word_start + len(word_bare), word_hue))
         if fold_note and fold_note.startswith("[! "):
             idx_attn = plain.find(fold_note)
             if idx_attn >= 0:
-                spans.append((idx_attn, idx_attn + len(fold_note), RED))
+                spans.append((idx_attn, idx_attn + len(fold_note), pal["red"]))
         if cpu_badge:
             idx_cpu = plain.find(cpu_badge)
             if idx_cpu >= 0:
-                spans.append((idx_cpu, idx_cpu + len(cpu_badge), YELLOW))
+                spans.append((idx_cpu, idx_cpu + len(cpu_badge), pal["yellow"]))
         out.append(_paint_spans(plain, spans, color))
     if not data_rows:
         out.append(" none")
@@ -601,7 +639,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
                 tok = report.format_badge({"host": h}, unicode_ok=uok)
                 pos = legend_plain.find(tok)
                 if pos >= 0:
-                    legend_spans.append((pos, pos + len(tok), report.host_hue({"host": h})))
+                    legend_spans.append((pos, pos + len(tok), report.host_hue({"host": h}, mode=mode)))
             out.append(_paint_spans(legend_plain, legend_spans, True))
         else:
             out.append(legend_plain)
@@ -615,8 +653,8 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     feed = (list(reversed(change_lines(appended, previous, all_names, now, len(top_sessions),
                                         hosts=hosts, unicode_ok=uok)))
             + list(meta.get("earlier") or []))
-    ch_prefix = " \u00b7 " if uok else " . "
-    out += [_paint(verdict.cut(ch_prefix + line, width), DIM_GREY, color) for line in feed[:CHANGES_MAX]] or [" none"]
+    ch_prefix = " %s " % g.note
+    out += [_paint(verdict.cut(ch_prefix + line, width), pal["dim_grey"], color) for line in feed[:CHANGES_MAX]] or [" none"]
 
     out += ["", block("TOOLS")]
     tools = meta.get("tools") or []
@@ -641,26 +679,64 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
             dbadge = report.format_badge(ds, unicode_ok=uok).ljust(db_w)
             dlabel = d_names[ds["sid"]].ljust(dn_w)
             plain_done = verdict.cut(" %s  %s  %s" % (dbadge, dlabel, _unaged(dwhy)), width)
-            out.append(_paint(plain_done, DIM_GREY, color))
+            out.append(_paint(plain_done, pal["dim_grey"], color))
     return out
 
 
+def resolve_mode(args=None):
+    """Resolve Mode for watch from flags, TTYs, and environment."""
+    return term.choose_mode(
+        plain=bool(getattr(args, "plain", False)),
+        no_color=bool(getattr(args, "no_color", False)),
+        force_color=bool(getattr(args, "force_color", False)),
+        ascii_mode=bool(getattr(args, "ascii", False)),
+        accessible=bool(getattr(args, "accessible", False)),
+        no_input=bool(getattr(args, "no_input", False)),
+        stdout_tty=sys.stdout.isatty(),
+        stdin_tty=sys.stdin.isatty(),
+        env=os.environ,
+        accessible_env="AGENTIK_OBSERVER_ACCESSIBLE",
+    )
+
+
 def width():
-    """The terminal's columns on a TTY; 100 on a pipe."""
-    return shutil.get_terminal_size((WIDTH, 24)).columns if sys.stdout.isatty() else WIDTH
+    """The terminal's columns (honoring COLUMNS >= 40) on a TTY; 100 on a pipe."""
+    cols_env = os.environ.get("COLUMNS", "").strip()
+    if cols_env.isdigit() and int(cols_env) >= term.LEAST_WIDTH:
+        return int(cols_env)
+    if sys.stdout.isatty():
+        cols = shutil.get_terminal_size((WIDTH, 24)).columns
+        return cols if cols >= term.LEAST_WIDTH else term.LEAST_WIDTH
+    return WIDTH
 
 
-def color():
-    """Escapes on a TTY only, and never under NO_COLOR."""
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+def color(mode=None):
+    """Escapes on a TTY only, and never under NO_COLOR or TERM=dumb."""
+    if isinstance(mode, term.Mode):
+        return mode.color
+    return resolve_mode().color
 
 
-def _lead(previous):
-    """A read's lead: the screen cleared where `color()` holds, else a blank line between reads."""
-    if color():
-        sys.stdout.write(CLEAR)
-    elif previous is not None:
+def _emit_frame(lines, previous, mode, run_state):
+    """Write one frame: DEC Mode 2026 atomic redraw on TTY when redraw is on, else plain lines."""
+    is_redraw = isinstance(mode, term.Mode) and mode.surface == term.SURFACE_SCREEN and mode.redraw
+    if is_redraw:
+        buf = []
+        if not run_state.get("cursor_hidden"):
+            buf.append(HIDE_CURSOR)
+            run_state["cursor_hidden"] = True
+        buf.append(SYNC_BEGIN)
+        buf.append(CLEAR)
+        buf.append("\n".join(lines) + "\n")
+        buf.append(SYNC_END)
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
+        return
+    if previous is not None:
         print()
+    for line in lines:
+        print(line)
+    sys.stdout.flush()
 
 
 def _done_at(s):
@@ -782,36 +858,38 @@ def tick(args, now, previous, run=None):
         headline.write(headline.facts(top_live, verdicts, moves, now, "watch", headline.watch_fresh_s(run["every"])))
     except Exception as exc:
         failed = "watch: headline.json was not written: %s" % exc
+    mode = run.get("mode") if isinstance(run.get("mode"), term.Mode) else resolve_mode(args)
+    run["mode"] = mode
     shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [],
-                 resources=res_data, all_sessions=sessions, hosts=dict(run_hosts))
+                 resources=res_data, all_sessions=sessions, hosts=dict(run_hosts),
+                 mode=mode, unicode_ok=(not mode.ascii))
     done_rows = done_sessions(sessions, verdicts, now, verdict.config()["horizon"])
     run["snapshot"] = {
         "live": live, "verdicts": verdicts, "moves": you_moves,
         "appended": appended, "previous": previous, "now": now, "shown": shown,
         "done": done_rows,
     }
-    _lead(previous)
-    for line in screen(live, verdicts, you_moves, appended, previous, now, shown, width(), color(), done=done_rows):
-        print(line)
+    lines = screen(live, verdicts, you_moves, appended, previous, now, shown, width(), color(mode), done=done_rows)
+    _emit_frame(lines, previous, mode, run)
     if failed:  # after the screen, so a TTY's clear never wipes it (slice-5 review F1)
         sys.stdout.flush()
         print(failed, file=sys.stderr)
     names = report.names(live)
-    uok = report.unicode_ok()
+    uok = not mode.ascii
     run["earlier"] = (list(reversed(change_lines(appended, previous, names, now, len(top_live),
                                                  hosts=run_hosts, unicode_ok=uok)))
                       + list(run.get("earlier") or []))[:CHANGES_MAX]
     return lines_by_sid, sightings, appended
 
 
-def redraw(snap):
+def redraw(snap, run_state=None):
     """Instant UI-only redraw from the cached tick snapshot without re-gathering."""
-    _lead(True if not color() else None)
-    for line in screen(snap["live"], snap["verdicts"], snap["moves"], snap["appended"],
-                       snap["previous"], snap["now"], snap["shown"], width(), color(),
-                       done=snap.get("done") or ()):
-        print(line)
-    sys.stdout.flush()
+    shown = snap["shown"]
+    mode = shown.get("mode") if isinstance(shown.get("mode"), term.Mode) else resolve_mode()
+    lines = screen(snap["live"], snap["verdicts"], snap["moves"], snap["appended"],
+                   snap["previous"], snap["now"], shown, width(), color(mode),
+                   done=snap.get("done") or ())
+    _emit_frame(lines, snap["previous"] or True, mode, run_state if run_state is not None else {})
 
 
 def _read_tty_key(fd):
@@ -849,16 +927,20 @@ def _read_tty_key(fd):
 
 def run(args, read_key=None):
     """The loop: read, print, append, sleep/wait for keypress; until `--ticks` reads, `q`, or Ctrl-C."""
+    mode = resolve_mode(args)
     try:
         start = cli.parse_now(args.now) if args.now is not None else None
     except cli.UsageError as exc:
-        print("observer: %s" % exc, file=sys.stderr)
-        return 2
-    use_tty = (read_key is None and getattr(args, "ticks", None) is None and sys.stdin.isatty())
+        cli.refusal(label="usage", state=str(exc), fix="agentik-observer watch --help", args=args, mode=mode)
+        return term.EXIT_USAGE
+    use_tty = (read_key is None and getattr(args, "ticks", None) is None and mode.prompt)
     interactive = (read_key is not None) or use_tty
     view = ViewState(expanded_all=not getattr(args, "collapsed", False), interactive=interactive)
     previous, reads, now = None, 0, start
-    run_state = {"reads": 1, "every": args.every, "earlier": [], "view": view, "interactive": interactive}
+    run_state = {
+        "reads": 1, "every": args.every, "earlier": [], "view": view,
+        "interactive": interactive, "mode": mode, "cursor_hidden": False,
+    }
 
     fd = None
     old_attrs = None
@@ -877,11 +959,19 @@ def run(args, read_key=None):
             run_state["reads"] = reads + 1
             try:
                 lines_by_sid, sightings, appended = tick(args, now, previous, run_state)
-            except (ReadFailed, cli.UsageError, guard.GuardError, OSError) as exc:
+            except ReadFailed as exc:
                 reads += 1
                 if reads == 1:
-                    print("observer: %s" % exc, file=sys.stderr)
-                    return 2
+                    cli.refusal(label="observer", state="the session state root is not readable",
+                                why=str(exc), fix="agentik-observer doctor", args=args, mode=mode)
+                    return term.EXIT_UNKNOWN
+                print("watch: read %d failed: %s; next in %d s" % (reads, exc, args.every), file=sys.stderr)
+            except (cli.UsageError, guard.GuardError, OSError) as exc:
+                reads += 1
+                if reads == 1:
+                    cli.refusal(label="watch", state=str(exc), fix="agentik-observer watch --help",
+                                args=args, mode=mode)
+                    return term.EXIT_USAGE
                 print("watch: read %d failed: %s; next in %d s" % (reads, exc, args.every), file=sys.stderr)
             except Exception as exc:  # a later read never ends the loop (ruling 4)
                 reads += 1
@@ -931,13 +1021,27 @@ def run(args, read_key=None):
                 if action == "refresh":
                     break
                 if action == "redraw" and snap:
-                    redraw(snap)
+                    redraw(snap, run_state=run_state)
     except KeyboardInterrupt:
+        if run_state.get("cursor_hidden"):
+            try:
+                sys.stdout.write(SHOW_CURSOR)
+                sys.stdout.flush()
+            except OSError:
+                pass
+            run_state["cursor_hidden"] = False
         at = now if start is not None else time.time()
         print("watch: stopped at %s after %d read%s" % (verdict.hhmm(at), reads, "" if reads == 1 else "s"))
         return 0
     finally:
-        # `finally:` restores cbreak termios on normal exit, `q`, or KeyboardInterrupt (guard forbids `signal`).
+        # `finally:` restores cursor visibility and cbreak termios on normal exit, `q`, Ctrl-C, or exceptions (guard forbids `signal`).
+        if run_state.get("cursor_hidden"):
+            try:
+                sys.stdout.write(SHOW_CURSOR)
+                sys.stdout.flush()
+            except OSError:
+                pass
+            run_state["cursor_hidden"] = False
         if fd is not None and old_attrs is not None:
             try:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)

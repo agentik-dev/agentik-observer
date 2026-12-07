@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from observer import __version__, cli
+from observer.agentik_term import term
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCTOR_KEYS = {"version", "ok", "session", "relay", "harness", "observer", "agents", "config"}
@@ -29,14 +30,14 @@ class TestSurface(unittest.TestCase):
     def test_version(self):
         code, out, _err = call("--version")
         self.assertEqual(code, 0)
-        self.assertEqual(out.strip(), "agentik-observer 0.9.2")
+        self.assertEqual(out.strip(), "agentik-observer 0.10.0")
 
     def test_version_from_the_module(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, "-m", "observer", "--version"], cwd=ROOT,
                               capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "agentik-observer 0.9.2")
+        self.assertEqual(done.stdout.strip(), "agentik-observer 0.10.0")
 
     def test_each_verb_has_help(self):
         for verb in cli.VERBS:
@@ -67,6 +68,38 @@ class TestSurface(unittest.TestCase):
         code, _out, err = call()
         self.assertEqual(code, 2)
         self.assertIn("usage:", err)
+
+    def test_plain_and_json_together_refuses_with_exit_2_card(self):
+        code, out, err = call("--plain", "--json", "status")
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("usage", err)
+        self.assertIn("--json and --plain", err)
+
+    def test_help_and_version_perform_zero_io(self):
+        with mock.patch.object(cli.roots, "session_root", side_effect=AssertionError("unexpected root probe")):
+            for argv in (("--version",), ("version",), ("--help",), ("help",), ("help", "flags"),
+                         ("help", "status"), ("status", "--help")):
+                code, out, err = call(*argv)
+                self.assertEqual(code, 0, (argv, err))
+                self.assertTrue(out.strip(), argv)
+
+    def test_bad_flag_emits_refusal_card_with_left_rail_on_tty(self):
+        class TtyErr(io.StringIO):
+            def isatty(self):
+                return True
+
+        out, err = io.StringIO(), TtyErr()
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            os.environ.pop("NO_COLOR", None)
+            code = cli.main(["status", "--bogus-flag"])
+        self.assertEqual(code, 2)
+        text = err.getvalue()
+        self.assertIn("\u2502", text)
+        self.assertIn("    agentik-observer status --help", text)
+        plain_text = term.visible(text)
+        self.assertTrue(all(not line.endswith("\u2502") for line in plain_text.splitlines()))
 
 
 class TestDoctor(unittest.TestCase):
@@ -101,11 +134,33 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("doctor: ok", out)
         self.assertIn("~%ssession" % os.sep, out)
 
-    def test_exits_2_without_one(self):
+    def test_exits_3_when_session_and_harness_roots_absent(self):
         code, out, err = call("doctor")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 3)
         self.assertIn("absent", out)
+        self.assertIn("?", out)
         self.assertIn("not readable", err)
+
+    def test_unknown_doctor_check_paints_violet_token_unknown_on_tty(self):
+        class TtyBuf(io.StringIO):
+            def isatty(self):
+                return True
+
+        out, err = TtyBuf(), TtyBuf()
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLORTERM": ""}), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            os.environ.pop("NO_COLOR", None)
+            code = cli.main(["doctor"])
+        self.assertEqual(code, 3)
+        self.assertIn(term.PALETTES[term.Color256][term.TokenUnknown] + "?", out.getvalue())
+
+    def test_unreadable_existing_session_root_exits_1_fail(self):
+        os.makedirs(self.session)
+        with mock.patch.object(cli, "_readable", side_effect=lambda p: False if p in (self.session, self.harness) else True):
+            code, out, err = call("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("not readable", err)
+        self.assertIn("unreadable", out)
 
     def test_json_is_valid_with_the_keys_printed(self):
         self.fixture()
@@ -124,9 +179,9 @@ class TestDoctor(unittest.TestCase):
         self.assertFalse(facts["observer"]["exists"])
         self.assertTrue(facts["observer"]["writable"])
 
-    def test_json_without_a_root_exits_2(self):
+    def test_json_without_a_root_exits_3(self):
         code, out, _err = call("doctor", "--json")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 3)
         self.assertFalse(json.loads(out)["ok"])
 
     def test_doctor_harness_present_and_optional(self):

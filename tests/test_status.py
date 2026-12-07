@@ -48,7 +48,8 @@ class TestStatus(kit.FixtureCase):
         seat = next(i for i, line in enumerate(lines) if line.startswith(kit.sid("waiting-helper")[:8]))
         self.assertTrue(lines[seat + 1].startswith("  children: 1 working, 1 completed"))
         badge = report.format_badge({"host": "claude"}, unicode_ok=report.unicode_ok())
-        self.assertIn("\u2514\u2500 %s  build the parser slice (a320d34d)" % badge, lines[seat + 2])
+        conn = report.tree_conn(True, unicode_ok=report.unicode_ok())
+        self.assertIn("%s %s  build the parser slice (a320d34d)" % (conn, badge), lines[seat + 2])
         self.assertIn("13 live of 15 known", lines[-1])
 
     def test_the_evidence_column_cuts_sids_to_8(self):
@@ -82,10 +83,10 @@ class TestStatus(kit.FixtureCase):
         self.cli("status", "--json", *self.hooks())
         self.assertFalse(os.path.exists(self.observer_state))
 
-    def test_an_unreadable_session_root_exits_2(self):
+    def test_an_unreadable_session_root_exits_3(self):
         os.environ["AGENTIK_SESSION_STATE"] = os.path.join(self.tmp, "absent")
         code, out, err = self.cli("status", *self.hooks())
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 3)
         self.assertEqual(out, "")
         self.assertIn("not readable", err)
 

@@ -94,7 +94,8 @@ class TestHostBadgesAndParity(AgyFixtureMixin, kit.FixtureCase):
             fh.write(" 9603     1       05:00 agy -r %s\n" % cid_agy)
         hooks = ["--ps", ps_file, "--now", NOW_ISO]
 
-        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "CI": "",
+                                          "CLI_ACCESSIBLE": "", "AGENTIK_OBSERVER_ACCESSIBLE": ""}, clear=False):
             os.environ.pop("LC_ALL", None)
             os.environ.pop("NO_COLOR", None)
             tty_out = Terminal()
@@ -106,14 +107,20 @@ class TestHostBadgesAndParity(AgyFixtureMixin, kit.FixtureCase):
                     mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(nc_out):
                 self.assertEqual(cli.main(["watch", "--ticks", "1"] + hooks), 0)
 
+            plain_tty = Terminal()
+            with mock.patch.object(watch, "sleep"), contextlib.redirect_stdout(plain_tty):
+                self.assertEqual(cli.main(["watch", "--plain", "--ticks", "1"] + hooks), 0)
+
             self.assertIn("\x1b[38;5;208m", tty_out.getvalue())
             self.assertIn("\x1b[38;5;75m", tty_out.getvalue())
             self.assertIn("\x1b[38;5;141m", tty_out.getvalue())
             self.assertIn("\x1b[38;5;114m", tty_out.getvalue())
-            self.assertNotIn("\x1b", nc_out.getvalue())
-            self.assertEqual(strip_ansi(tty_out.getvalue()), nc_out.getvalue())
+            self.assertIsNone(re.search(r"\x1b\[[0-9;]*m", nc_out.getvalue()))
+            self.assertNotIn("\x1b", plain_tty.getvalue())
+            self.assertEqual(strip_ansi(tty_out.getvalue()), strip_ansi(nc_out.getvalue()))
+            self.assertEqual(strip_ansi(tty_out.getvalue()), plain_tty.getvalue())
 
-            plain = nc_out.getvalue()
+            plain = plain_tty.getvalue()
             for expected in ("\u273b claude", "\u2726 agy", "\u25c8 api", "\u25c9 local", "\u25be",
                              "hosts: \u273b claude \u00b7 \u2726 agy \u00b7 \u25c8 api \u00b7 \u25c9 local"):
                 self.assertIn(expected, plain)

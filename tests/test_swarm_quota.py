@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest import mock
 
-from observer import cli, guard, roots, sources, verdict, watch
+from observer import cli, guard, report, roots, sources, verdict, watch
 from tests import kit
 from tests.test_agy import AgyFixtureMixin, _iso_offset
 
@@ -250,8 +250,9 @@ class TestHeadlessSwarmAndSubagentHierarchy(AgyFixtureMixin, kit.FixtureCase):
             self.assertNotIn(CID_W_KILLED[:8], out)
             self.assertNotIn(CID_SUB_DONE[:8], out)
             self.assertIn("2 working, 1 waiting, 2 completed", out)
-            self.assertIn("\u251c\u2500", out)
-            self.assertIn("\u2514\u2500", out)
+            uok = report.unicode_ok()
+            self.assertIn(report.tree_conn(False, unicode_ok=uok), out)
+            self.assertIn(report.tree_conn(True, unicode_ok=uok), out)
 
             # `--json` nests active/waiting children under Coordinator and omits them at top level
             code, out_json, err = self.cli("status", "--json", *hooks)
