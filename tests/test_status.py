@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 
-from observer import verdict
+from observer import report, verdict
 from tests import kit
 
 
@@ -47,7 +47,8 @@ class TestStatus(kit.FixtureCase):
         self.assertTrue(lines[0].startswith("sid"))
         seat = next(i for i, line in enumerate(lines) if line.startswith(kit.sid("waiting-helper")[:8]))
         self.assertTrue(lines[seat + 1].startswith("  children: 1 working, 1 completed"))
-        self.assertIn("\u2514\u2500 build the parser slice (a320d34d)", lines[seat + 2])
+        badge = report.format_badge({"host": "claude"}, unicode_ok=report.unicode_ok())
+        self.assertIn("\u2514\u2500 %s  build the parser slice (a320d34d)" % badge, lines[seat + 2])
         self.assertIn("13 live of 15 known", lines[-1])
 
     def test_the_evidence_column_cuts_sids_to_8(self):

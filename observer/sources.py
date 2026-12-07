@@ -3402,9 +3402,12 @@ def _gather_harness_runs(harness_root, by_sid, claimed_pids, live_pids, nts, que
         started = parse_iso(doc.get("started_at")) or epoch(doc.get("started_at"))
         ended = parse_iso(doc.get("ended_at")) or epoch(doc.get("ended_at"))
         exit_code = doc.get("exit_code")
+        doc_state = doc.get("state").lower() if isinstance(doc.get("state"), str) else ""
+        pid_alive = _pid_is_live(pid, live_pids)
         is_running = (
             ended is None and exit_code is None
-            and _pid_is_live(pid, live_pids)
+            and doc_state not in ("done", "ok", "completed", "ended", "failed", "error", "timeout", "wall", "killed", "canceled")
+            and pid_alive
         )
         if is_running and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
             claimed_pids.add(pid)
@@ -3431,17 +3434,35 @@ def _gather_harness_runs(harness_root, by_sid, claimed_pids, live_pids, nts, que
         if repo and repo not in questions:
             questions[repo] = open_questions(repo)
 
-        state = "running" if is_running else ("ok" if exit_code == 0 else "failed")
+        if is_running:
+            state = "running"
+            reason = None
+        elif exit_code == 0 or (exit_code is None and doc_state in ("done", "ok", "completed", "ended")):
+            state = "done"
+            reason = None
+        elif exit_code not in (None, 0):
+            state = "failed"
+            reason = doc.get("reason") or ("exit %d" % exit_code)
+        elif doc_state in ("failed", "wall", "timeout", "leak", "ceiling", "error"):
+            state = doc_state
+            reason = doc.get("reason") or doc_state
+        elif ended is not None:
+            state = "done"
+            reason = None
+        else:
+            state = "failed"
+            reason = doc.get("reason") or "pid gone"
         label = doc.get("label") or doc.get("script") or rid
+        proc_obj = {"pid": pid} if (is_running and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0) else None
         obj = _synthetic_session(
             rid, host=host, parent_cid=parent_sid if attached else None,
             is_helper=attached, is_script=not attached,
             worker_name=label, worker_role="script" if not attached else "exec",
             script=doc.get("script"), model=doc.get("model"),
+            process=proc_obj, schema="agentik.harness.run/1", exit_code=exit_code,
             started=started, ended=ended, last_tool_at=ended or started,
             cost_usd=_figure(doc.get("cost_usd")),
-            what=label, state=state,
-            reason=("exit %d" % exit_code) if (not is_running and exit_code not in (None, 0)) else None,
+            what=label, state=state, reason=reason,
             cwd=cwd, repo=repo, repo_name=repo_name, project=project, project_tree=project_tree,
             night=night, open_questions=questions.get(repo, []) if repo else [],
             source_path=rpath,

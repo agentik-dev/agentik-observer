@@ -29,14 +29,14 @@ class TestSurface(unittest.TestCase):
     def test_version(self):
         code, out, _err = call("--version")
         self.assertEqual(code, 0)
-        self.assertEqual(out.strip(), "agentik-observer 0.7.1")
+        self.assertEqual(out.strip(), "agentik-observer 0.8.0")
 
     def test_version_from_the_module(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, "-m", "observer", "--version"], cwd=ROOT,
                               capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "agentik-observer 0.7.1")
+        self.assertEqual(done.stdout.strip(), "agentik-observer 0.8.0")
 
     def test_each_verb_has_help(self):
         for verb in cli.VERBS:
@@ -46,8 +46,9 @@ class TestSurface(unittest.TestCase):
                 self.assertIn("usage: agentik-observer " + verb, out)
 
     def test_the_options_the_design_gives(self):
-        for verb, flag in (("status", "--json"), ("status", "--all"), ("report", "--peek"),
-                           ("report", "--since"), ("report", "--json"), ("watch", "--every"),
+        for verb, flag in (("status", "--json"), ("status", "--all"), ("status", "--collapsed"),
+                           ("report", "--peek"), ("report", "--since"), ("report", "--json"),
+                           ("watch", "--every"), ("watch", "--collapsed"),
                            ("findings", "--json"), ("findings", "--since"), ("doctor", "--json"),
                            ("status", "--ps"), ("status", "--now"), ("report", "--ps"), ("report", "--now"),
                            ("watch", "--ticks"), ("watch", "--ps"), ("watch", "--now")):
