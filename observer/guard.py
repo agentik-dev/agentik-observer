@@ -8,7 +8,7 @@ package: the child-process module, a write-mode open, `os.open` and
 `os.replace` appear in this file alone.
 
 `run` refuses any program but `ps`, `git`, `agentik-agents`, `lsof`,
-`agentik-harness` and `agy`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
+`agentik-harness`, `agy` and `df`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
 `--no-optional-locks` before it and `--porcelain` after it), `worktree list` and
 `rev-parse`, each with the options listed below; before the verb only `-C <dir>`,
 `--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program; and
@@ -31,7 +31,7 @@ import tempfile
 
 from observer import roots
 
-PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy")
+PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy", "df")
 TIMEOUT = 20
 TAIL_CAP = 65536
 HEAD_CAP = 32768
@@ -53,6 +53,7 @@ WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
 # `MINUTES` stands for one argument of digits alone, `PIDS` for comma-separated PIDs.
 MINUTES = "<minutes>"
 PIDS = "<pids>"
+MOUNT = "<mount>"
 ALLOWED_ARGV = {
     "ps": [["ps", "-axo", "pid,ppid,etime,command"], ["ps", "-axo", "pid,tty"],
            ["ps", "-axo", "pid,ppid,%cpu,comm"]],
@@ -60,6 +61,7 @@ ALLOWED_ARGV = {
     "agentik-agents": [["agentik-agents", "status", "--json", "--since", MINUTES]],
     "agentik-harness": [["agentik-harness", "band", "--refresh", "--json"]],
     "agy": [["agy", "usage", "--json"]],
+    "df": [["df", "-Pk", MOUNT]],
 }
 # a git child's config from the environment, over every config file: no fsmonitor program, no
 # signature display (which would start the gpg program a repo's config names), and a gpg
@@ -107,6 +109,11 @@ def _valid_pids(text):
     return all(part.isdigit() and int(part) > 0 for part in parts)
 
 
+def _valid_mount(text):
+    """Whether `text` is an absolute mount path with no NUL bytes."""
+    return bool(text) and text.startswith("/") and "\x00" not in text
+
+
 def _fits(argv, form):
     """Whether the argv is the form word for word, `MINUTES` digits and `PIDS` comma-separated PIDs."""
     if len(argv) != len(form):
@@ -117,6 +124,9 @@ def _fits(argv, form):
                 return False
         elif want == PIDS:
             if not _valid_pids(arg):
+                return False
+        elif want == MOUNT:
+            if not _valid_mount(arg):
                 return False
         elif arg != want:
             return False
