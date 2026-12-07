@@ -382,6 +382,9 @@ def footer(live, sessions, now, meta):
     agys = meta.get("anonymous_agys") or 0
     if agys:
         text += "; %d agy process%s without a cid" % (agys, "" if agys == 1 else "es")
+    augs = meta.get("anonymous_auggies") or 0
+    if augs:
+        text += "; %d auggie process%s without a sid" % (augs, "" if augs == 1 else "es")
     return text
 
 

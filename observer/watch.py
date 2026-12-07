@@ -67,6 +67,7 @@ HUE = {"stuck": RED, "waiting on you": YELLOW}
 BAND_HUE = {"steady": GREEN, "reserve": RED, "conserve": YELLOW, "paced": YELLOW}
 WIDTH = 100
 CHANGES_MAX = 8
+DONE_MAX = 6
 WHY_SHORT = 40
 ORDER = ("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
 ARROW = "\u2192"
@@ -344,7 +345,7 @@ def _paint_spans(plain, spans, color):
     return "".join(out)
 
 
-def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width, color):
+def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width, color, done=()):
     """The live screen as lines; pure (slice 3 rulings 1, 4 and 5).
 
     `sessions` are the live ones, `moves` their owner's moves (each with
@@ -588,10 +589,15 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     if not data_rows:
         out.append(" none")
     else:
-        legend_plain = verdict.cut(report.host_legend(unicode_ok=uok, color=False, prefix=" hosts: "), width)
+        include_aug = any(o.get("host") == "auggie" for o in all_visible_objs)
+        legend_plain = verdict.cut(
+            report.host_legend(unicode_ok=uok, color=False, prefix=" hosts: ", include_auggie=include_aug),
+            width,
+        )
         if color:
             legend_spans = []
-            for h in ("claude", "agy", "api", "local"):
+            legend_hosts = ("claude", "agy", "auggie", "api", "local") if include_aug else ("claude", "agy", "api", "local")
+            for h in legend_hosts:
                 tok = report.format_badge({"host": h}, unicode_ok=uok)
                 pos = legend_plain.find(tok)
                 if pos >= 0:
@@ -615,6 +621,27 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     out += ["", block("TOOLS")]
     tools = meta.get("tools") or []
     out += [verdict.cut(" " + text, width) for text in report.tool_texts(tools)] or [" none"]
+
+    done_list = list(done) if done else list(meta.get("done") or ())
+    done_items = []
+    for item in done_list:
+        if isinstance(item, tuple) and len(item) == 2:
+            ds, dv = item
+        else:
+            ds = item
+            dv = verdict_by_sid.get(ds["sid"])
+        dwhy = (dv.why if dv is not None else ds.get("why")) or ""
+        done_items.append((ds, dwhy))
+    if done_items:
+        d_names = report.names([ds for ds, _ in done_items])
+        db_w = max([len(report.format_badge(ds, unicode_ok=uok)) for ds, _ in done_items] + [8])
+        dn_w = max([len(d_names[ds["sid"]]) for ds, _ in done_items] + [0])
+        out += ["", block("DONE")]
+        for ds, dwhy in done_items:
+            dbadge = report.format_badge(ds, unicode_ok=uok).ljust(db_w)
+            dlabel = d_names[ds["sid"]].ljust(dn_w)
+            plain_done = verdict.cut(" %s  %s  %s" % (dbadge, dlabel, _unaged(dwhy)), width)
+            out.append(_paint(plain_done, DIM_GREY, color))
     return out
 
 
@@ -636,8 +663,53 @@ def _lead(previous):
         print()
 
 
+def _done_at(s):
+    """Newest activity or end epoch timestamp on a session dict; None when absent."""
+    tx = s.get("agy_transcript") or {}
+    meter = s.get("meter") or {}
+    cands = [
+        tx.get("turn_ended_at"),
+        tx.get("canceled_at"),
+        tx.get("at"),
+        s.get("ended"),
+        s.get("last_tool_at"),
+        (s.get("turn_ended") or {}).get("at"),
+        (s.get("activity") or {}).get("at"),
+        meter.get("ts_at"),
+        (s.get("transcript") or {}).get("at"),
+        s.get("started"),
+    ]
+    rows = s.get("ledger_rows") or []
+    if rows:
+        cands.append(max(rows))
+    valid = [t for t in cands if isinstance(t, (int, float))]
+    return max(valid) if valid else None
+
+
+def done_sessions(sessions, verdicts, now, horizon, limit=DONE_MAX):
+    """Recently completed (`gone`) top-level sessions within `horizon`, newest first, capped at `limit`."""
+    picked = []
+    for s in sessions:
+        if s.get("parent_cid") is not None or s.get("is_helper"):
+            continue
+        v = verdicts.get(s["sid"])
+        if v is None or v.name != "gone":
+            continue
+        why = v.why or ""
+        if (why.startswith("superseded by ")
+                or why.startswith("no process")
+                or why.startswith("no stamp within ")):
+            continue
+        at = _done_at(s)
+        if at is None or now - at > horizon:
+            continue
+        picked.append((at, s["sid"], s))
+    picked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [s for _at, _sid, s in picked[:limit]]
+
+
 def maybe_refresh_usage(args, harness_root, now, run_state):
-    """Spawn a non-blocking daemon refresh of stale `agy-usage.json` (`> 180s`) during live `watch`."""
+    """Spawn a non-blocking daemon refresh of stale `agy-usage.json` or `auggie-usage.json` (`> 180s`) during live `watch`."""
     live_mode = (
         (getattr(args, "ticks", None) is None and getattr(args, "ps", None) is None)
         or os.environ.get("AGENTIK_OBSERVER_REFRESH_USAGE") == "1"
@@ -651,7 +723,10 @@ def maybe_refresh_usage(args, harness_root, now, run_state):
     if last_at is not None and now - last_at < USAGE_REFRESH_TTL:
         return False
     usage = sources.agy_usage(harness_root, observer_root=roots.observer_root())
-    if usage is not None and usage.get("mtime") is not None and now - usage["mtime"] <= USAGE_REFRESH_TTL:
+    aug = sources.auggie_usage(harness_root)
+    agy_fresh = (usage is not None and usage.get("mtime") is not None and now - usage["mtime"] <= USAGE_REFRESH_TTL)
+    aug_stale = (aug is not None and aug.get("mtime") is not None and now - aug["mtime"] > USAGE_REFRESH_TTL)
+    if agy_fresh and not aug_stale:
         return False
     run_state["last_refresh_at"] = now
 
@@ -709,12 +784,14 @@ def tick(args, now, previous, run=None):
         failed = "watch: headline.json was not written: %s" % exc
     shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [],
                  resources=res_data, all_sessions=sessions, hosts=dict(run_hosts))
+    done_rows = done_sessions(sessions, verdicts, now, verdict.config()["horizon"])
     run["snapshot"] = {
         "live": live, "verdicts": verdicts, "moves": you_moves,
         "appended": appended, "previous": previous, "now": now, "shown": shown,
+        "done": done_rows,
     }
     _lead(previous)
-    for line in screen(live, verdicts, you_moves, appended, previous, now, shown, width(), color()):
+    for line in screen(live, verdicts, you_moves, appended, previous, now, shown, width(), color(), done=done_rows):
         print(line)
     if failed:  # after the screen, so a TTY's clear never wipes it (slice-5 review F1)
         sys.stdout.flush()
@@ -731,7 +808,8 @@ def redraw(snap):
     """Instant UI-only redraw from the cached tick snapshot without re-gathering."""
     _lead(True if not color() else None)
     for line in screen(snap["live"], snap["verdicts"], snap["moves"], snap["appended"],
-                       snap["previous"], snap["now"], snap["shown"], width(), color()):
+                       snap["previous"], snap["now"], snap["shown"], width(), color(),
+                       done=snap.get("done") or ()):
         print(line)
     sys.stdout.flush()
 

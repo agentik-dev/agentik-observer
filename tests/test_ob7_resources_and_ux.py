@@ -81,23 +81,29 @@ class TestYouUxAndDimmedChanges(AgyFixtureMixin, kit.FixtureCase):
             if s["repo"] == self.beacon:
                 s["open_questions"] = ["4. Choose rollout gate"]
 
+        self.assertEqual(verdicts[cid_goal].name, "gone")
+        self.assertEqual(verdicts[cid_goal].why, "finished at 11:55")
+
         moves = cli._moves(live, verdicts, NOW, copy_safe=True)
         texts = "\n".join(m["text"] for m in moves)
         self.assertNotIn(cid_pred[:8], texts)
         self.assertNotIn("2026-12-06-2-hq.md", texts)
         self.assertIn("reached context limit (91%) - open successor session", texts)
-        self.assertIn("background run finished at 11:55 - open session to review", texts)
+        self.assertNotIn("open session to review", texts)
         self.assertIn("open decision #4: Choose rollout gate", texts)
         ask_cmd = "agentik " + "decis" + "ions ask 4"
         qmove = [m for m in moves if "open decision #4" in m["text"]][0]
         self.assertEqual(qmove["paste"], "cd %s && %s" % (self.beacon, ask_cmd))
 
         # Render watch screen in color and NO_COLOR and assert Visible(Screen) == NO_COLOR
+        done_rows = watch.done_sessions(sessions, verdicts, NOW, verdict.config()["horizon"])
         meta = {"reads": 1, "every": 60, "tools": [], "earlier": [], "all_sessions": sessions, "unicode_ok": True}
         with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}):
-            colored = watch.screen(live, verdicts, moves, [], None, NOW, meta, 120, True)
-            plain = watch.screen(live, verdicts, moves, [], None, NOW, meta, 120, False)
+            colored = watch.screen(live, verdicts, moves, [], None, NOW, meta, 120, True, done=done_rows)
+            plain = watch.screen(live, verdicts, moves, [], None, NOW, meta, 120, False, done=done_rows)
         self.assertEqual([strip_ansi(ln) for ln in colored], plain)
+        self.assertIn("DONE", plain)
+        self.assertIn("finished at 11:55", "\n".join(plain))
 
         # Marks: red ✗ for rank==0, yellow ! for rank>=1, standalone 4-space cyan paste line
         colored_str = "\n".join(colored)

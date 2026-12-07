@@ -130,6 +130,11 @@ def is_agy(session):
     return session.get("host") == "agy"
 
 
+def is_auggie(session):
+    """Whether the session is an interactive Auggie (`auggie`) session."""
+    return session.get("host") == "auggie" and not session.get("is_script") and not session.get("is_helper")
+
+
 def _agy_activity_at(session):
     """The primary turn-activity stamp for an Antigravity session: transcript tail when present, else meter."""
     tx = session.get("agy_transcript") or {}
@@ -152,6 +157,9 @@ def stamps(session):
         if tx.get("at") is not None:
             out.append(("transcript.jsonl", tx["at"]))
         return out
+    if is_auggie(session):
+        ts = (session.get("meter") or {}).get("ts_at")
+        return [("meter.json", ts)] if ts is not None else []
     out = [(name, _at(session.get(key))) for name, key in
            (("activity.json", "activity"), ("helper-activity.json", "helper_activity"),
             ("turn-ended.json", "turn_ended")) if _at(session.get(key)) is not None]
@@ -173,6 +181,8 @@ def _stamp_path(session, name):
         return session["transcript"]["path"]
     if name == "transcript.jsonl" and session.get("agy_transcript"):
         return session["agy_transcript"]["path"]
+    if name == "meter.json" and session.get("source_path"):
+        return session["source_path"]
     return _path(session, name)
 
 
@@ -472,23 +482,37 @@ def rule_gone(s, now, cfg):
             return Verdict("gone", "the ledger ended it at %s" % hhmm(ended), "",
                            [_ev(s.get("ledger_path"), "a row for %s ended %s (%s)"
                                 % (s["sid"], hhmm(ended), age(now, ended)))], [])
+    meter = s.get("meter") or {}
+    unvisited_interactive_stub = (
+        _is_unattached_respawn_successor(s)
+        and (meter.get("session_mode") or "interactive") == "interactive"
+        and not s.get("successor_visited")
+    )
     if (is_agy(s) and process is None and s.get("parent_cid") is None
-            and not _is_unattached_respawn_successor(s)
             and not _agy_has_open_attention(s)
             and not _agy_live_worker_any_child(s, now, cfg)):
+        if meter.get("handover_kind") == "done":
+            return Verdict("gone", "completed", "",
+                           [_ev(_path(s, "meter.json"), "handover_kind done")], [])
         tx = s.get("agy_transcript") or {}
         ended_at = tx.get("turn_ended_at") or tx.get("canceled_at")
-        if ended_at is not None and (
-                s.get("is_swarm_coordinator")
-                or (s.get("is_goal") and (tx.get("user_turns") or 0) >= 2)):
-            return Verdict("gone", "coordinator session finished with no terminal attached", "",
+        agent_state = (meter.get("agent_state") or "").lower()
+        ts_at = meter.get("ts_at")
+        actively_working = (
+            agent_state in AGY_BUSY_STATES
+            and ts_at is not None
+            and now - ts_at <= cfg["quiet"]
+            and (ended_at is None or ts_at >= ended_at)
+        )
+        if not unvisited_interactive_stub and not actively_working and ended_at is not None:
+            return Verdict("gone", "finished at %s" % hhmm(ended_at), "",
                            [_ev(tx.get("path") or _path(s, "meter.json"),
                                 "finished at %s (%s), no terminal attached" % (hhmm(ended_at), age(now, ended_at)))],
                            [])
     keep_headless = (
         top is not None
         and now - top[1] <= cfg["horizon"]
-        and (_is_unattached_respawn_successor(s)
+        and (unvisited_interactive_stub
              or _agy_has_open_attention(s)
              or _agy_live_worker(s)
              or _agy_live_worker_any_child(s, now, cfg))
@@ -542,8 +566,10 @@ def rule_superseded(s, now, cfg):
     if not succ or not succ["active"]:
         return None
     how = ("a live agy process carries it" if succ["attached"]
-           else "its own stamp at %s" % hhmm(succ["at"]) if succ["mode"] == "unattended"
-           else "%d user turns of its own" % succ["turns"])
+           else "its own stamp at %s" % hhmm(succ["at"])
+           if (succ["mode"] == "unattended" or (succ["turns"] < 2 and succ["at"] is not None))
+           else "%d user turns of its own" % succ["turns"]
+           if succ["turns"] >= 2 else "visited by owner")
     return Verdict("gone", "superseded by %s" % succ["cid"][:8], "",
                    [_ev(_path(s, "meter.json"), "successor_cid %s, %s" % (succ["cid"], how))], [])
 
@@ -766,7 +792,8 @@ def rule_stuck_c(s, now, cfg):
         return None
     meter = s.get("meter") or {}
     why = "(c) %s at %s%% and quiet %s" % (zone(s), meter.get("pct_context"), age(now, top[1]) if top else "")
-    ev = [_ev(_path(s, "meter.json"), "zone %s, pct_context %s" % (zone(s), meter.get("pct_context")))]
+    ev_path = s.get("source_path") or _path(s, "meter.json")
+    ev = [_ev(ev_path, "zone %s, pct_context %s" % (zone(s), meter.get("pct_context")))]
     if top:
         ev.append(_stamp_ev(s, top, now))
     return Verdict("stuck", why.strip(), S2, ev, [])
@@ -852,6 +879,15 @@ def rule_selector(s, now, cfg):
                               % ((" for " + tool) if tool else "", hhmm(pending["at"]), age(now, pending["at"]))))
             return Verdict("waiting on you", why, S2, ev, [])
         return None
+    if is_auggie(s):
+        meter = s.get("meter") or {}
+        if meter.get("tool_confirmation_pending"):
+            ts = meter.get("ts_at")
+            ev_path = s.get("source_path") or _path(s, "meter.json")
+            why = "tool approval pending (%s)" % age(now, ts) if ts is not None else "tool approval pending"
+            return Verdict("waiting on you", why, S2,
+                           [_ev(ev_path, "tool_confirmation_pending at %s (%s)" % (hhmm(ts), age(now, ts)))], [])
+        return None
     asked = selector_open(s)
     if asked is None:
         return None
@@ -896,15 +932,17 @@ def rule_waiting_on_you(s, now, cfg):
         )
         if turn_at is not None and not busy_children:
             ev_path = tx["path"] if tx.get("at") is not None else _path(s, "meter.json")
-            unattached_goal = s.get("is_goal") and s.get("process") is None and (tx.get("user_turns") or 0) <= 1
-            if (_is_unattached_respawn_successor(s) or unattached_goal) and (
-                    tx.get("turn_ended_at") is not None or now - turn_at > cfg["quiet"]):
-                return Verdict("waiting on you", "headless coordinator finished at %s" % hhmm(turn_at), S2,
-                               [_ev(ev_path, "finished at %s (%s), no terminal attached"
-                                    % (hhmm(turn_at), age(now, turn_at)))], [])
             if now - turn_at > cfg["quiet"]:
                 return Verdict("waiting on you", "idle at prompt since %s" % hhmm(turn_at), S2,
                                [_ev(ev_path, "idle since %s (%s)" % (hhmm(turn_at), age(now, turn_at)))], [])
+        return None
+    if is_auggie(s):
+        meter = s.get("meter") or {}
+        ts = meter.get("ts_at")
+        ev_path = s.get("source_path") or _path(s, "meter.json")
+        if ts is not None and now - ts > cfg["quiet"]:
+            return Verdict("waiting on you", "idle at prompt since %s" % hhmm(ts), S2,
+                           [_ev(ev_path, "idle since %s (%s)" % (hhmm(ts), age(now, ts)))], [])
         return None
     ended = quiet_after_turn(s, now, cfg)
     if ended is not None and not wake_pending(s, now) and not (s.get("working_children_count") or 0):
@@ -971,6 +1009,19 @@ def rule_idle(s, now, cfg):
         if not state and prompt_at is not None and now - prompt_at <= cfg["quiet"]:
             return Verdict("idle", "ready at prompt %s" % age(now, prompt_at), "",
                            [_ev(tx["path"], "turn ended at %s (%s)" % (hhmm(prompt_at), age(now, prompt_at)))], [])
+        return None
+    if is_auggie(s):
+        meter = s.get("meter") or {}
+        state = (meter.get("agent_state") or "").lower()
+        ts = meter.get("ts_at")
+        ev_path = s.get("source_path") or _path(s, "meter.json")
+        if state == "idle" and ts is not None and now - ts <= cfg["quiet"]:
+            return Verdict("idle", "ready at prompt %s" % age(now, ts), "",
+                           [_ev(ev_path, "agent_state idle at %s (%s)" % (hhmm(ts), age(now, ts)))], [])
+        if ts is None and s.get("process") is not None:
+            started = s.get("started")
+            why = "open in terminal %s" % age(now, started) if started is not None else "open in terminal"
+            return Verdict("idle", why, "", [_ev(ev_path, "auggie process live")], [])
         return None
     pending = wake_pending(s, now)
     if pending is not None:
@@ -1068,6 +1119,17 @@ def rule_busy(s, now, cfg):
         act = _agy_activity_at(s)
         if state in AGY_BUSY_STATES and act is not None and now - act[1] <= cfg["quiet"]:
             return Verdict("busy", "%s %s" % (state, age(now, act[1])), "", [_stamp_ev(s, act, now)], [])
+    if is_auggie(s):
+        meter = s.get("meter") or {}
+        state = (meter.get("agent_state") or "").lower()
+        ts = meter.get("ts_at")
+        ev_path = s.get("source_path") or _path(s, "meter.json")
+        if state == "idle":
+            return None
+        if ts is not None and now - ts <= cfg["quiet"]:
+            return Verdict("busy", "%s %s" % (state or "meter", age(now, ts)), "",
+                           [_ev(ev_path, "%s at %s (%s)" % (state or "meter updated", hhmm(ts), age(now, ts)))], [])
+        return None
     if top is not None and now - top[1] <= cfg["quiet"]:
         return Verdict("busy", "%s %s" % (top[0].replace(".jsonl", "").replace(".json", ""), age(now, top[1])), "",
                        [_stamp_ev(s, top, now)], [])
@@ -1349,21 +1411,41 @@ def _agy_moves(session, verdict, name):
         elif why.startswith("tool approval"):
             action = "%s to approve or deny" % tab_note if tab_note else "approve or deny in its terminal"
             text = "%s: %s; %s" % (name, why, action)
-        elif why.startswith("headless coordinator finished"):
-            at_hhmm = why[len("headless coordinator finished at "):] if why.startswith(
-                "headless coordinator finished at ") else ""
-            if proc is None:
-                text = ("%s  background run finished at %s - open session to review" % (name, at_hhmm)
-                        if at_hhmm else "%s  background run finished - open session to review" % name)
-            else:
-                text = ("%s  background run finished at %s - %s" % (name, at_hhmm, tab_note)
-                        if at_hhmm else "%s  background run finished - %s" % (name, tab_note))
         else:
             text = "%s: %s; %s" % (name, why, tab_note or "resume in its terminal")
         paste = detached_resume
     if text is None:
         return []
     return [_move(RANK[v], session["sid"], session.get("repo_name"), text, paste)]
+
+
+def _auggie_moves(session, verdict, name):
+    v, why = verdict.name, verdict.why
+    if v not in RANK:
+        return []
+    proc = session.get("process")
+    if proc and proc.get("tty"):
+        tab_note = "switch to terminal tab %s" % proc["tty"]
+    elif proc and proc.get("pid") is not None:
+        tab_note = "switch to terminal tab (pid %s)" % proc["pid"]
+    else:
+        tab_note = None
+    if v == "stuck":
+        letter = why[1] if why.startswith("(") else ""
+        if letter == "c":
+            pct = (session.get("meter") or {}).get("pct_context")
+            pct_str = (" (%s%%)" % pct) if pct is not None else ""
+            if zone(session) == "RESPAWN":
+                text = "%s stalled at RESPAWN%s%s" % (name, pct_str, ("; " + tab_note) if tab_note else "")
+            else:
+                text = "%s is past its checkpoint and quiet%s" % (name, ("; " + tab_note) if tab_note else "")
+        else:
+            text = "%s: %s%s" % (name, why, ("; " + tab_note) if tab_note else "")
+    elif v == "limited":
+        text = "%s hit %s%s" % (name, why, ("; " + tab_note) if tab_note else "")
+    else:
+        text = "%s: %s%s" % (name, why, ("; " + tab_note) if tab_note else "")
+    return [_move(RANK[v], session["sid"], session.get("repo_name"), text, None)]
 
 
 def moves(session, verdict, name=None, now=None):
@@ -1376,6 +1458,8 @@ def moves(session, verdict, name=None, now=None):
     name = name or session.get("repo_name") or session["sid"][:8]
     if is_agy(session):
         return _agy_moves(session, verdict, name)
+    if is_auggie(session):
+        return _auggie_moves(session, verdict, name)
     if (session.get("host") in ("api", "local") or session.get("is_script")
             or str(session.get("sid") or "").startswith("pid-")):
         if verdict.name in RANK:

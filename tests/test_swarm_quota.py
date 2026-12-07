@@ -408,16 +408,26 @@ class TestRespawnLineageAndHeadlessYouAttach(AgyFixtureMixin, kit.FixtureCase):
             code, out_status, err = self.cli("status", *hooks)
             self.assertEqual(code, 0, err)
             self.assertNotIn(CID_HOP_1[:8] + "  ", out_status)  # superseded predecessor is gone
-            self.assertIn(CID_HOP_2[:8], out_status)
-            self.assertIn("lineage: %s -> %s (2026-10-16-1-orient.md)" % (CID_HOP_1[:8], CID_HOP_2[:8]), out_status)
+            self.assertNotIn(CID_HOP_2[:8], out_status)  # finished unattended respawn is gone
+            self.assertNotIn(CID_GOAL[:8], out_status)  # finished /goal run is gone
+
+            code, out_all, err = self.cli("status", "--all", *hooks)
+            self.assertEqual(code, 0, err)
+            self.assertIn(CID_HOP_2[:8], out_all)
+            self.assertIn("lineage: %s -> %s (2026-10-16-1-orient.md)" % (CID_HOP_1[:8], CID_HOP_2[:8]), out_all)
 
             code, out_rep, err = self.cli("report", "--peek", "--json", *hooks)
             self.assertEqual(code, 0, err)
             rep = json.loads(out_rep)
-            pastes = {m["sid"]: m["paste"] for m in rep["you"] if m.get("sid")}
-            self.assertEqual(pastes[CID_HOP_2], "cd %s && agy -r %s" % (self.alpha, CID_HOP_2))
-            self.assertEqual(pastes[CID_GOAL], "cd %s && agy -r %s" % (self.beacon, CID_GOAL))
-            by_sid = {s["sid"]: s for s in rep["sessions"]}
+            self.assertEqual([m for m in rep["you"] if m.get("sid") in (CID_HOP_2, CID_GOAL)], [])
+
+            code, all_json, err = self.cli("status", "--all", "--json", *hooks)
+            self.assertEqual(code, 0, err)
+            by_sid = {s["sid"]: s for s in json.loads(all_json)["sessions"]}
+            self.assertEqual(by_sid[CID_HOP_2]["name"], "gone")
+            self.assertTrue(by_sid[CID_HOP_2]["why"].startswith("finished at "))
+            self.assertEqual(by_sid[CID_GOAL]["name"], "gone")
+            self.assertTrue(by_sid[CID_GOAL]["why"].startswith("finished at "))
             self.assertEqual(by_sid[CID_HOP_2]["lineage"]["label"],
                              "%s -> %s" % (CID_HOP_1[:8], CID_HOP_2[:8]))
             self.assertEqual(by_sid[CID_HOP_2]["lineage"]["handover_name"], "2026-10-16-1-orient.md")
@@ -425,10 +435,15 @@ class TestRespawnLineageAndHeadlessYouAttach(AgyFixtureMixin, kit.FixtureCase):
             with mock.patch.object(watch, "sleep"):
                 code, out_watch, err = self.cli("watch", "--ticks", "1", *hooks)
             self.assertEqual(code, 0, err)
-            # Copy-safe unprefixed paste lines in watch YOU block
+            # Finished background runs move out of YOU into DONE, with zero agy -r paste in YOU
             you_lines = [ln.strip() for ln in out_watch.splitlines()]
-            self.assertIn("cd %s && agy -r %s" % (self.alpha, CID_HOP_2), you_lines)
-            self.assertIn("cd %s && agy -r %s" % (self.beacon, CID_GOAL), you_lines)
+            self.assertNotIn("cd %s && agy -r %s" % (self.alpha, CID_HOP_2), you_lines)
+            self.assertNotIn("cd %s && agy -r %s" % (self.beacon, CID_GOAL), you_lines)
+            self.assertIn("DONE", you_lines)
+            done_section = out_watch.split("\nDONE\n", 1)[1]
+            self.assertIn("alpha", done_section)
+            self.assertIn("beacon", done_section)
+            self.assertIn("finished at ", done_section)
 
     def test_headless_stalled_or_asking_past_quiet_not_dropped_by_gone(self):
         # Headless ask_question open for 45 min (> 30m quiet, < 6h horizon, no ps process)

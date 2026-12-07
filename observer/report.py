@@ -40,6 +40,7 @@ RESET = "\x1b[0m"
 HOST_STYLE = {
     "claude": ("\u273b", "*", "\x1b[38;5;208m"),
     "agy": ("\u2726", "+", "\x1b[38;5;75m"),
+    "auggie": ("\u25b2", "^", "\x1b[38;5;43m"),
     "api": ("\u25c8", "$", "\x1b[38;5;141m"),
     "local": ("\u25c9", "o", "\x1b[38;5;114m"),
 }
@@ -70,6 +71,8 @@ def host_badge(session, unicode_ok=True):
         return ("\u273b" if unicode_ok else "*", "exec" if is_exec else "claude")
     if host == "agy":
         return ("\u2726" if unicode_ok else "+", "exec" if is_exec else "agy")
+    if host == "auggie":
+        return ("\u25b2" if unicode_ok else "^", "exec" if is_exec else "auggie")
     if host == "api":
         return ("\u25c8" if unicode_ok else "$", "api")
     if host == "local":
@@ -98,11 +101,11 @@ def paint_badge(session, unicode_ok=True, color=False, width=0):
     return painted + (" " * pad)
 
 
-def host_legend(unicode_ok=True, color=False, prefix="hosts: "):
+def host_legend(unicode_ok=True, color=False, prefix="hosts: ", include_auggie=False):
     """Compact 1-line host badge legend."""
     sep = " \u00b7 " if unicode_ok else " | "
-    items = [paint_badge({"host": h}, unicode_ok=unicode_ok, color=color)
-             for h in ("claude", "agy", "api", "local")]
+    hosts = ("claude", "agy", "auggie", "api", "local") if include_auggie else ("claude", "agy", "api", "local")
+    items = [paint_badge({"host": h}, unicode_ok=unicode_ok, color=color) for h in hosts]
     return prefix + sep.join(items)
 
 
@@ -542,6 +545,24 @@ def fmt_quota_metrics(q):
         return text
     if kind == "local":
         return "active: %d  30m: %d reqs" % (q.get("active") or 0, q.get("reqs_30m") or 0)
+    if kind == "auggie":
+        if not q.get("parsed") or q.get("used_ratio") is None:
+            return "unparsed (run: agentik harness band --refresh --json)"
+        pct = q.get("used_pct") if q.get("used_pct") is not None else (float(q["used_ratio"]) * 100.0)
+        cu, cc = q.get("credits_used"), q.get("credits_ceiling")
+        if cu is not None and cc is not None:
+            cu_s = str(int(cu)) if float(cu).is_integer() else ("%g" % cu)
+            cc_s = str(int(cc)) if float(cc).is_integer() else ("%g" % cc)
+            text = "%s/%s credits (%.0f%%)" % (cu_s, cc_s, pct)
+        elif q.get("credits_remaining") is not None:
+            cr = q["credits_remaining"]
+            cr_s = str(int(cr)) if float(cr).is_integer() else ("%g" % cr)
+            text = "%.0f%% (%s left)" % (pct, cr_s)
+        else:
+            text = "%.0f%%" % pct
+        if q.get("reset_in"):
+            text += " (resets %s)" % q["reset_in"]
+        return text
     parts = []
     if q.get("used_5h_pct") is None:
         parts.append("5h: n/a")
@@ -814,7 +835,8 @@ def table(sessions, verdict_by_sid, now, agents_present, all_sessions=None, show
         out.append("  ".join(cells) + "  " + row[6])
         out.extend(extra.get(i, []))
     if len(rows) > 1:
-        out.append(host_legend(unicode_ok=uok, color=color, prefix="hosts: "))
+        include_aug = any(o.get("host") == "auggie" for o in all_objs)
+        out.append(host_legend(unicode_ok=uok, color=color, prefix="hosts: ", include_auggie=include_aug))
     return [line.rstrip() for line in out]
 
 
