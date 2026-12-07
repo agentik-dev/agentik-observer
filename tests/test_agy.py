@@ -434,7 +434,7 @@ class TestAgySourcesAndVerdicts(AgyFixtureMixin, kit.FixtureCase):
 
         with mock.patch.object(guard, "_open", side_effect=counting_open):
             tx = sources.agy_transcript(tpath)
-        self.assertLessEqual(sum(counted), guard.TAIL_CAP)
+        self.assertLessEqual(sum(counted), guard.TAIL_CAP + guard.HEAD_CAP)
         self.assertIsNotNone(tx["open_ask_question"])
 
 

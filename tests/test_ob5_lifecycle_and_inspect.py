@@ -282,5 +282,91 @@ class TestOpenTabTtyVsDetachedAndInspect(AgyFixtureMixin, kit.FixtureCase):
             self.assertIn("no session matched", err_none)
 
 
+class TestLargeSubagentHeadLineAndHandoverState(AgyFixtureMixin, kit.FixtureCase):
+    """0.7.1: subagent transcripts > 64 KB still read step 0 sender= and ignore stale handover_state."""
+
+    def setUp(self):
+        super().setUp()
+        self.setup_agy_roots()
+        self.write_usage()
+        self.alpha = os.path.join(self.repos, "alpha")
+
+    def test_large_subagent_transcript_reads_head_line_and_resolves_gone(self):
+        cid_sub = "00fa037d-0000-4000-8000-000000000099"
+        self.write_meter(
+            cid_sub, workspace=self.alpha, agent_state="idle",
+            mark="RESPAWN", zone="RESPAWN", handover_state="requested",
+            estimated_tokens=320000, ceiling_tokens=350000, ratio=0.914,
+            updated_at_epoch=NOW - 3600,
+        )
+        rows = [
+            {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+             "created_at": _iso_offset(-4000),
+             "content": "[Message] timestamp=2026-12-07T01:00:00Z sender=%s priority=HIGH Do work." % CID_PARENT},
+        ]
+        step = 1
+        filler = "x" * 2048
+        for i in range(42):
+            rows.append({"step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+                         "created_at": _iso_offset(-3900 + i), "model": "gemini-4-neon-high",
+                         "tool_calls": [{"name": "read_file", "args": {"Path": os.path.join(self.alpha, "a.py")}}]})
+            step += 1
+            rows.append({"step_index": step, "type": "GENERIC", "status": "DONE",
+                         "created_at": _iso_offset(-3900 + i), "content": filler})
+            step += 1
+        rows.append({"step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+                     "created_at": _iso_offset(-3600), "model": "gemini-4-neon-high",
+                     "content": "Completed all work."})
+
+        tpath = self.write_transcript(cid_sub, rows)
+        self.assertGreater(os.path.getsize(tpath), 80 * 1024)
+
+        head = guard.read_head_line(tpath)
+        self.assertIn(CID_PARENT, head)
+
+        tx = sources.agy_transcript(tpath)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx["caller_cid"], CID_PARENT)
+        self.assertEqual(tx["turn_ended_at"], NOW - 3600)
+
+        sessions, _ = sources.gather(
+            os.path.join(self.tmp, "no-session"), os.path.join(self.tmp, "no-relay"),
+            "", NOW, harness_root=self.harness_root, agy_data_dir=self.agy_data,
+        )
+        by_sid = {s["sid"]: s for s in sessions}
+        sub = by_sid[cid_sub]
+        self.assertEqual(sub["parent_cid"], CID_PARENT)
+        self.assertEqual(sub["worker_role"], "subagent")
+
+        v = verdict.decide(sub, NOW)
+        self.assertEqual(v.name, "gone")
+        self.assertEqual(v.why, "subagent completed")
+
+    def test_root_conversation_id_fallback_when_distinct_from_self(self):
+        cid_sub = "23c1f996-0000-4000-8000-000000000088"
+        cid_top = "e7375b23-0000-4000-8000-000000000077"
+        filler = "y" * 2048
+        sub_rows = [{"step_index": 0, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                     "created_at": _iso_offset(-3000), "content": "No sender header here."}]
+        for i in range(1, 40):
+            sub_rows.append({"step_index": i, "type": "GENERIC", "status": "DONE",
+                             "created_at": _iso_offset(-2900 + i), "content": filler})
+        sub_rows.append({
+            "step_index": 40, "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "created_at": _iso_offset(-2500),
+            "content": 'ANTIGRAVITY_SOURCE_METADATA {"rootConversationId": "%s"}' % CID_PARENT,
+        })
+        tpath_sub = self.write_transcript(cid_sub, sub_rows)
+        self.assertEqual(sources.agy_transcript(tpath_sub)["caller_cid"], CID_PARENT)
+
+        top_rows = list(sub_rows[:-1]) + [{
+            "step_index": 40, "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "created_at": _iso_offset(-2500),
+            "content": 'ANTIGRAVITY_SOURCE_METADATA {"rootConversationId": "%s"}' % cid_top,
+        }]
+        tpath_top = self.write_transcript(cid_top, top_rows)
+        self.assertIsNone(sources.agy_transcript(tpath_top)["caller_cid"])
+
+
 if __name__ == "__main__":
     unittest.main()
