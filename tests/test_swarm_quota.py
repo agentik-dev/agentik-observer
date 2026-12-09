@@ -15,6 +15,7 @@ from tests.test_agy import AgyFixtureMixin, _iso_offset
 NOW = kit.NOW
 NOW_ISO = kit.NOW_ISO
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+SGR_RE = re.compile(r"\x1b\[[0-9;]*m")  # color and bold only
 
 CID_COORD = "c1000000-0000-4000-8000-000000000001"
 CID_W_ACTIVE = "c2000000-0000-4000-8000-000000000002"
@@ -273,7 +274,8 @@ class TestHeadlessSwarmAndSubagentHierarchy(AgyFixtureMixin, kit.FixtureCase):
             kids_all = json.loads(out_all_json)["sessions"][0]["children"]
             self.assertEqual(len(kids_all), 5)
 
-            # `watch` renders nested tree with `Visible(Screen) == NO_COLOR` byte-for-byte
+            # `watch` renders nested tree with `Visible(Screen) == NO_COLOR` byte-for-byte; a TTY under
+            # NO_COLOR still redraws (cursor, sync, clear), so both sides are compared stripped
             tty = Terminal()
             with mock.patch.object(watch, "sleep"), mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NO_COLOR", None)
@@ -285,7 +287,8 @@ class TestHeadlessSwarmAndSubagentHierarchy(AgyFixtureMixin, kit.FixtureCase):
                 with contextlib.redirect_stdout(plain_tty):
                     rc_nc = cli.main(["watch", "--ticks", "1"] + hooks)
             self.assertEqual(rc_nc, 0)
-            self.assertEqual(strip_ansi(tty.getvalue()), plain_tty.getvalue())
+            self.assertEqual(strip_ansi(tty.getvalue()), strip_ansi(plain_tty.getvalue()))
+            self.assertIsNone(SGR_RE.search(plain_tty.getvalue()))  # no color and no bold under NO_COLOR
             self.assertIn("@builder (%s)" % CID_W_ACTIVE[:8], plain_tty.getvalue())
             self.assertNotIn(CID_W_KILLED[:8], plain_tty.getvalue())
 
@@ -631,7 +634,8 @@ class TestMultiBucketQuotasAndAsyncRefresh(AgyFixtureMixin, kit.FixtureCase):
             self.assertEqual(qmap["claude_agy"]["band"], "reserve")
             self.assertEqual(qmap["claude_code"]["band"], "conserve")
 
-            # Watch renders USAGE / QUOTA with `Visible(Screen) == NO_COLOR`
+            # Watch renders USAGE / QUOTA with `Visible(Screen) == NO_COLOR`; a TTY under NO_COLOR
+            # still redraws (cursor, sync, clear), so both sides are compared stripped
             tty = Terminal()
             with mock.patch.object(watch, "sleep"), mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NO_COLOR", None)
@@ -641,7 +645,8 @@ class TestMultiBucketQuotasAndAsyncRefresh(AgyFixtureMixin, kit.FixtureCase):
             with mock.patch.object(watch, "sleep"), mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
                 with contextlib.redirect_stdout(nc):
                     self.assertEqual(cli.main(["watch", "--ticks", "1"] + hooks), 0)
-            self.assertEqual(strip_ansi(tty.getvalue()), nc.getvalue())
+            self.assertEqual(strip_ansi(tty.getvalue()), strip_ansi(nc.getvalue()))
+            self.assertIsNone(SGR_RE.search(nc.getvalue()))  # no color and no bold under NO_COLOR
             self.assertIn("USAGE / QUOTA", nc.getvalue())
 
     def test_null_five_hour_window_renders_na_never_zero(self):

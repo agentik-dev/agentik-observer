@@ -14,6 +14,7 @@ from tests.test_agy import AgyFixtureMixin, _iso_offset
 NOW = kit.NOW
 NOW_ISO = kit.NOW_ISO
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+SGR_RE = re.compile(r"\x1b\[[0-9;]*m")  # color and bold only
 
 
 class Terminal(io.StringIO):
@@ -468,7 +469,8 @@ class TestApiAndLocalLaneQuotas(AgyFixtureMixin, kit.FixtureCase):
                                                              "spent_month_usd": 23.5, "month_ceiling_usd": 200.0}})
         self.assertEqual(next(q for q in q_reserve if q["id"] == "api_lane")["band"], "reserve")
 
-        # `watch` renders USAGE / QUOTA with `Visible(Screen) == NO_COLOR` byte-for-byte
+        # `watch` renders USAGE / QUOTA with `Visible(Screen) == NO_COLOR` byte-for-byte; a TTY under
+        # NO_COLOR still redraws (cursor, sync, clear), so both sides are compared stripped
         tty = Terminal()
         with mock.patch.object(watch, "sleep"), mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NO_COLOR", None)
@@ -478,7 +480,8 @@ class TestApiAndLocalLaneQuotas(AgyFixtureMixin, kit.FixtureCase):
         with mock.patch.object(watch, "sleep"), mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             with contextlib.redirect_stdout(nc):
                 self.assertEqual(cli.main(["watch", "--ticks", "1"] + hooks), 0)
-        self.assertEqual(strip_ansi(tty.getvalue()), nc.getvalue())
+        self.assertEqual(strip_ansi(tty.getvalue()), strip_ansi(nc.getvalue()))
+        self.assertIsNone(SGR_RE.search(nc.getvalue()))  # no color and no bold under NO_COLOR
         self.assertIn("api-lane", nc.getvalue())
         self.assertIn("local-lane", nc.getvalue())
 

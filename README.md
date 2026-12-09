@@ -87,7 +87,7 @@ TOOLS
 ```
 
 When the header's two parts pass the width, as here on a pipe's 100 columns, `read N · every S s · Ctrl-C stops` goes on the next line, right-aligned; TOOLS prints one line per distinct sighting.
-On a TTY the screen is cleared and redrawn, the block names bold, `stuck` red and `waiting on you` yellow; under `NO_COLOR`, or on a pipe, there are no escapes and a blank line parts the reads.
+On a TTY the screen is cleared and redrawn, the block names bold, `stuck` red and `waiting on you` yellow; under `NO_COLOR` a TTY still clears and redraws, with no color or bold; on a pipe there are no escapes and a blank line parts the reads.
 Every line under a YOU move is its paste line: the exact line to feed in, printed whole and never cut; the `next:` text is cut to the terminal's width (100 on a pipe).
 Its first read records the baseline, as `report` does; each later read records only what changed: a verdict, a session gone, a new tool sighting. CHANGES shows this run's lines, newest first, at most eight; `watch` never reads the record.
 A `busy`, `idle` or `waiting on a helper` session is recorded when its verdict's name changes; any other when its name or its why does, with the ages the verdict wrote masked (`verdict.AGE_RE`), so the clock alone records nothing while a charter's own `5 min` turned `50 min` does.

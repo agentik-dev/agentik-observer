@@ -4,11 +4,14 @@ Each test runs the verb in process with `--ticks` and `watch.sleep` patched; a
 mutation between two reads happens in the patched sleep, on the fixture copy.
 """
 import contextlib
+import gc
 import io
 import json
 import os
 import re
 import shlex
+import shutil
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -153,6 +156,82 @@ class TestWatch(kit.FixtureCase):
         glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
         self.assertEqual(" ".join(block(second, "CHANGES")[0].split()),
                          "%s 12:05 %s alpha/7c140b88 stuck: missed wake \u2192 gone" % (dot, glyph))
+
+    def spy_runs(self, *argv, between=None, ticks=5):
+        """Run watch with `watch.tick` spied on; returns the run's state after each read, and the output."""
+        real_tick = watch.tick
+        held = []
+
+        def spy(args, now, previous, run=None):
+            out = real_tick(args, now, previous, run)
+            held.append({"hosts": dict(run.get("hosts") or {}), "snapshot": run.get("snapshot")})
+            return out
+
+        with mock.patch.object(watch, "tick", spy):
+            code, out, err, _calls = self.watch(*argv, between=between, ticks=ticks)
+        self.assertEqual(code, 0, err)
+        return held, out
+
+    def test_a_reads_snapshot_never_holds_the_one_before_it(self):
+        """mem1: `shown` copied the whole run, its earlier snapshot too, a chain as long as the run."""
+        held, _out = self.spy_runs(ticks=5)
+        self.assertEqual(len(held), 5)
+        for state in held:
+            self.assertNotIn("snapshot", state["snapshot"]["shown"])
+
+    def test_the_host_map_forgets_a_session_a_read_after_it_left(self):
+        """mem1: the map held every sid since the start; now this read's and the previous read's."""
+        gone = kit.sid("stuck-nowake")
+
+        def vanish():
+            with open(self.ps_path, "w", encoding="utf-8") as fh:
+                fh.write("".join(line for line in self.ps_text.splitlines(True) if " 5892 " not in line))
+            shutil.rmtree(self.session_dir("stuck-nowake"))
+
+        held, out = self.spy_runs("--every", "300", between=[vanish, lambda: None], ticks=3)
+        self.assertIn(gone, held[0]["hosts"])
+        self.assertIn(gone, held[1]["hosts"], "the previous read's sid, for this read's gone line")
+        self.assertNotIn(gone, held[2]["hosts"])
+        self.assertNotIn(gone, [s["sid"] for s in held[1]["snapshot"]["shown"]["all_sessions"]])
+        uok = report.unicode_ok()
+        dot = "·" if uok else "."
+        glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
+        self.assertEqual(" ".join(block(screens(out)[1], "CHANGES")[0].split()),
+                         "%s 12:05 %s alpha/7c140b88 stuck: missed wake → gone" % (dot, glyph))
+
+    def test_the_memory_a_run_keeps_stays_flat(self):
+        """mem1: from read 10 to read 30 the run keeps under 512 KB more.
+
+        Measured on these fixtures: before the chain was cut, about 214 KB a
+        read, 4.08 MB across these 20 reads; after it, 24 to 28 KB across
+        them, caches settling. Each measure follows a `gc.collect()`, so garbage
+        not yet collected is not counted, and the screens go to a sink that
+        keeps nothing, so the captured output is not counted either.
+        """
+        class Sink(io.StringIO):
+            def write(self, text):
+                return len(text)
+
+        real_tick = watch.tick
+        traced = []
+
+        def spy(args, now, previous, run=None):
+            out = real_tick(args, now, previous, run)
+            gc.collect()
+            traced.append(tracemalloc.get_traced_memory()[0])
+            return out
+
+        tracemalloc.start()
+        try:
+            with mock.patch.object(watch, "tick", spy), mock.patch.object(watch, "sleep", lambda _s: None), \
+                    contextlib.redirect_stdout(Sink()), contextlib.redirect_stderr(Sink()):
+                code = cli.main(["watch", "--ticks", "30"] + self.hooks())
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(traced), 30)
+        kept = traced[29] - traced[9]
+        self.assertLess(kept, 512 * 1024, "read 10 to read 30 kept %.1f KB" % (kept / 1024))
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
@@ -482,6 +561,28 @@ class TestScreen(unittest.TestCase):
         out = watch.screen([], {}, [], [], None, kit.NOW, meta, 100, False)
         self.assertEqual(out[out.index("TOOLS") + 1:], [" chain gamma stalled at RESPAWN: written 11:20 (39 min), no restart"])
 
+    def test_on_one_surface_a_colored_screen_stripped_is_the_no_color_screen_header_included(self):
+        # The header's form follows the surface (a TTY, the interactive view), never color.
+        sessions = [{"sid": "%08d-0000-4000-8000-000000000000" % n, "repo_name": "repo%d" % n, "helpers": []}
+                    for n in range(3)]
+        verdicts = {s["sid"]: verdict.Verdict(name, "", "", [], [])
+                    for s, name in zip(sessions, ("stuck", "waiting on you", "busy"))}
+        ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        surfaces = (("pipe", io.StringIO(), False), ("tty", Terminal(), False), ("interactive", io.StringIO(), True))
+        heads = {}
+        for name, stdout, interactive in surfaces:
+            meta = {"reads": 1, "every": 60, "tools": [], "earlier": [], "unicode_ok": True,
+                    "interactive": interactive}
+            with self.subTest(surface=name), mock.patch.object(watch.sys, "stdout", stdout):
+                colored = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, True)
+                plain = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, False)
+                self.assertNotEqual(colored, plain)  # the colored screen carries escapes
+                self.assertEqual([ansi.sub("", line) for line in colored], plain)
+                heads[name] = plain[0]
+        self.assertIn("3 sessions", heads["pipe"])
+        self.assertNotIn("3 sessions", heads["tty"])  # a TTY takes the compact glyph summary
+        self.assertNotIn("3 sessions", heads["interactive"])
+
     def test_an_empty_live_set_keeps_the_headers_dot(self):
         head = watch.screen([], {}, [], [], None, kit.NOW, {"reads": 1, "every": 60}, 100, False)[0]
         self.assertIn("0 sessions \u00b7 nothing stuck", head)
@@ -611,6 +712,49 @@ class TestWatchHeadline(kit.FixtureCase):
         for screen in shown[1:]:
             self.assertTrue(screen.startswith("Observer "), "each clear opens a screen")
             self.assertEqual(screen.splitlines()[-1], "watch: headline.json was not written: disk full")
+
+
+class TestHeapMove(kit.FixtureCase):
+    """mem1: past `HEAP_GROWTH` times read 5's allocated blocks, YOU carries a restart move."""
+
+    def run_watch(self, blocks, ticks=7):
+        """Run watch, `sys.getallocatedblocks` giving `blocks[n]` at read n + 1; the YOU blocks, record and headline."""
+        counts = iter(blocks)
+        with mock.patch.object(watch.sys, "getallocatedblocks", side_effect=lambda: next(counts)), \
+                mock.patch.object(watch, "sleep", lambda _s: None):
+            code, out, err = self.cli("watch", "--every", "60", "--ticks", str(ticks), *self.hooks())
+        self.assertEqual(code, 0, err)
+        state = {}
+        for name in ("record.jsonl", "headline.json"):
+            path = os.path.join(self.observer_state, name)
+            with open(path, encoding="utf-8") as fh:
+                state[name] = fh.read()
+            os.remove(path)
+        return [block(screen, "YOU") for screen in screens(out)], state
+
+    def test_the_move_comes_past_the_multiple(self):
+        grown, grown_state = self.run_watch([900, 950, 1000, 1000, 1000, 3999, 4100])
+        moves = [[line for line in you if "heap" in line] for you in grown]
+        self.assertEqual(moves[:6], [[]] * 6, "read 5 sets the baseline; 3999 is under 4 times it")
+        self.assertEqual(len(moves[6]), 1)
+        self.assertIn("own heap grew 4.1x since read 5 - restart: Ctrl-C, then the line below",
+                      " ".join(moves[6][0].split()))
+        self.assertTrue(moves[6][0].split()[1] == "watch", moves[6][0])
+        paste = grown[6][grown[6].index(moves[6][0]) + 1]
+        self.assertEqual(paste.strip(), "agentik-observer watch")
+
+        _flat, flat_state = self.run_watch([1000] * 7)
+        self.assertEqual(grown_state, flat_state, "neither the record nor headline.json carries the move")
+
+    def test_the_move_stays_for_the_rest_of_the_run(self):
+        you, _state = self.run_watch([1000] * 5 + [5000, 1000, 1000], ticks=8)
+        self.assertEqual([any("heap grew 5.0x" in line for line in block_) for block_ in you],
+                         [False] * 5 + [True] * 3)
+
+    def test_no_move_while_the_heap_stays_under_the_multiple(self):
+        you, _state = self.run_watch([1000] * 4 + [1000 + 100 * n for n in range(26)], ticks=30)
+        self.assertEqual(len(you), 30)
+        self.assertFalse(any("heap" in line for block_ in you for line in block_))
 
 
 if __name__ == "__main__":

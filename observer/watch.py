@@ -10,8 +10,9 @@ printed whole on its own line under it), SESSIONS (one line per live session,
 the stuck first, `next:` cut to the width), CHANGES (the record lines this run
 appended, newest first, at most 8) and TOOLS (one line per distinct sighting). No model
 and no tokens. On a TTY the screen is cleared before each draw, the block names
-bold, `stuck` red and `waiting on you` yellow; none of it under `NO_COLOR` or on
-a pipe, where a blank line separates the reads and the width is 100. Ctrl-C
+bold, `stuck` red and `waiting on you` yellow; under `NO_COLOR` a TTY still
+clears and redraws, with no color or bold. On a pipe there is none of it: a
+blank line separates the reads and the width is 100. Ctrl-C
 ends it with one line and exit 0.
 
 The record is the log (section 3.6). The first read appends the baseline, a
@@ -29,6 +30,14 @@ After each read's append it writes `headline.json` (`observer/headline.py`),
 the band's facts, with `fresh_s` max(180, 3 x `--every`); a failed write prints
 its own stderr line after the screen, so a TTY's clear never wipes it, and the
 read still counts, so no record line repeats.
+
+It keeps an eye on its own heap as well, at the cost of one
+`sys.getallocatedblocks()` a read and no child process: read 5, its caches
+settled, sets the baseline, and once a later read counts 4 times that
+(`HEAP_GROWTH`) or more, YOU carries one more move for the rest of the run,
+`watch  own heap grew Nx since read 5`, with `agentik-observer watch`
+to paste after Ctrl-C. The move is the screen's alone: no record line, and
+nothing in `headline.json`.
 
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
@@ -74,6 +83,8 @@ WIDTH = 100
 CHANGES_MAX = 8
 DONE_MAX = 6
 WHY_SHORT = 40
+HEAP_BASE_READ = 5   # the read whose allocated blocks are watch's own baseline, its caches settled
+HEAP_GROWTH = 4      # how many times that baseline makes YOU carry the restart move
 ORDER = ("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
 ARROW = term.GLYPHS_UTF8.transition
 DOT = " %s " % term.GLYPHS_UTF8.note
@@ -423,7 +434,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         return _paint(title, pal["bold"], color)
 
     use_compact = bool(meta["compact"]) if "compact" in meta else (
-        uok and (sys.stdout.isatty() or interactive or color)
+        uok and (sys.stdout.isatty() or interactive)
     )
     if use_compact:
         summary_plain = report.compact_glyph_summary(top_sessions, verdict_by_sid, moves=moves, unicode_ok=uok)
@@ -784,6 +795,28 @@ def done_sessions(sessions, verdicts, now, horizon, limit=DONE_MAX):
     return [s for _at, _sid, s in picked[:limit]]
 
 
+def heap_move(run):
+    """The owner's move when watch's own heap has grown `HEAP_GROWTH` times since read `HEAP_BASE_READ`; else None.
+
+    One `sys.getallocatedblocks()` a read, no child process. The first read at or
+    past `HEAP_BASE_READ` sets `run["heap_base"]`; a later read at or past the
+    multiple sets `run["heap_grown"]`, the largest factor seen, and the move
+    stays for the rest of the run.
+    """
+    blocks = sys.getallocatedblocks()
+    base = run.get("heap_base")
+    if base is None:
+        if run.get("reads", 1) >= HEAP_BASE_READ and blocks > 0:
+            run["heap_base"] = blocks
+    elif blocks >= HEAP_GROWTH * base:
+        run["heap_grown"] = max(run.get("heap_grown") or 0.0, blocks / base)
+    grown = run.get("heap_grown")
+    if not grown:
+        return None
+    text = "watch  own heap grew %.1fx since read %d - restart: Ctrl-C, then the line below" % (grown, HEAP_BASE_READ)
+    return {"rank": 3, "sid": None, "repo": "watch", "text": text, "paste": "agentik-observer watch"}
+
+
 def maybe_refresh_usage(args, harness_root, now, run_state):
     """Spawn a non-blocking daemon refresh of stale `agy-usage.json` or `auggie-usage.json` (`> 180s`) during live `watch`."""
     live_mode = (
@@ -823,7 +856,8 @@ def tick(args, now, previous, run=None):
 
     `run` holds the run's state the screen shows: `reads` (this read's number),
     `every` and `earlier` (the CHANGES lines of the earlier reads, newest first;
-    this read's are put in front). Returns `(verdicts_by_sid, sightings,
+    this read's are put in front), and `hosts` (each sid of this read's sessions
+    and of the previous read's, its host, for the `gone` lines' badges). Returns `(verdicts_by_sid, sightings,
     appended)`, `appended` being the lines added to the record; raises
     ReadFailed, `cli.UsageError`, `guard.GuardError` or OSError when the read or
     the append fails.
@@ -850,9 +884,15 @@ def tick(args, now, previous, run=None):
     if res_data is None and getattr(args, "ps", None) is None:
         res_data = resources.snapshot(now, sessions=sessions, allow_bg=(getattr(args, "ticks", None) is None))
     you_moves = list(moves) + (resources.resource_moves(res_data) if res_data else [])
-    run_hosts = run.setdefault("hosts", {})
+    grown = heap_move(run)  # the screen's alone: never the record nor headline.json
+    if grown:
+        you_moves.append(grown)
+    # this read's sessions and the previous read's sids, the ones a `gone` line names; no more
+    held_hosts = run.get("hosts") or {}
+    run_hosts = {sid: held_hosts[sid] for sid in (previous[0] if previous else ()) if sid in held_hosts}
     for s in sessions:
         run_hosts[s["sid"]] = s.get("host", "claude")
+    run["hosts"] = run_hosts
     failed = None
     try:  # after the append; its own error line, so the read still counts (slice 5 ruling 1b, F8)
         headline.write(headline.facts(top_live, verdicts, moves, now, "watch", headline.watch_fresh_s(run["every"])))
@@ -860,8 +900,9 @@ def tick(args, now, previous, run=None):
         failed = "watch: headline.json was not written: %s" % exc
     mode = run.get("mode") if isinstance(run.get("mode"), term.Mode) else resolve_mode(args)
     run["mode"] = mode
-    shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [],
-                 resources=res_data, all_sessions=sessions, hosts=dict(run_hosts),
+    # every key of `run` but the previous read's snapshot, so no read's snapshot holds the one before it
+    shown = dict({k: v for k, v in run.items() if k != "snapshot"}, tools=sightings,
+                 quotas=meta.get("quotas") or [], resources=res_data, all_sessions=sessions, hosts=dict(run_hosts),
                  mode=mode, unicode_ok=(not mode.ascii))
     done_rows = done_sessions(sessions, verdicts, now, verdict.config()["horizon"])
     run["snapshot"] = {
