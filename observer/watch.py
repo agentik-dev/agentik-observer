@@ -84,7 +84,7 @@ DONE_MAX = 6
 WHY_SHORT = 40
 HEAP_BASE_READ = 5   # the read whose allocated blocks are watch's own baseline, its caches settled
 HEAP_GROWTH = 4      # how many times that baseline makes YOU carry the restart move
-ORDER =("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
+ORDER = ("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
 ARROW = term.GLYPHS_UTF8.transition
 DOT = " %s " % term.GLYPHS_UTF8.note
 LETTER = re.compile(r"^\(([a-z])\) ")
@@ -433,7 +433,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         return _paint(title, pal["bold"], color)
 
     use_compact = bool(meta["compact"]) if "compact" in meta else (
-        uok and (sys.stdout.isatty() or interactive or color)
+        uok and (sys.stdout.isatty() or interactive)
     )
     if use_compact:
         summary_plain = report.compact_glyph_summary(top_sessions, verdict_by_sid, moves=moves, unicode_ok=uok)

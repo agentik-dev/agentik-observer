@@ -561,6 +561,28 @@ class TestScreen(unittest.TestCase):
         out = watch.screen([], {}, [], [], None, kit.NOW, meta, 100, False)
         self.assertEqual(out[out.index("TOOLS") + 1:], [" chain gamma stalled at RESPAWN: written 11:20 (39 min), no restart"])
 
+    def test_on_one_surface_a_colored_screen_stripped_is_the_no_color_screen_header_included(self):
+        # The header's form follows the surface (a TTY, the interactive view), never color.
+        sessions = [{"sid": "%08d-0000-4000-8000-000000000000" % n, "repo_name": "repo%d" % n, "helpers": []}
+                    for n in range(3)]
+        verdicts = {s["sid"]: verdict.Verdict(name, "", "", [], [])
+                    for s, name in zip(sessions, ("stuck", "waiting on you", "busy"))}
+        ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        surfaces = (("pipe", io.StringIO(), False), ("tty", Terminal(), False), ("interactive", io.StringIO(), True))
+        heads = {}
+        for name, stdout, interactive in surfaces:
+            meta = {"reads": 1, "every": 60, "tools": [], "earlier": [], "unicode_ok": True,
+                    "interactive": interactive}
+            with self.subTest(surface=name), mock.patch.object(watch.sys, "stdout", stdout):
+                colored = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, True)
+                plain = watch.screen(sessions, verdicts, [], [], None, kit.NOW, meta, 100, False)
+                self.assertNotEqual(colored, plain)  # the colored screen carries escapes
+                self.assertEqual([ansi.sub("", line) for line in colored], plain)
+                heads[name] = plain[0]
+        self.assertIn("3 sessions", heads["pipe"])
+        self.assertNotIn("3 sessions", heads["tty"])  # a TTY takes the compact glyph summary
+        self.assertNotIn("3 sessions", heads["interactive"])
+
     def test_an_empty_live_set_keeps_the_headers_dot(self):
         head = watch.screen([], {}, [], [], None, kit.NOW, {"reads": 1, "every": 60}, 100, False)[0]
         self.assertIn("0 sessions \u00b7 nothing stuck", head)
