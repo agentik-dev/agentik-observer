@@ -4,12 +4,14 @@ Each test runs the verb in process with `--ticks` and `watch.sleep` patched; a
 mutation between two reads happens in the patched sleep, on the fixture copy.
 """
 import contextlib
+import gc
 import io
 import json
 import os
 import re
 import shlex
 import shutil
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -196,6 +198,40 @@ class TestWatch(kit.FixtureCase):
         glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
         self.assertEqual(" ".join(block(screens(out)[1], "CHANGES")[0].split()),
                          "%s 12:05 %s alpha/7c140b88 stuck: missed wake → gone" % (dot, glyph))
+
+    def test_the_memory_a_run_keeps_stays_flat(self):
+        """mem1: from read 10 to read 30 the run keeps under 512 KB more.
+
+        Measured on these fixtures: before the chain was cut, about 214 KB a
+        read, 4.08 MB across these 20 reads; after it, 24 to 28 KB across
+        them, caches settling. Each measure follows a `gc.collect()`, so garbage
+        not yet collected is not counted, and the screens go to a sink that
+        keeps nothing, so the captured output is not counted either.
+        """
+        class Sink(io.StringIO):
+            def write(self, text):
+                return len(text)
+
+        real_tick = watch.tick
+        traced = []
+
+        def spy(args, now, previous, run=None):
+            out = real_tick(args, now, previous, run)
+            gc.collect()
+            traced.append(tracemalloc.get_traced_memory()[0])
+            return out
+
+        tracemalloc.start()
+        try:
+            with mock.patch.object(watch, "tick", spy), mock.patch.object(watch, "sleep", lambda _s: None), \
+                    contextlib.redirect_stdout(Sink()), contextlib.redirect_stderr(Sink()):
+                code = cli.main(["watch", "--ticks", "30"] + self.hooks())
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(traced), 30)
+        kept = traced[29] - traced[9]
+        self.assertLess(kept, 512 * 1024, "read 10 to read 30 kept %.1f KB" % (kept / 1024))
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
