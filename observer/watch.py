@@ -10,8 +10,9 @@ printed whole on its own line under it), SESSIONS (one line per live session,
 the stuck first, `next:` cut to the width), CHANGES (the record lines this run
 appended, newest first, at most 8) and TOOLS (one line per distinct sighting). No model
 and no tokens. On a TTY the screen is cleared before each draw, the block names
-bold, `stuck` red and `waiting on you` yellow; none of it under `NO_COLOR` or on
-a pipe, where a blank line separates the reads and the width is 100. Ctrl-C
+bold, `stuck` red and `waiting on you` yellow; under `NO_COLOR` a TTY still
+clears and redraws, with no color or bold. On a pipe there is none of it: a
+blank line separates the reads and the width is 100. Ctrl-C
 ends it with one line and exit 0.
 
 The record is the log (section 3.6). The first read appends the baseline, a
