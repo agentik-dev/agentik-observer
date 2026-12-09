@@ -154,6 +154,28 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(" ".join(block(second, "CHANGES")[0].split()),
                          "%s 12:05 %s alpha/7c140b88 stuck: missed wake \u2192 gone" % (dot, glyph))
 
+    def spy_runs(self, *argv, between=None, ticks=5):
+        """Run watch with `watch.tick` spied on; returns the run's state after each read, and the output."""
+        real_tick = watch.tick
+        held = []
+
+        def spy(args, now, previous, run=None):
+            out = real_tick(args, now, previous, run)
+            held.append({"hosts": dict(run.get("hosts") or {}), "snapshot": run.get("snapshot")})
+            return out
+
+        with mock.patch.object(watch, "tick", spy):
+            code, out, err, _calls = self.watch(*argv, between=between, ticks=ticks)
+        self.assertEqual(code, 0, err)
+        return held, out
+
+    def test_a_reads_snapshot_never_holds_the_one_before_it(self):
+        """mem1: `shown` copied the whole run, its earlier snapshot too, a chain as long as the run."""
+        held, _out = self.spy_runs(ticks=5)
+        self.assertEqual(len(held), 5)
+        for state in held:
+            self.assertNotIn("snapshot", state["snapshot"]["shown"])
+
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
             with open(os.path.join(self.session_dir("busy"), "turn-ended.json"), "w", encoding="utf-8") as fh:

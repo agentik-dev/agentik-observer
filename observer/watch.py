@@ -860,8 +860,9 @@ def tick(args, now, previous, run=None):
         failed = "watch: headline.json was not written: %s" % exc
     mode = run.get("mode") if isinstance(run.get("mode"), term.Mode) else resolve_mode(args)
     run["mode"] = mode
-    shown = dict(run, tools=sightings, quotas=meta.get("quotas") or [],
-                 resources=res_data, all_sessions=sessions, hosts=dict(run_hosts),
+    # every key of `run` but the previous read's snapshot, so no read's snapshot holds the one before it
+    shown = dict({k: v for k, v in run.items() if k != "snapshot"}, tools=sightings,
+                 quotas=meta.get("quotas") or [], resources=res_data, all_sessions=sessions, hosts=dict(run_hosts),
                  mode=mode, unicode_ok=(not mode.ascii))
     done_rows = done_sessions(sessions, verdicts, now, verdict.config()["horizon"])
     run["snapshot"] = {
