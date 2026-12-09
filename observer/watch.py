@@ -30,6 +30,14 @@ the band's facts, with `fresh_s` max(180, 3 x `--every`); a failed write prints
 its own stderr line after the screen, so a TTY's clear never wipes it, and the
 read still counts, so no record line repeats.
 
+It keeps an eye on its own heap as well, at the cost of one
+`sys.getallocatedblocks()` a read and no child process: read 5, its caches
+settled, sets the baseline, and once a later read counts 4 times that
+(`HEAP_GROWTH`) or more, YOU carries one more move for the rest of the run,
+`watch  own heap grew Nx since read 5`, with `agentik-observer watch`
+to paste after Ctrl-C. The move is the screen's alone: no record line, and
+nothing in `headline.json`.
+
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
 test hooks. A first read that fails exits 2 as `status` does; a later one,
@@ -74,7 +82,9 @@ WIDTH = 100
 CHANGES_MAX = 8
 DONE_MAX = 6
 WHY_SHORT = 40
-ORDER = ("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
+HEAP_BASE_READ = 5   # the read whose allocated blocks are watch's own baseline, its caches settled
+HEAP_GROWTH = 4      # how many times that baseline makes YOU carry the restart move
+ORDER =("stuck", "limited", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
 ARROW = term.GLYPHS_UTF8.transition
 DOT = " %s " % term.GLYPHS_UTF8.note
 LETTER = re.compile(r"^\(([a-z])\) ")
@@ -784,6 +794,28 @@ def done_sessions(sessions, verdicts, now, horizon, limit=DONE_MAX):
     return [s for _at, _sid, s in picked[:limit]]
 
 
+def heap_move(run):
+    """The owner's move when watch's own heap has grown `HEAP_GROWTH` times since read `HEAP_BASE_READ`; else None.
+
+    One `sys.getallocatedblocks()` a read, no child process. The first read at or
+    past `HEAP_BASE_READ` sets `run["heap_base"]`; a later read at or past the
+    multiple sets `run["heap_grown"]`, the largest factor seen, and the move
+    stays for the rest of the run.
+    """
+    blocks = sys.getallocatedblocks()
+    base = run.get("heap_base")
+    if base is None:
+        if run.get("reads", 1) >= HEAP_BASE_READ and blocks > 0:
+            run["heap_base"] = blocks
+    elif blocks >= HEAP_GROWTH * base:
+        run["heap_grown"] = max(run.get("heap_grown") or 0.0, blocks / base)
+    grown = run.get("heap_grown")
+    if not grown:
+        return None
+    text = "watch  own heap grew %.1fx since read %d - restart: Ctrl-C, then the line below" % (grown, HEAP_BASE_READ)
+    return {"rank": 3, "sid": None, "repo": "watch", "text": text, "paste": "agentik-observer watch"}
+
+
 def maybe_refresh_usage(args, harness_root, now, run_state):
     """Spawn a non-blocking daemon refresh of stale `agy-usage.json` or `auggie-usage.json` (`> 180s`) during live `watch`."""
     live_mode = (
@@ -851,6 +883,9 @@ def tick(args, now, previous, run=None):
     if res_data is None and getattr(args, "ps", None) is None:
         res_data = resources.snapshot(now, sessions=sessions, allow_bg=(getattr(args, "ticks", None) is None))
     you_moves = list(moves) + (resources.resource_moves(res_data) if res_data else [])
+    grown = heap_move(run)  # the screen's alone: never the record nor headline.json
+    if grown:
+        you_moves.append(grown)
     # this read's sessions and the previous read's sids, the ones a `gone` line names; no more
     held_hosts = run.get("hosts") or {}
     run_hosts = {sid: held_hosts[sid] for sid in (previous[0] if previous else ()) if sid in held_hosts}

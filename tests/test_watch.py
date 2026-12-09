@@ -692,5 +692,48 @@ class TestWatchHeadline(kit.FixtureCase):
             self.assertEqual(screen.splitlines()[-1], "watch: headline.json was not written: disk full")
 
 
+class TestHeapMove(kit.FixtureCase):
+    """mem1: past `HEAP_GROWTH` times read 5's allocated blocks, YOU carries a restart move."""
+
+    def run_watch(self, blocks, ticks=7):
+        """Run watch, `sys.getallocatedblocks` giving `blocks[n]` at read n + 1; the YOU blocks, record and headline."""
+        counts = iter(blocks)
+        with mock.patch.object(watch.sys, "getallocatedblocks", side_effect=lambda: next(counts)), \
+                mock.patch.object(watch, "sleep", lambda _s: None):
+            code, out, err = self.cli("watch", "--every", "60", "--ticks", str(ticks), *self.hooks())
+        self.assertEqual(code, 0, err)
+        state = {}
+        for name in ("record.jsonl", "headline.json"):
+            path = os.path.join(self.observer_state, name)
+            with open(path, encoding="utf-8") as fh:
+                state[name] = fh.read()
+            os.remove(path)
+        return [block(screen, "YOU") for screen in screens(out)], state
+
+    def test_the_move_comes_past_the_multiple(self):
+        grown, grown_state = self.run_watch([900, 950, 1000, 1000, 1000, 3999, 4100])
+        moves = [[line for line in you if "heap" in line] for you in grown]
+        self.assertEqual(moves[:6], [[]] * 6, "read 5 sets the baseline; 3999 is under 4 times it")
+        self.assertEqual(len(moves[6]), 1)
+        self.assertIn("own heap grew 4.1x since read 5 - restart: Ctrl-C, then the line below",
+                      " ".join(moves[6][0].split()))
+        self.assertTrue(moves[6][0].split()[1] == "watch", moves[6][0])
+        paste = grown[6][grown[6].index(moves[6][0]) + 1]
+        self.assertEqual(paste.strip(), "agentik-observer watch")
+
+        _flat, flat_state = self.run_watch([1000] * 7)
+        self.assertEqual(grown_state, flat_state, "neither the record nor headline.json carries the move")
+
+    def test_the_move_stays_for_the_rest_of_the_run(self):
+        you, _state = self.run_watch([1000] * 5 + [5000, 1000, 1000], ticks=8)
+        self.assertEqual([any("heap grew 5.0x" in line for line in block_) for block_ in you],
+                         [False] * 5 + [True] * 3)
+
+    def test_no_move_while_the_heap_stays_under_the_multiple(self):
+        you, _state = self.run_watch([1000] * 4 + [1000 + 100 * n for n in range(26)], ticks=30)
+        self.assertEqual(len(you), 30)
+        self.assertFalse(any("heap" in line for block_ in you for line in block_))
+
+
 if __name__ == "__main__":
     unittest.main()
