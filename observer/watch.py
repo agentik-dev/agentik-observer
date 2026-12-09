@@ -823,7 +823,8 @@ def tick(args, now, previous, run=None):
 
     `run` holds the run's state the screen shows: `reads` (this read's number),
     `every` and `earlier` (the CHANGES lines of the earlier reads, newest first;
-    this read's are put in front). Returns `(verdicts_by_sid, sightings,
+    this read's are put in front), and `hosts` (each sid of this read's sessions
+    and of the previous read's, its host, for the `gone` lines' badges). Returns `(verdicts_by_sid, sightings,
     appended)`, `appended` being the lines added to the record; raises
     ReadFailed, `cli.UsageError`, `guard.GuardError` or OSError when the read or
     the append fails.
@@ -850,9 +851,12 @@ def tick(args, now, previous, run=None):
     if res_data is None and getattr(args, "ps", None) is None:
         res_data = resources.snapshot(now, sessions=sessions, allow_bg=(getattr(args, "ticks", None) is None))
     you_moves = list(moves) + (resources.resource_moves(res_data) if res_data else [])
-    run_hosts = run.setdefault("hosts", {})
+    # this read's sessions and the previous read's sids, the ones a `gone` line names; no more
+    held_hosts = run.get("hosts") or {}
+    run_hosts = {sid: held_hosts[sid] for sid in (previous[0] if previous else ()) if sid in held_hosts}
     for s in sessions:
         run_hosts[s["sid"]] = s.get("host", "claude")
+    run["hosts"] = run_hosts
     failed = None
     try:  # after the append; its own error line, so the read still counts (slice 5 ruling 1b, F8)
         headline.write(headline.facts(top_live, verdicts, moves, now, "watch", headline.watch_fresh_s(run["every"])))

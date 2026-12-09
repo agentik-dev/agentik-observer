@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import unittest
 from unittest import mock
 
@@ -175,6 +176,26 @@ class TestWatch(kit.FixtureCase):
         self.assertEqual(len(held), 5)
         for state in held:
             self.assertNotIn("snapshot", state["snapshot"]["shown"])
+
+    def test_the_host_map_forgets_a_session_a_read_after_it_left(self):
+        """mem1: the map held every sid since the start; now this read's and the previous read's."""
+        gone = kit.sid("stuck-nowake")
+
+        def vanish():
+            with open(self.ps_path, "w", encoding="utf-8") as fh:
+                fh.write("".join(line for line in self.ps_text.splitlines(True) if " 5892 " not in line))
+            shutil.rmtree(self.session_dir("stuck-nowake"))
+
+        held, out = self.spy_runs("--every", "300", between=[vanish, lambda: None], ticks=3)
+        self.assertIn(gone, held[0]["hosts"])
+        self.assertIn(gone, held[1]["hosts"], "the previous read's sid, for this read's gone line")
+        self.assertNotIn(gone, held[2]["hosts"])
+        self.assertNotIn(gone, [s["sid"] for s in held[1]["snapshot"]["shown"]["all_sessions"]])
+        uok = report.unicode_ok()
+        dot = "·" if uok else "."
+        glyph = report.host_badge({"host": "claude"}, unicode_ok=uok)[0]
+        self.assertEqual(" ".join(block(screens(out)[1], "CHANGES")[0].split()),
+                         "%s 12:05 %s alpha/7c140b88 stuck: missed wake → gone" % (dot, glyph))
 
     def test_a_tool_sighting_is_appended_only_when_new(self):
         def misshape():
