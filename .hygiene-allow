@@ -17,6 +17,7 @@ history/sessions/*.md: sibling
 decisions/*.md: sibling
 decisions/archive/*: sibling
 decisions/log.jsonl: sibling
+decisions/proposed/*: sibling  # draft ADRs
 .gitattributes: sibling
 .claude/edit-gates: sibling
 
