@@ -11,7 +11,7 @@
 ## Done-ness
 - [x] page written at open: this file; the packet committed first
 - [x] R1 the Node launcher form found; `tests/test_auggie.py` sources tests red at the pin (2 fail, 1 error), green after
-- [ ] R2 the surfaces pinned by tests
+- [x] R2 the surfaces pinned by tests (at the pin: the status table and quota tests green, the watch, report and inspect test red on the Node form)
 - [ ] R3 version 0.10.2
 - [ ] gate: `make check` queued last
 
@@ -19,7 +19,9 @@
 - most of the row landed in 0.9.2; the gap measured at the pin is the Node launcher form
 
 ## Next act
-R2: the surfaces half of `tests/test_auggie.py`.
+R3: version 0.10.2, then the gate.
 
 ## Choices
+- `watch.py` keeps no `HOST_STYLE` of its own: it paints from `report.HOST_STYLE`, so the badge has one source
+- the hosts line names auggie when an Auggie session shows, as at main (the design allows either)
 - a `node` process counts as Auggie when its first non-flag word is a path named `auggie` or one under `@augmentcode/auggie/`; a node flag that takes a value (`--require x`) ends the search, so that form is not found

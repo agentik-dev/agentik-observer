@@ -14,7 +14,7 @@ import re
 import unittest
 from unittest import mock
 
-from observer import guard, roots, sources, verdict
+from observer import guard, report, roots, sources, verdict, watch
 from tests import kit
 
 NOW = sources.parse_iso("2026-10-16T12:00:00Z")
@@ -147,6 +147,66 @@ class TestAuggieSources(AuggieCase):
         by_sid = {s["sid"]: s for s in sessions}
         self.assertEqual(by_sid["aug-b"]["process"]["pid"], 7301)
         self.assertEqual(meta["anonymous_auggies"], 0)
+
+
+class TestAuggieSurfaces(AuggieCase):
+    """R2."""
+
+    def sessions(self):
+        hroot = os.path.join(self.tmp, "harness")
+        self.put_meter(hroot, "aug-s", harness_meter("aug-s", self.beacon, NOW - 30))
+        ps_text = "\n".join([HEAD, " 7401     1       05:00 node /opt/homebrew/bin/auggie --session-id aug-s"])
+        sessions, _meta = self.gather(ps_text, hroot, ttys={7401: "ttys006"})
+        sessions = [s for s in sessions if s["host"] == "auggie"]
+        verdicts = {s["sid"]: verdict.decide(s, NOW) for s in sessions}
+        return sessions, verdicts
+
+    def test_status_table_badge_and_hosts_line(self):
+        sessions, verdicts = self.sessions()
+        self.assertEqual(len(sessions), 1)
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}):
+            plain = report.table(sessions, verdicts, NOW, False, color=False)
+            colored = report.table(sessions, verdicts, NOW, False, color=True)
+        self.assertEqual([strip_ansi(ln) for ln in colored], plain)
+        text = "\n".join(plain)
+        self.assertIn("▲ auggie", text)
+        self.assertIn("hosts: ✻ claude · ✦ agy · ▲ auggie · ◈ api · ◉ local", text)
+        self.assertIn("\x1b[38;5;43m▲ auggie", "\n".join(colored))
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "LC_ALL": "C"}):
+            ascii_lines = report.table(sessions, verdicts, NOW, False, color=False)
+        ascii_text = "\n".join(ascii_lines)
+        self.assertIn("^ auggie", ascii_text)
+        self.assertIn("hosts: * claude | + agy | ^ auggie | $ api | o local", ascii_text)
+
+    def test_watch_report_and_inspect_name_the_session(self):
+        sessions, verdicts = self.sessions()
+        meta = {"reads": 1, "every": 60, "tools": [], "earlier": [], "all_sessions": sessions, "unicode_ok": True}
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}):
+            colored = watch.screen(sessions, verdicts, [], [], None, NOW, meta, 120, True)
+            plain = watch.screen(sessions, verdicts, [], [], None, NOW, meta, 120, False)
+        self.assertEqual([strip_ansi(ln) for ln in colored], plain)
+        self.assertIn("▲ auggie", "\n".join(plain))
+        self.assertIn("▲ auggie", "\n".join(ln for ln in plain if "hosts:" in ln))
+
+        rep = "\n".join(report.lines(sessions, verdicts, [], NOW - 3600, NOW))
+        self.assertIn("beacon", rep)
+
+        ins = "\n".join(report.inspect_lines(sessions, verdicts, {}, {}, NOW))
+        self.assertIn("Host: auggie", ins)
+        self.assertIn("ttys006", ins)
+
+    def test_quota_row_only_when_the_usage_file_is_present(self):
+        hroot = os.path.join(self.tmp, "harness-q")
+        os.makedirs(hroot)
+        before = sources.quotas(hroot, [], NOW)
+        self.assertFalse([q for q in before if q["id"] == "auggie"])
+        with open(os.path.join(hroot, "auggie-usage.json"), "w", encoding="utf-8") as fh:
+            json.dump({"available": True, "parsed": True, "source": "cli", "credits_used": 500.0,
+                       "credits_ceiling": 2000.0, "credits_remaining": 1500.0, "used_ratio": 0.25,
+                       "updated_at_epoch": NOW - 30}, fh)
+        after = sources.quotas(hroot, [], NOW)
+        self.assertEqual([q for q in after if q["id"] != "auggie"], before)
+        self.assertEqual(len([q for q in after if q["id"] == "auggie"]), 1)
 
 
 if __name__ == "__main__":
