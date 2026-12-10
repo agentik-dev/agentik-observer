@@ -12,14 +12,14 @@
 - [x] page written at open: this file; the packet committed first
 - [x] R1 the Node launcher form found; `tests/test_auggie.py` sources tests red at the pin (2 fail, 1 error), green after
 - [x] R2 the surfaces pinned by tests (at the pin: the status table and quota tests green, the watch, report and inspect test red on the Node form)
-- [ ] R3 version 0.10.2
+- [x] R3 version 0.10.2 (the repo has no `stamp` target); `tests/run.py` 440 OK under /usr/bin/python3
 - [ ] gate: `make check` queued last
 
 ## Handover
 - most of the row landed in 0.9.2; the gap measured at the pin is the Node launcher form
 
 ## Next act
-R3: version 0.10.2, then the gate.
+The gate: `make check` queued last; its id goes in the hand-back.
 
 ## Choices
 - `watch.py` keeps no `HOST_STYLE` of its own: it paints from `report.HOST_STYLE`, so the badge has one source
