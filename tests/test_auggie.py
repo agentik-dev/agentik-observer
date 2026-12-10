@@ -107,6 +107,24 @@ class TestAuggieSources(AuggieCase):
             self.assertFalse(row["claude"], row["pid"])
             self.assertFalse(row["agy"], row["pid"])
 
+    def test_a_value_taking_node_flag_ends_the_search(self):
+        ps_text = "\n".join([
+            HEAD,
+            " 7151     1       00:05 node -e auggie",
+            " 7152     1       00:05 node -p auggie",
+            " 7153     1       00:05 node -r /x/node_modules/@augmentcode/auggie/register.js /srv/app/server.js",
+            " 7154     1       00:05 node --require /x/node_modules/@augmentcode/auggie/register.js /srv/app/server.js",
+            " 7155     1       00:05 node --max-old-space-size=4096 /opt/homebrew/bin/auggie --session-id aug-m",
+            " 7156     1       00:05 nodejs /usr/bin/auggie --session-id aug-d",
+        ])
+        rows = {r["pid"]: r for r in sources.processes(ps_text)}
+        for pid in (7151, 7152, 7153, 7154):
+            self.assertFalse(rows[pid]["auggie"], pid)
+        self.assertTrue(rows[7155]["auggie"])
+        self.assertEqual(rows[7155]["sid"], "aug-m")
+        self.assertTrue(rows[7156]["auggie"])
+        self.assertEqual(rows[7156]["sid"], "aug-d")
+
     def test_meter_under_xdg_state_home_in_the_harness_shape(self):
         xdg = os.path.join(self.tmp, "xdg")
         env = dict(os.environ)

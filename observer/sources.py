@@ -51,7 +51,10 @@ AUGGIE_VALUED = ("--session-id", "--conversation-id", "--resume", "-r", "--model
 AUGGIE_NON_SESSION_FLAGS = frozenset({"--version", "-v", "--help", "-h"})
 AUGGIE_NON_SESSION_SUBCMDS = frozenset({"login", "logout", "mcp"})
 # Auggie ships as a Node script, so `ps` shows `node [node flags] <path>/auggie ...`.
-NODE_PROG = re.compile(r"^node(\d+)?$")
+NODE_PROG = re.compile(r"^node(js|\d+)?$")
+# A node flag whose value is the next word: the search for the script ends at it.
+NODE_VALUED_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-r", "--require", "--import",
+                               "--loader", "-C", "--conditions"})
 AUGGIE_PACKAGE_PART = "/@augmentcode/auggie/"
 AGY_MARKS = ("OK", "CHECKPOINT", "RESPAWN")
 AGY_WAITING_STATUSES = ("WAITING", "WAITING_FOR_USER", "WAITING_APPROVAL", "PENDING_APPROVAL", "PENDING")
@@ -197,6 +200,8 @@ def _stamp(path, errors, keys=("at",)):
 def _node_auggie(words):
     """The arguments after the script when `words` (a `node` process's, its program dropped) run Auggie, else None."""
     for i, word in enumerate(words):
+        if word in NODE_VALUED_FLAGS:
+            return None
         if word.startswith("-"):
             continue
         if os.path.basename(word) == "auggie" or AUGGIE_PACKAGE_PART in word:
