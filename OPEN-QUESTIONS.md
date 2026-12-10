@@ -28,5 +28,3 @@ These were reversible, so the sitting that met each one decided it and logged it
 - 2026-10-31, sitting 13: a charter's own `WAITING` line that names a five-hour wait is reported as written, since the session plugin's charter check refuses that line and the observer does not rewrite what a sitting said
 
 ## Answered
-
-- 4. What the observer is at rest: A watch window (2026-10-16; the owner's word, given in the observer session on 2026-10-16 at 20:04 through the selector and recorded in history/sittings/2026-10-16-3-observer.md)

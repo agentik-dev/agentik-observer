@@ -8,11 +8,11 @@ agentik-observer watches open Claude Code sessions and reports their progress. I
 - This repo is open source, so no private metadata is stored in it; private context lives in the suite's management repo, agentik-hq.
 
 <!-- BEGIN GENERATED: decisions -->
-Generated from `DECISIONS.md` by `agentik decisions render`; edit the ledger and rerun it, never this block.
+Generated from `decisions/` by `agentik decisions render`; change a rule with `agentik decisions propose`, never by editing this block or `DECISIONS.md`.
 
-1. **A lightweight watcher over open sessions.** agentik-observer keeps track of the owner's open Claude Code sessions and makes sure they are making progress: what each did, what it waits on, and whether it is stuck. It is lightweight. Once it works, it is the owner's observer over their long-running sessions. (2026-10-16)
+- 1.0 agentik-observer keeps track of the owner's open Claude Code sessions and makes sure they are making progress: what each did, what it waits on, and whether it is stuck. It is lightweight. Once it works, it is the owner's observer over their long-running sessions.
 
-The other entries in force, one line each; `agentik decisions show N` reads one.
+The other ADRs in force, one line each; `agentik decisions show N` reads one.
 
 - 2 Clean enough to go public (The shape)
 - 3 A Fable designer with Opus helpers (The shape)
