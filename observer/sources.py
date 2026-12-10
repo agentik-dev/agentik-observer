@@ -50,6 +50,9 @@ AUGGIE_VALUED = ("--session-id", "--conversation-id", "--resume", "-r", "--model
                  "--output-format", "--input-format", "--print-file")
 AUGGIE_NON_SESSION_FLAGS = frozenset({"--version", "-v", "--help", "-h"})
 AUGGIE_NON_SESSION_SUBCMDS = frozenset({"login", "logout", "mcp"})
+# Auggie ships as a Node script, so `ps` shows `node [node flags] <path>/auggie ...`.
+NODE_PROG = re.compile(r"^node(\d+)?$")
+AUGGIE_PACKAGE_PART = "/@augmentcode/auggie/"
 AGY_MARKS = ("OK", "CHECKPOINT", "RESPAWN")
 AGY_WAITING_STATUSES = ("WAITING", "WAITING_FOR_USER", "WAITING_APPROVAL", "PENDING_APPROVAL", "PENDING")
 AGY_APPROVAL_STATUSES = ("WAITING_FOR_USER", "WAITING_APPROVAL", "PENDING_APPROVAL")
@@ -191,6 +194,17 @@ def _stamp(path, errors, keys=("at",)):
 
 # ---- processes -------------------------------------------------------------
 
+def _node_auggie(words):
+    """The arguments after the script when `words` (a `node` process's, its program dropped) run Auggie, else None."""
+    for i, word in enumerate(words):
+        if word.startswith("-"):
+            continue
+        if os.path.basename(word) == "auggie" or AUGGIE_PACKAGE_PART in word:
+            return words[i + 1:]
+        return None
+    return None
+
+
 def _cli_args(words, valued):
     """(options, prompt) of a claude or agy command line after its program word."""
     options, i = {}, 0
@@ -283,6 +297,11 @@ def processes(ps_text):
     for row in rows:
         words = row["command"].split()
         prog = os.path.basename(words[0])
+        args = words[1:]
+        if NODE_PROG.match(prog):
+            node_args = _node_auggie(args)
+            if node_args is not None:
+                prog, args = "auggie", node_args
         if prog == "claude":
             options, prompt = _claude_args(words[1:])
             first_word = prompt.split()[0] if prompt else ""
@@ -318,7 +337,7 @@ def processes(ps_text):
                         "resumed": "--resume" in options or "-r" in options,
                         "prompt": prompt, "loop": None, "glob": None, "launcher": None})
         elif prog == "auggie":
-            options, prompt = _cli_args(words[1:], AUGGIE_VALUED)
+            options, prompt = _cli_args(args, AUGGIE_VALUED)
             first_word = prompt.split()[0] if prompt else ""
             if any(flag in options for flag in AUGGIE_NON_SESSION_FLAGS):
                 continue
