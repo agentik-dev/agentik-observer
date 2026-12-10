@@ -13,6 +13,13 @@ OPEN-QUESTIONS.md: sibling
 history/sessions/*.md: sibling
 .hygiene-allow: sibling
 
+# The format-2 ledger, written by `agentik decisions migrate --import`, names the ledger tool and its verbs.
+decisions/*.md: sibling
+decisions/archive/*: sibling
+decisions/log.jsonl: sibling
+.gitattributes: sibling
+.claude/edit-gates: sibling
+
 # The generated block's first line, written by `agentik decisions render`, names the tool by its old short name.
 CLAUDE.md: renamed
 
