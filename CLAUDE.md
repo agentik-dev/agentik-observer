@@ -10,12 +10,12 @@ agentik-observer watches open Claude Code sessions and reports their progress. I
 <!-- BEGIN GENERATED: decisions -->
 Generated from `decisions/` by `agentik decisions render`; change a rule with `agentik decisions propose`, never by editing this block or `DECISIONS.md`.
 
-- 1.0 agentik-observer keeps track of the owner's open Claude Code sessions and makes sure they are making progress: what each did, what it waits on, and whether it is stuck. It is lightweight. Once it works, it is the owner's observer over their long-running sessions.
+- 1.1 `agentik-observer status` MUST print one row per live session with its verdict and evidence.
+- 1.2 The `guard` module's `write`, `append` and `make_dir` MUST refuse a path outside the observer's own state root.
+- 1.3 `guard.run` MUST refuse to start any program outside `guard.PROGRAMS`.
 
 The other ADRs in force, one line each; `agentik decisions show N` reads one.
 
-- 2 Clean enough to go public (The shape)
-- 3 A Fable designer with Opus helpers (The shape)
 - 4 What the observer is at rest (The shape)
 - 5 The watch window is a live screen (The shape)
 - 6 A band above every session's prompt (The shape)
