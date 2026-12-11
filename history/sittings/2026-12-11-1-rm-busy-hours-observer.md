@@ -12,7 +12,7 @@
 - [x] page written at open: this file; the packet committed first
 - [x] R3 the demand cases out of `tests/test_verdict.py`: the fixture's `demand`, two band tests, the band name path; 93 OK at main's code
 - [x] R1 `sources._demand` out; `session_band` holds no `demand` or `at` (only `band_part` read `at`); `TestSessionBandDemand` red at main's code, green after
-- [ ] R2 `verdict.band_part` out
+- [x] R2 `verdict.band_part` out with its use in `week_ev` and the limited move; `DAY` and `day_hhmm` (its only users) out; `TestWindowModeNoBandWords` red at main's code, green after; 441 OK
 - [ ] R4 docs, the NICE_TO_HAVE row, version 0.10.3
 - [ ] gate: `make check` queued last
 
@@ -20,7 +20,8 @@
 - R3 lands before R1: once `session_band` drops `demand` the old band assertions would read red
 
 ## Next act
-R2: `band_part` out; its test was red at main's code.
+R4: the docs, the NICE_TO_HAVE row, version 0.10.3.
 
 ## Choices
-- none yet
+- `week_ev(band, now)` keeps its signature, `now` unused, so its two callers stay as they are
+- `DAY` and `day_hhmm` go with `band_part`, their only reader

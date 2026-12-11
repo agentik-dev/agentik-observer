@@ -541,6 +541,20 @@ class TestWindowMode(WindowModeBase):
         self.assertNotIn("waits on", moves[0]["text"])
 
 
+class TestWindowModeNoBandWords(WindowModeBase):
+    """A `none` entry that still carries the session tool's old busy-hours `demand` prints no band words."""
+
+    def test_an_old_demand_leaves_the_week_and_no_band(self):
+        for demand in ({"band": "best", "until": "2026-10-16T20:00:00+00:00", "next": {}},
+                       {"band": "good", "until": "2026-10-18T09:00:00+00:00"}):
+            self.put_none(demand=demand)
+            v, moves = self.read()
+            self.assertTrue(moves[0]["text"].endswith(
+                "hit rate_limit; it waits on the reset (week resets 13:00) or a model switch"), moves[0]["text"])
+            self.assertIn("week resets 13:00, 7d 62%", [e["line"] for e in v.evidence])
+            self.assertNotIn("band ", json.dumps([moves, v.evidence]))
+
+
 class TestWindowModeNight(WindowModeBase):
     RELAY = "relay-stopped"
 
