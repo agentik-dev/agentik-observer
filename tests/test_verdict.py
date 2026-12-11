@@ -456,8 +456,7 @@ class WindowModeBase(kit.FixtureCase):
     """agentik-hq's ask of 2026-10-30: each session its own login's reset, and a `none` login's reading."""
     WEEK = "2026-10-22T13:00:00+00:00"
     NONE = {"P": None, "peak": None, "room": None, "P7": 62.0, "ceiling_7d": 97, "resetsAt": WEEK, "until": WEEK,
-            "bound": "seven_day", "running": 3, "mode": "observe", "at": kit.NOW_ISO, "window": "none",
-            "demand": {"band": "best", "until": "2026-10-16T20:00:00+00:00", "next": {}}}
+            "bound": "seven_day", "running": 3, "mode": "observe", "at": kit.NOW_ISO, "window": "none"}
 
     def put_band(self, value):
         with open(os.path.join(self.session_root, "admission", "band.json"), "w", encoding="utf-8") as fh:
@@ -501,13 +500,13 @@ class TestWindowMode(WindowModeBase):
         _v, moves = self.read()
         self.assertIn("(resets 13:00)", moves[0]["text"])
 
-    def test_none_reads_against_the_week_with_the_band(self):
+    def test_none_reads_against_the_week(self):
         self.put_none()
         v, moves = self.read()
         self.assertEqual(verdict.label(v), "limited: rate_limit")
         self.assertTrue(moves[0]["text"].endswith(
-            "hit rate_limit; it waits on the reset (week resets 13:00) or a model switch; band best to 20:00"))
-        self.assertIn("week resets 13:00, 7d 62%, band best to 20:00", [e["line"] for e in v.evidence])
+            "hit rate_limit; it waits on the reset (week resets 13:00) or a model switch"))
+        self.assertIn("week resets 13:00, 7d 62%", [e["line"] for e in v.evidence])
 
     def test_none_a_null_p_is_never_zero(self):
         self.put_none()
@@ -517,29 +516,14 @@ class TestWindowMode(WindowModeBase):
         self.assertNotIn("resetsAt", words)
         self.assertNotIn("5h", words)
 
-    def test_a_band_past_its_end_or_null_shows_none(self):
-        for until in ("2026-10-16T11:00:00+00:00", kit.NOW_ISO, None):
-            self.put_none(demand={"band": "best", "until": until})
-            v, moves = self.read()
-            self.assertTrue(moves[0]["text"].endswith("(week resets 13:00) or a model switch"), until)
-            self.assertIn("week resets 13:00, 7d 62%", [e["line"] for e in v.evidence])
-
-    def test_a_band_past_a_day_of_its_write_names_its_day(self):
-        self.put_none(demand={"band": "good", "until": "2026-10-18T09:00:00+00:00"})
-        _v, moves = self.read()
-        self.assertTrue(moves[0]["text"].endswith("; band good to Sun 09:00"), moves[0]["text"])
-
-    def test_a_figure_or_band_name_it_cannot_print_is_left_out(self):
+    def test_a_figure_it_cannot_print_is_left_out(self):
         for p7 in (10 ** 400, float("nan"), float("inf"), True, "62"):
             self.put_none(P7=p7)
             v, _moves = self.read()
-            self.assertIn("week resets 13:00, band best to 20:00", [e["line"] for e in v.evidence], p7)
-        self.put_none(demand={"band": "\ud800", "until": "2026-10-16T20:00:00+00:00"})
-        _v, moves = self.read()
-        self.assertTrue(moves[0]["text"].endswith("(week resets 13:00) or a model switch"))
+            self.assertIn("week resets 13:00", [e["line"] for e in v.evidence], p7)
 
     def test_none_with_no_reset_names_the_week(self):
-        self.put_none(resetsAt=None, until=None, demand=None, P7=None)
+        self.put_none(resetsAt=None, until=None, P7=None)
         v, moves = self.read()
         self.assertTrue(moves[0]["text"].endswith("hit rate_limit; it waits on the week's reset or a model switch"))
         self.assertEqual(len(v.evidence), 1)
@@ -573,7 +557,7 @@ class TestWindowModeNight(WindowModeBase):
         v, moves = self.read("busy")
         self.assertEqual(verdict.label(v), "limited: usage-limit")
         self.assertIn("(week resets 13:00)", moves[0]["text"])
-        self.assertIn("week resets 13:00, 7d 62%, band best to 20:00", [e["line"] for e in v.evidence])
+        self.assertIn("week resets 13:00, 7d 62%", [e["line"] for e in v.evidence])
 
 
 class TestTail(kit.FixtureCase):
