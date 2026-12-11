@@ -556,23 +556,12 @@ def _printable(text):
     return True
 
 
-def _demand(entry):
-    """A `none` entry's `demand` as `{band, until}`, `until` an epoch; None without a name and a time."""
-    demand = entry.get("demand")
-    if not isinstance(demand, dict):
-        return None
-    name, until = demand.get("band"), parse_iso(demand.get("until"))
-    if not isinstance(name, str) or not name or not _printable(name) or until is None:
-        return None
-    return {"band": name, "until": until}
-
-
 def session_band(bnd, sid):
     """The band one session reads, `{path, resets_at}`; None with no band file. `accounts[sessions[sid]]`
     when both are there and it is an object, else the top level, as the session plugin's `session_band`
     reads it. An entry with no reset shows none: the top level is another login's. A `none` entry also
-    carries `window`, `p7`, `at` and `demand`, and its `until` comes first as on the session line; its
-    `P`, `peak` and `room` are null and nothing here reads them."""
+    carries `window` and `p7`, and its `until` comes first as on the session line; its `P`, `peak` and
+    `room` are null, and its `at` and any key an older session tool wrote, nothing here reads."""
     if bnd is None:
         return None
     value = bnd["value"]
@@ -585,8 +574,7 @@ def session_band(bnd, sid):
     if entry.get("window") == NO_WINDOW:
         until = parse_iso(entry.get("until"))
         out.update({"window": NO_WINDOW, "resets_at": until if until is not None else out["resets_at"],
-                    "p7": _figure(entry.get("P7")),
-                    "at": parse_iso(entry.get("at")), "demand": _demand(entry)})
+                    "p7": _figure(entry.get("P7"))})
     return out
 
 
