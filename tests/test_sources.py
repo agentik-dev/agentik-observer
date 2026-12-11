@@ -476,5 +476,24 @@ class TestGather(kit.FixtureCase):
         self.assertIsNone(sessions[kit.sid("waiting-you-question")]["charter"])
 
 
+class TestSessionBandDemand(unittest.TestCase):
+    """An old band.json entry that still carries the busy-hours `demand` reads as before for every other
+    key and never errs; the result holds no `demand` and no `at`."""
+    WEEK = "2026-10-22T13:00:00+00:00"
+    OLD = ({"band": "best", "until": "2026-10-16T20:00:00+00:00", "next": {}}, "best", None,
+           {"band": "\ud800", "until": "not a time"}, {"until": 5}, [], 7)
+
+    def read(self, demand):
+        entry = {"P": None, "P7": 62.0, "resetsAt": self.WEEK, "until": self.WEEK, "window": "none",
+                 "at": "2026-10-16T10:30:00+00:00", "demand": demand}
+        value = dict(entry, accounts={"k-none": entry}, sessions={"s1": "k-none"})
+        return sources.session_band({"path": "/state/band.json", "value": value}, "s1")
+
+    def test_each_old_demand_shape_loads_without_it(self):
+        want = {"path": "/state/band.json", "resets_at": sources.parse_iso(self.WEEK), "window": "none", "p7": 62.0}
+        for demand in self.OLD:
+            self.assertEqual(self.read(demand), want, demand)
+
+
 if __name__ == "__main__":
     unittest.main()

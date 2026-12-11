@@ -39,7 +39,6 @@ S2 = "S2"
 ASK = "/decisions:ask"
 LOOP_CUT = 120
 WHY_CUT = 80
-DAY = 24 * 3600
 
 # The verdicts by name, in the table's order; the report's urgency follows it.
 ORDER = ("gone", "limited", "stuck", "waiting on you", "waiting on a helper", "idle", "busy", "unknown")
@@ -75,11 +74,6 @@ def hhmm(epoch, form="%H:%M"):
         return time.strftime(form, time.localtime(epoch))
     except (ValueError, OverflowError, OSError):
         return "?"
-
-
-def day_hhmm(epoch):
-    """The local `Ddd HH:MM` of an epoch: English names, since nothing here sets the locale."""
-    return hhmm(epoch, "%a %H:%M")
 
 
 def age(now, epoch):
@@ -619,27 +613,13 @@ def no_window(band):
     return bool(band) and band.get("window") == NO_WINDOW
 
 
-def band_part(band, now):
-    """`band best to 20:00` from a `none` entry's `demand`, `Sun 20:00` past 24 h of the band's own write;
-    None with no band or one whose end has passed, as the session line reads it."""
-    demand = band.get("demand")
-    if not demand or demand["until"] <= now:
-        return None
-    until = demand["until"]
-    base = band.get("at") if band.get("at") is not None else now
-    return "band %s to %s" % (demand["band"], hhmm(until) if until - base <= DAY else day_hhmm(until))
-
-
 def week_ev(band, now):
-    """A `none` band's evidence against the week: the reset, the seven-day figure and the band."""
+    """A `none` band's evidence against the week: the reset and the seven-day figure."""
     parts = []
     if band.get("resets_at"):
         parts.append("week resets %s" % hhmm(band["resets_at"]))
     if band.get("p7") is not None:
         parts.append("7d %.0f%%" % band["p7"])
-    part = band_part(band, now)
-    if part:
-        parts.append(part)
     return [_ev(band["path"], ", ".join(parts))] if parts else []
 
 
@@ -1512,9 +1492,6 @@ def moves(session, verdict, name=None, now=None):
         else:
             reset = "the reset (week resets %s)" % hhmm(band["resets_at"]) if band.get("resets_at") else "the week's reset"
             text = "%s hit %s; it waits on %s or a model switch" % (name, why, reset)
-            part = band_part(band, now)
-            if part:
-                text += "; " + part
     elif v == "waiting on you":
         if why.startswith(SELECTOR):
             text = "%s: %s; answer it in its terminal" % (name, why)
