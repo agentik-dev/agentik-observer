@@ -8,7 +8,7 @@ package: the child-process module, a write-mode open, `os.open` and
 `os.replace` appear in this file alone.
 
 `run` refuses any program but `ps`, `git`, `agentik-agents`, `lsof`,
-`agentik-harness`, `agy` and `df`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
+`agentik-harness`, `agy`, `df` and `agentik-spec`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
 `--no-optional-locks` before it and `--porcelain` after it), `worktree list` and
 `rev-parse`, each with the options listed below; before the verb only `-C <dir>`,
 `--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program; and
@@ -16,7 +16,10 @@ every git child runs with `core.fsmonitor` set false in its environment
 (`GIT_ENV`), so a watched repo's config cannot start its fsmonitor program. Of
 the remaining programs it allows only the exact read/usage argv forms `sources`
 runs (`ALLOWED_ARGV`): an extra, missing or reordered argument is refused,
-`MINUTES` stands for a count of minutes, and `PIDS` for one or more PIDs. A child gets no stdin and a timeout;
+`MINUTES` stands for a count of minutes, `PIDS` for one or more PIDs, `MOUNT` for an
+absolute mount path and `DIR` for an absolute folder with no control character. Of
+`agentik-spec` it allows two reads that write nothing, `agentik-spec status --check
+--json --repo <dir>` and `agentik-spec status --json --repo <dir>`. A child gets no stdin and a timeout;
 on the timeout `subprocess` ends that child, the one signal this package ever
 causes, and only to a child it started.
 
@@ -26,12 +29,13 @@ worktree, or another tool's state root.
 """
 import collections
 import os
+import re
 import subprocess
 import tempfile
 
 from observer import roots
 
-PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy", "df")
+PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy", "df", "agentik-spec")
 TIMEOUT = 20
 TAIL_CAP = 65536
 HEAD_CAP = 32768
@@ -54,6 +58,9 @@ WORKTREE_LIST_OPTIONS = ("--porcelain", "-z", "-v", "--verbose")
 MINUTES = "<minutes>"
 PIDS = "<pids>"
 MOUNT = "<mount>"
+DIR = "<dir>"
+# a control character: C0, DEL and C1
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
 ALLOWED_ARGV = {
     "ps": [["ps", "-axo", "pid,ppid,etime,command"], ["ps", "-axo", "pid,tty"],
            ["ps", "-axo", "pid,ppid,%cpu,comm"]],
@@ -62,6 +69,8 @@ ALLOWED_ARGV = {
     "agentik-harness": [["agentik-harness", "band", "--refresh", "--json"]],
     "agy": [["agy", "usage", "--json"]],
     "df": [["df", "-Pk", MOUNT]],
+    "agentik-spec": [["agentik-spec", "status", "--check", "--json", "--repo", DIR],
+                     ["agentik-spec", "status", "--json", "--repo", DIR]],
 }
 # a git child's config from the environment, over every config file: no fsmonitor program, no
 # signature display (which would start the gpg program a repo's config names), and a gpg
@@ -114,6 +123,11 @@ def _valid_mount(text):
     return bool(text) and text.startswith("/") and "\x00" not in text
 
 
+def valid_dir(text):
+    """Whether `text` is an absolute folder path with no control character (`DIR`)."""
+    return bool(text) and text.startswith("/") and not CONTROL.search(text)
+
+
 def _fits(argv, form):
     """Whether the argv is the form word for word, `MINUTES` digits and `PIDS` comma-separated PIDs."""
     if len(argv) != len(form):
@@ -127,6 +141,9 @@ def _fits(argv, form):
                 return False
         elif want == MOUNT:
             if not _valid_mount(arg):
+                return False
+        elif want == DIR:
+            if not valid_dir(arg):
                 return False
         elif arg != want:
             return False

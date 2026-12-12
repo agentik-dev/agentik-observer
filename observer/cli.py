@@ -25,6 +25,7 @@ from observer.agentik_term import term
 PROG = "agentik-observer"
 VERBS = ("status", "report", "watch", "inspect", "findings", "doctor")
 AGENTS = "agentik-agents"
+SPEC = "agentik-spec"
 _COMMAND_OPENINGS = ("agentik-observer ", "agentik ")
 
 
@@ -268,6 +269,7 @@ def doctor_facts():
     harness = _read_root(roots.resolve_harness(), "sessions")
     observer_path, observer_how = roots.resolve_observer()
     agents = shutil.which(AGENTS)
+    spec = shutil.which(SPEC)
     config = config_path()
     return {
         "version": __version__,
@@ -279,6 +281,7 @@ def doctor_facts():
                      "exists": os.path.isdir(observer_path),
                      "writable": _creatable(observer_path)},
         "agents": {"name": AGENTS, "on_path": agents is not None, "path": agents},
+        "spec": {"name": SPEC, "on_path": spec is not None, "path": spec},
         "config": {"path": config, "exists": os.path.isfile(config)},
     }
 
@@ -313,6 +316,7 @@ def doctor_checks(facts):
     relay = facts["relay"]
     obs = facts["observer"]
     agents = facts["agents"]
+    spec = facts.get("spec") or {"name": SPEC, "on_path": False, "path": None}
     config = facts["config"]
 
     def _primary_state(root_facts, other_readable):
@@ -342,6 +346,9 @@ def doctor_checks(facts):
         (agents_outcome, "agents",
          "on PATH" if agents["on_path"] else "not on PATH: helpers as a count",
          agents["path"] or agents["name"]),
+        ("ok" if spec["on_path"] else "note", "spec",
+         "on PATH" if spec["on_path"] else "not on PATH: no requirements moves",
+         spec["path"] or spec["name"]),
         (cfg_outcome, "config",
          "present, read in a later slice" if config["exists"] else "absent: the defaults",
          config["path"]),
@@ -387,7 +394,8 @@ def doctor(args):
     t = getattr(args, "term", None) or make_term(args=args)
     mode = getattr(args, "mode", None) or resolve_mode(args=args)
     if args.json:
-        t.json(facts)
+        # the spec row is the table's alone: the JSON keeps its keys (packet ob8-spec-moves R6)
+        t.json({k: v for k, v in facts.items() if k != "spec"})
     else:
         t.verbatim(doctor_table(facts, mode=mode))
     if code != term.EXIT_OK:
@@ -455,8 +463,9 @@ def _ps_text(args):
         raise UsageError("--ps: cannot read %s: %s" % (args.ps, exc.strerror or exc))
 
 
-def look(args, now):
-    """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable."""
+def look(args, now, spec=True):
+    """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable.
+    `spec=False` starts no `agentik-spec` read: `inspect` shows none of its moves (ob8-spec-moves R9)."""
     session_root = roots.session_root()
     harness_root = roots.harness_root()
     agents_root = roots.agents_root(getattr(args, "agents_root", None))
@@ -521,10 +530,24 @@ def look(args, now):
                                     observer_root=roots.observer_root(),
                                     agents_root=agents_root, agents_data=agents)
     meta["resources"] = resources.snapshot(now, sessions=sessions, allow_bg=False) if args.ps is None else None
+    meta["spec"] = sources.spec_reads(_checkouts(sessions, verdicts)) if args.ps is None and spec else None
     return sessions, verdicts, meta
 
 
-def _moves(live, verdicts, now=None, copy_safe=False):
+def _checkouts(sessions, verdicts):
+    """`(top, name)` of each distinct checkout of a live top-level session, in the sessions' order."""
+    live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    top_live, _kids, _counts = report.hierarchy(live, verdicts)
+    out, seen = [], set()
+    for s in top_live:
+        top = s.get("repo")
+        if isinstance(top, str) and top.startswith("/") and top not in seen:
+            seen.add(top)
+            out.append((top, s.get("repo_name") or os.path.basename(top)))
+    return out
+
+
+def _moves(live, verdicts, now=None, copy_safe=False, spec=None):
     top_live, _kids, _counts = report.hierarchy(live, verdicts)
     top_names = report.names(top_live)
     all_names = report.names(live)
@@ -532,7 +555,7 @@ def _moves(live, verdicts, now=None, copy_safe=False):
     for s in live:
         label = top_names.get(s["sid"]) or all_names.get(s["sid"])
         out.extend(verdict.moves(s, verdicts[s["sid"]], label, now))
-    return out + verdict.question_moves(top_live, copy_safe=copy_safe)
+    return out + verdict.question_moves(top_live, copy_safe=copy_safe) + verdict.spec_moves(spec)
 
 
 def footer(live, sessions, now, meta):
@@ -568,7 +591,7 @@ def status(args):
         shown, verdicts, all_sessions=sessions, show_all=args.all,
     )
     if args.json:
-        all_moves = _moves(live, verdicts, now) + resources.resource_moves(meta.get("resources"))
+        all_moves = _moves(live, verdicts, now, spec=meta.get("spec")) + resources.resource_moves(meta.get("resources"))
         out = {"now": sources.iso(now),
                "quotas": meta.get("quotas") or [],
                "resources": meta.get("resources"),
@@ -620,7 +643,7 @@ def report_verb(args):
                 logs[key] = sources.git_log_since(s["repo"], s["since"])
             s["commits"] = logs[key]
     since = override if override is not None else last.get("at")
-    moves = _moves(live, verdicts, now)
+    moves = _moves(live, verdicts, now, spec=meta.get("spec"))
     tools = record.sightings(live, verdicts, now)
     quotas = meta.get("quotas") or ()
     if args.json:
@@ -678,7 +701,7 @@ def inspect_cmd(args):
         return term.EXIT_USAGE
     try:
         now = parse_now(args.now)
-        seen = look(args, now)
+        seen = look(args, now, spec=False)
     except UsageError as exc:
         refusal(label="usage", state=str(exc), fix="agentik-observer inspect --help", args=args, t=t)
         return term.EXIT_USAGE

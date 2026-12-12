@@ -159,7 +159,7 @@ The config is `${XDG_CONFIG_HOME:-~/.config}/agentik/observer/config.yaml`; this
 ## The guard
 
 The safety contract is code in `observer/guard.py`, and two tests hold it there: a grep of the package and a walk of every other module's syntax tree.
-`guard.run` is the only path to a child process: `ps`, `lsof` (`-a -p <pids> -d cwd -Fn`), `git` (`log`, `status` with `--no-optional-locks` and `--porcelain`, `worktree list`, `rev-parse`; no `-c`), `agentik-agents status`, and non-blocking `agentik-harness band --refresh --json` / `agy usage --json` quota refreshes during `watch`, anything else refused before it starts.
+`guard.run` is the only path to a child process: `ps`, `lsof` (`-a -p <pids> -d cwd -Fn`), `git` (`log`, `status` with `--no-optional-locks` and `--porcelain`, `worktree list`, `rev-parse`; no `-c`), `agentik-agents status`, and non-blocking `agentik-harness band --refresh --json` / `agy usage --json` quota refreshes during `watch`, and the spec tool's two reads of a live session's checkout, `agentik-spec status --check --json --repo <dir>` and `agentik-spec status --json --repo <dir>` (an absolute folder), anything else refused before it starts.
 `guard.write` is the only path to a write: inside the observer's own state root, a symlink that leads out refused, written to a temporary file and moved into place with `os.replace`.
 `guard.read_tail` reads at most the last 64 KiB of a transcript.
 Never `claude`, never a relay binary, never `tmux`, never a signal, never a write in a repo, a worktree or another tool's state root.

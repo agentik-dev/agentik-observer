@@ -241,7 +241,10 @@ class TestRun(unittest.TestCase):
 
     def test_the_table_holds_exactly_the_forms_sources_runs(self):
         self.assertEqual(sorted(guard.ALLOWED_ARGV),
-                         ["agentik-agents", "agentik-harness", "agy", "df", "lsof", "ps"])
+                         ["agentik-agents", "agentik-harness", "agentik-spec", "agy", "df", "lsof", "ps"])
+        self.assertEqual(guard.ALLOWED_ARGV["agentik-spec"],
+                         [["agentik-spec", "status", "--check", "--json", "--repo", guard.DIR],
+                          ["agentik-spec", "status", "--json", "--repo", guard.DIR]])
         self.assertEqual(guard.ALLOWED_ARGV["df"], [["df", "-Pk", guard.MOUNT]])
         self.assertEqual(guard.ALLOWED_ARGV["ps"], [readers.PS_ARGV, readers.PS_TTY_ARGV, readers.PS_CPU_ARGV])
         self.assertEqual(guard.ALLOWED_ARGV["agentik-harness"], [readers.HARNESS_REFRESH_ARGV])

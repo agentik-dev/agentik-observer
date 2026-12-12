@@ -204,7 +204,7 @@ def compact_glyph_summary(sessions, verdict_by_sid, moves=(), unicode_ok=True):
     stuck = sum(1 for s in sessions if verdict_by_sid[s["sid"]].name == "stuck")
     wait_you = sum(1 for s in sessions if verdict_by_sid[s["sid"]].name == "waiting on you")
     wait_helper = sum(1 for s in sessions if verdict_by_sid[s["sid"]].name == "waiting on a helper")
-    questions = open_questions(sessions)
+    questions = open_questions(sessions) + spec_questions(moves)
     if questions == 0 and moves:
         questions = sum(1 for m in moves if m.get("rank") == verdicts.RANK["question"]
                         and not str(m.get("repo") or "").startswith("disk"))
@@ -241,10 +241,17 @@ def open_questions(sessions):
     return n
 
 
+def spec_questions(moves):
+    """The spec tool's moves among the moves: each question-rank move with no sid that is no
+    question move, counted as an open question is (packet ob8-spec-moves R5a)."""
+    return sum(1 for m in moves or () if verdicts.is_spec_move(m)
+               and m.get("rank") == verdicts.RANK["question"] and not m.get("sid"))
+
+
 def band_line(sessions, verdict_by_sid, moves):
     """The band's text after `Observer: ` (band-r1 §1): the sessions, the owner's ranks (stuck, limited,
-    waiting on you), the open questions, and `first:` the session or repo of the first You line;
-    `N sessions; nothing waits on you` when none of those holds. Pure."""
+    waiting on you), the open questions with the spec tool's moves (R5a), and `first:` the session or
+    repo of the first You line; `N sessions; nothing waits on you` when none of those holds. Pure."""
     text = "%d session%s" % (len(sessions), "" if len(sessions) == 1 else "s")
     counts = {}
     for s in sessions:
@@ -252,7 +259,7 @@ def band_line(sessions, verdict_by_sid, moves):
         if name in BAND_RANKS:
             counts[name] = counts.get(name, 0) + 1
     parts = [_phrase(name, counts[name]) for name in BAND_RANKS if counts.get(name)]
-    questions = open_questions(sessions)
+    questions = open_questions(sessions) + spec_questions(moves)
     if questions:
         parts.append("%d open question%s" % (questions, "" if questions == 1 else "s"))
     if not parts:
