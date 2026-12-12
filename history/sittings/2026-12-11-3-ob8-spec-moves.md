@@ -14,14 +14,14 @@
 - [x] R9 a key through `term.clean`, a key or path it would change never pasted; `look(spec=False)` from `inspect`; A16 red at 5274843 (3 tests), then 22 of 22 green under 3.9 and 3.12.7
 - [x] A2's test reads the paste in `report --json` and pins `status --json` with no paste (landed in the R5a commit, with A9's lines)
 - [x] four wish-list rows for review 1's N2, N3, N6, N7 after the last row, S4 each; no code
-- [ ] R10 version 0.11.1, alone in the last commit
+- [x] R10 version 0.11.1, alone in the commit after this one (so this page names it here); HANDOFF row 6 names 0.11.1
 - [ ] gate: `make check` queued last
 
 ## Handover
-- none yet
+- the version commit is last, so this page's gate line and exit stay open in the branch; the gate's id is in the round's record
 
 ## Next act
-The version 0.11.1 alone, then the gates and `make check` queued.
+The gates after the version commit: doclint, hygiene, `plugin-version-check`, then `make check` queued once through the gate; its id goes in the hand-back.
 
 ## Choices
 - a spec move is a `verdict.SpecMove`, a dict subclass: the JSON bytes of a move stay R3's, and a resource move (rank 3, no sid) stays out of the count, so R7 holds
@@ -30,4 +30,4 @@ The version 0.11.1 alone, then the gates and `make check` queued.
 - a key shown is `term.clean`'s text stripped, so a trailing line break leaves no double space; a paste needs `term.clean(x) == x` of its key and path, so a direction or zero-width character also gives `status --check`
 
 ## Exit
-- open
+- every item built; the check queued after the version commit (its id in the round's record)
