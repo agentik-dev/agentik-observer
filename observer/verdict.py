@@ -19,6 +19,7 @@ import re
 import shlex
 import time
 
+from observer.guard import CONTROL
 from observer.sources import CALL_BAND, CLAUDE_VALUED, NO_WINDOW, SID, SUCCESSOR_SETTLE, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
@@ -1545,6 +1546,73 @@ def question_moves(sessions, copy_safe=False):
             out.append(_move(RANK["question"], None, rname,
                              "%s has open question %s%s; %s in %s" % (rname, qs[0], more, ASK, rname), ASK))
     return out
+
+
+SPEC_MOVES = 6
+
+
+def _plural(n, word, words):
+    return "%d %s" % (n, word if n == 1 else words)
+
+
+def _spec_number(value):
+    """A revision as the tool wrote it, a whole float without its `.0`."""
+    return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+
+
+def spec_moves(reads):
+    """The spec tool's answers as moves, rank `question`, no sid (packet ob8-spec-moves R3, R4).
+
+    `reads` is `sources.spec_reads`'s list. Per checkout: each waiting revision, each key's held
+    ids and open proposals, then its unreadable files. A move whose kind, key, revision and counts
+    equal an earlier one's is left out; past 6, one move counts the rest. A key is cut with its
+    control characters removed; a key or path that holds one is never pasted.
+    """
+    found, seen = [], set()
+
+    def add(ident, name, text, paste):
+        if ident not in seen:
+            seen.add(ident)
+            found.append(_move(RANK["question"], None, name, text, paste))
+
+    for read in reads or ():
+        top, name = read["top"], read["repo"]
+        cd = "cd %s && " % shlex.quote(top)
+        safe = cd + "agentik spec status --check"
+        check = read.get("check") or {}
+        status = read.get("status") or {}
+        for w in check.get("waiting", ()):
+            key, path = w["key"], w["path"]
+            clean = not (CONTROL.search(key) or CONTROL.search(path))
+            add(("waiting", key, w["revision"]), name,
+                "%s  requirements %s revision %s waits for its intake" % (
+                    name, cut(CONTROL.sub("", key)), _spec_number(w["revision"])),
+                "agentik spec intake %s" % shlex.quote(path) if clean else safe)
+        for k in status.get("keys", ()):
+            key = k["key"]
+            shown = cut(CONTROL.sub("", key))
+            paste = cd + "agentik spec status %s" % shlex.quote(key) if not CONTROL.search(key) else safe
+            held = k["counts"].get("held")
+            if isinstance(held, int) and not isinstance(held, bool) and held > 0:
+                add(("held", key, k.get("revision"), held), name,
+                    "%s  requirements %s: %d held by an open question" % (name, shown, held), paste)
+            props = k["proposals"]
+            if props:
+                stale = sum(1 for p in props if isinstance(p, dict) and p.get("stale") is True)
+                add(("proposals", key, k.get("revision"), len(props), stale), name,
+                    "%s  requirements %s: %s%s" % (name, shown, _plural(len(props), "open proposal", "open proposals"),
+                                                   " (%d stale)" % stale if stale else ""), paste)
+        unreadable = check.get("unreadable") or []
+        if unreadable:
+            add(("unreadable", len(unreadable)), name,
+                "%s  %s cannot be read" % (name, _plural(len(unreadable), "requirements file", "requirements files")),
+                safe)
+    if len(found) > SPEC_MOVES:
+        rest = len(found) - SPEC_MOVES
+        found = found[:SPEC_MOVES] + [_move(RANK["question"], None, "requirements",
+                                            "requirements  %s" % _plural(rest, "more move", "more moves"),
+                                            "agentik spec status")]
+    return found
 
 
 def is_live(verdict):

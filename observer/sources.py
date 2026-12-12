@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import time
 
 from observer import guard, roots
 
@@ -34,6 +35,15 @@ AGY_USAGE_ARGV = ["agy", "usage", "--json"]
 LSOF_TIMEOUT = 0.5
 USAGE_REFRESH_TIMEOUT = 8
 SEVEN_DAYS_SECONDS = 7 * 86400
+# the spec tool's two reads of a checkout, each `--repo <top>` (packet ob8-spec-moves R2)
+SPEC = "agentik-spec"
+SPEC_CHECK_ARGV = [SPEC, "status", "--check", "--json", "--repo"]
+SPEC_STATUS_ARGV = [SPEC, "status", "--json", "--repo"]
+SPEC_CHECK_SCHEMA = "agentik.spec.status-check/1"
+SPEC_STATUS_SCHEMA = "agentik.spec.status/1"
+SPEC_TIMEOUT = 2
+SPEC_LOOK_S = 4
+SPEC_CHECKOUTS = 12
 
 # claude's options that take the next word as their value; any other option is a flag
 CLAUDE_VALUED = ("--session-id", "--resume", "-r", "--model", "--permission-mode", "--settings",
@@ -1321,6 +1331,68 @@ def agy_usage(harness_root, observer_root=None):
     return {"path": path, "mtime": mtime, "buckets": buckets,
             "used_5h": default["used_5h"], "used_7d": default["used_7d"],
             "reset_5h": default["reset_5h"], "reset_7d": default["reset_7d"]}
+
+
+def spec_reads(checkouts, clock=time.monotonic):
+    """The spec tool's two reads of each checkout `(top, name)`, in the order given (packet ob8 R2).
+
+    `[{"top", "repo", "check", "status"}]`, `check` and `status` each the answer's JSON object, or
+    None where the read timed out, exited non-zero, printed no JSON object, named another schema or
+    failed a pin. Each read has a 2 s wall; at most 12 checkouts, and none is started once 4 s have
+    gone to these reads. Exit 127 from the first child ends the reads: the tool is not on PATH.
+    """
+    out, spent, first = [], 0.0, True
+    for top, name in checkouts[:SPEC_CHECKOUTS]:
+        if spent >= SPEC_LOOK_S:
+            break
+        if not guard.valid_dir(top):
+            continue
+        start = clock()
+        check = guard.run(SPEC_CHECK_ARGV + [top], timeout=SPEC_TIMEOUT)
+        if first and check.code == 127:
+            break
+        first = False
+        status = guard.run(SPEC_STATUS_ARGV + [top], timeout=SPEC_TIMEOUT)
+        spent += clock() - start
+        out.append({"top": top, "repo": name,
+                    "check": _spec_answer(check, SPEC_CHECK_SCHEMA, _spec_check_pins),
+                    "status": _spec_answer(status, SPEC_STATUS_SCHEMA, _spec_status_pins)})
+    return out
+
+
+def _spec_answer(res, schema, pins):
+    """The answer's JSON object when the read exited 0 with the schema and its pins; else None."""
+    if res.code != 0:
+        return None
+    try:
+        doc = json.loads(res.out)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or doc.get("schema") != schema or not pins(doc):
+        return None
+    return doc
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _spec_check_pins(doc):
+    """`waiting` and `unreadable` lists; each waiting entry `key` text, `revision` a number, `path` text."""
+    waiting, unreadable = doc.get("waiting"), doc.get("unreadable")
+    if not isinstance(waiting, list) or not isinstance(unreadable, list):
+        return False
+    return all(isinstance(w, dict) and isinstance(w.get("key"), str) and _number(w.get("revision"))
+               and isinstance(w.get("path"), str) for w in waiting)
+
+
+def _spec_status_pins(doc):
+    """A `keys` list; each key `key` text, `counts` an object, `proposals` a list."""
+    keys = doc.get("keys")
+    if not isinstance(keys, list):
+        return False
+    return all(isinstance(k, dict) and isinstance(k.get("key"), str) and isinstance(k.get("counts"), dict)
+               and isinstance(k.get("proposals"), list) for k in keys)
 
 
 def refresh_agy_usage(harness_root=None):

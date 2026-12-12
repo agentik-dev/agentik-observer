@@ -879,7 +879,7 @@ def tick(args, now, previous, run=None):
     sightings = record.sightings(live, verdicts, now)
     appended = changes(previous, (lines_by_sid, sightings), top_all, now)
     record.append(appended)
-    moves = cli._moves(live, verdicts, now, copy_safe=True)
+    moves = cli._moves(live, verdicts, now, copy_safe=True, spec=meta.get("spec"))
     res_data = meta.get("resources")
     if res_data is None and getattr(args, "ps", None) is None:
         res_data = resources.snapshot(now, sessions=sessions, allow_bg=(getattr(args, "ticks", None) is None))

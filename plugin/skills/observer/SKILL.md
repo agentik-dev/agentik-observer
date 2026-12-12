@@ -39,7 +39,10 @@ file or field, and its age):
 - `unknown: <evidence>`: a state file misshapen, or no rule fired.
 
 A dirty worktree and a sitting past 80% that still acts are attributes, not
-verdicts; an open question is a move on the You line, not a verdict. "No loop armed" may be the
+verdicts; an open question is a move on the You line, not a verdict, and so are the spec tool's
+answers for a live session's checkout (`agentik-spec status`): a requirements revision waiting for
+its intake, ids held by an open question, open proposals and unreadable requirements files, at
+most six, then a count. "No loop armed" may be the
 owner typing; the observer says so rather than "stopped".
 
 ## The report
