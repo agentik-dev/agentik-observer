@@ -13,7 +13,7 @@
 - [x] R1 the guard: `agentik-spec` and its two forms, the `<dir>` placeholder (`guard.DIR`, `guard.valid_dir`, `guard.CONTROL`); `tests/test_ob8_spec_moves.py` whole, 13 of 17 red at the pin's code; `tests/test_guard.py`'s table pin gains the program; README's guard paragraph
 - [x] R2 to R6, one commit: `sources.spec_reads` and its pins, `cli._checkouts`, `meta["spec"]` where `--ps` is absent, `verdict.spec_moves`, `cli._moves(spec=)` at its three readers, `doctor`'s `spec` row; the skill's paragraph; 17 of 17 green under 3.9 and 3.12.7, the suite 458 OK under 3.9
 - [x] the five review notes as wish-list rows (rm-busy-hours-observer review 1, N1 to N5), no code; HANDOFF row 6; A6 by hand: the pin's and this branch's `status`, `status --json`, `report`, `report --json` and `watch` equal byte for byte over the fixture, with no tool and with a stub answering empty; A12 by hand: the installed tool's `waiting` holds `loans`
-- [ ] R8 version 0.11.0, alone in the last commit
+- [x] R8 version 0.11.0, alone in the commit after this one (so this page names it here)
 - [ ] gate: `make check` queued last
 
 ## Handover
@@ -22,7 +22,7 @@
 - decide, owner: coordinator (consumer: A14's file list): README.md is checked equal to `design/readme/source.md` by `design/readme/rendered.sha256`, so R1's README line also edits those two, outside may-touch
 
 ## Next act
-R8: version 0.11.0 alone in the last commit; then the gates and the check queued.
+The gates: doclint, hygiene, the version check, then `make check` queued once through the gate; its id goes in the hand-back.
 
 ## Choices
 - `status --json` keeps no paste (slice 3 ruling 2): A2's paste is read in `report --json`'s `you`
