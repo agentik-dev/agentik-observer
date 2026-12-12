@@ -463,8 +463,9 @@ def _ps_text(args):
         raise UsageError("--ps: cannot read %s: %s" % (args.ps, exc.strerror or exc))
 
 
-def look(args, now):
-    """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable."""
+def look(args, now, spec=True):
+    """One read of every source: (sessions, verdicts by sid, meta); None when no session root is readable.
+    `spec=False` starts no `agentik-spec` read: `inspect` shows none of its moves (ob8-spec-moves R9)."""
     session_root = roots.session_root()
     harness_root = roots.harness_root()
     agents_root = roots.agents_root(getattr(args, "agents_root", None))
@@ -529,7 +530,7 @@ def look(args, now):
                                     observer_root=roots.observer_root(),
                                     agents_root=agents_root, agents_data=agents)
     meta["resources"] = resources.snapshot(now, sessions=sessions, allow_bg=False) if args.ps is None else None
-    meta["spec"] = sources.spec_reads(_checkouts(sessions, verdicts)) if args.ps is None else None
+    meta["spec"] = sources.spec_reads(_checkouts(sessions, verdicts)) if args.ps is None and spec else None
     return sessions, verdicts, meta
 
 
@@ -700,7 +701,7 @@ def inspect_cmd(args):
         return term.EXIT_USAGE
     try:
         now = parse_now(args.now)
-        seen = look(args, now)
+        seen = look(args, now, spec=False)
     except UsageError as exc:
         refusal(label="usage", state=str(exc), fix="agentik-observer inspect --help", args=args, t=t)
         return term.EXIT_USAGE

@@ -19,7 +19,7 @@ import re
 import shlex
 import time
 
-from observer.guard import CONTROL
+from observer.agentik_term import term
 from observer.sources import CALL_BAND, CLAUDE_VALUED, NO_WINDOW, SID, SUCCESSOR_SETTLE, WAKE_GRACE
 
 DEFAULTS = {"quiet_minutes": 30, "wake_ceiling_minutes": 65, "horizon_hours": 6, "waiting_count": 3}
@@ -1575,10 +1575,17 @@ def spec_moves(reads):
 
     `reads` is `sources.spec_reads`'s list. Per checkout: each waiting revision, each key's held
     ids and open proposals, then its unreadable files. A move whose kind, key, revision and counts
-    equal an earlier one's is left out; past 6, one move counts the rest. A key is cut with its
-    control characters removed; a key or path that holds one is never pasted.
+    equal an earlier one's is left out; past 6, one move counts the rest. A key is shown through
+    `term.clean`, which removes a whole escape sequence and the line, direction and zero-width
+    characters, and cut (R4, R9); a key or path that `term.clean` would change is never pasted.
     """
     found, seen = [], set()
+
+    def shown(key):
+        return cut(term.clean(key).strip())
+
+    def pure(text):
+        return term.clean(text) == text
 
     def add(ident, name, text, paste):
         if ident not in seen:
@@ -1593,24 +1600,23 @@ def spec_moves(reads):
         status = read.get("status") or {}
         for w in check.get("waiting", ()):
             key, path = w["key"], w["path"]
-            clean = not (CONTROL.search(key) or CONTROL.search(path))
             add(("waiting", key, w["revision"]), name,
                 "%s  requirements %s revision %s waits for its intake" % (
-                    name, cut(CONTROL.sub("", key)), _spec_number(w["revision"])),
-                "agentik spec intake %s" % shlex.quote(path) if clean else safe)
+                    name, shown(key), _spec_number(w["revision"])),
+                "agentik spec intake %s" % shlex.quote(path) if pure(key) and pure(path) else safe)
         for k in status.get("keys", ()):
             key = k["key"]
-            shown = cut(CONTROL.sub("", key))
-            paste = cd + "agentik spec status %s" % shlex.quote(key) if not CONTROL.search(key) else safe
+            label = shown(key)
+            paste = cd + "agentik spec status %s" % shlex.quote(key) if pure(key) else safe
             held = k["counts"].get("held")
             if isinstance(held, int) and not isinstance(held, bool) and held > 0:
                 add(("held", key, k.get("revision"), held), name,
-                    "%s  requirements %s: %d held by an open question" % (name, shown, held), paste)
+                    "%s  requirements %s: %d held by an open question" % (name, label, held), paste)
             props = k["proposals"]
             if props:
                 stale = sum(1 for p in props if isinstance(p, dict) and p.get("stale") is True)
                 add(("proposals", key, k.get("revision"), len(props), stale), name,
-                    "%s  requirements %s: %s%s" % (name, shown, _plural(len(props), "open proposal", "open proposals"),
+                    "%s  requirements %s: %s%s" % (name, label, _plural(len(props), "open proposal", "open proposals"),
                                                    " (%d stale)" % stale if stale else ""), paste)
         unreadable = check.get("unreadable") or []
         if unreadable:
