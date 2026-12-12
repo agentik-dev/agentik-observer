@@ -13,7 +13,7 @@
 - [x] R5a the band's line and the glyph count each spec move as an open question (`report.spec_questions`, `verdict.SpecMove`); A15 red at 5274843 (2 tests), then green; A16's three tests and A9's new lines in the same commit, red until R9
 - [x] R9 a key through `term.clean`, a key or path it would change never pasted; `look(spec=False)` from `inspect`; A16 red at 5274843 (3 tests), then 22 of 22 green under 3.9 and 3.12.7
 - [x] A2's test reads the paste in `report --json` and pins `status --json` with no paste (landed in the R5a commit, with A9's lines)
-- [ ] four wish-list rows for review 1's N2, N3, N6, N7; no code
+- [x] four wish-list rows for review 1's N2, N3, N6, N7 after the last row, S4 each; no code
 - [ ] R10 version 0.11.1, alone in the last commit
 - [ ] gate: `make check` queued last
 
@@ -21,7 +21,7 @@
 - none yet
 
 ## Next act
-The four wish-list rows, then the version 0.11.1 alone, then the gates and `make check` queued.
+The version 0.11.1 alone, then the gates and `make check` queued.
 
 ## Choices
 - a spec move is a `verdict.SpecMove`, a dict subclass: the JSON bytes of a move stay R3's, and a resource move (rank 3, no sid) stays out of the count, so R7 holds
