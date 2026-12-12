@@ -6,7 +6,7 @@
 | starts | when agentik-spec 0.11.3 (`fx4-status-repo`: `status` takes `--repo DIR`) is installed |
 | pin | main `d087aba` (0.10.3) |
 | wall | this worktree only; no push, no install; temp HOME and temp state roots in every test; no live `~`; no real `agentik-spec` in a test, only stubs on a temp `PATH` |
-| may touch | `observer/{guard,sources,verdict,cli,watch,report}.py`, `README.md`, `plugin/commands/*.md` and `plugin/skills/observer/` where they list the moves or the programs, `pyproject.toml`, `plugin/.claude-plugin/plugin.json` and what `scripts/plugin-version-check` names, `tests/test_ob8_spec_moves.py` (new), `tests/test_guard.py` where it pins the programs, `NICE_TO_HAVE.md`, `HANDOFF.md`, this packet, `history/sittings/<date>-<n>-ob8-spec-moves.md` |
+| may touch | `observer/{guard,sources,verdict,cli,watch,report}.py`, `README.md` with `design/readme/source.md` and `design/readme/rendered.sha256`, `observer/__init__.py` and `tests/test_cli.py` for the version alone, `plugin/commands/*.md` and `plugin/skills/observer/` where they list the moves or the programs, `pyproject.toml`, `plugin/.claude-plugin/plugin.json` and what `scripts/plugin-version-check` names, `tests/test_ob8_spec_moves.py` (new), `tests/test_guard.py` where it pins the programs, `NICE_TO_HAVE.md`, `HANDOFF.md`, this packet, `history/sittings/<date>-<n>-ob8-spec-moves.md` |
 | acceptance | the table in section 3; `scripts/doclint` prints nothing; `scripts/hygiene --require-private --commits main..HEAD` exits 0 |
 | budget | one builder, about 90 tool calls |
 | verify | `make check` through the gate |
@@ -71,13 +71,17 @@
   `status`, `status --json`, `report` and the watch's screen are the pin's.
 - R8: version 0.11.0, alone in the last commit, in each place `scripts/plugin-version-check`
   names; one HANDOFF row after the highest.
+- After review 1 (B1; N1, N4, N5, N8). R5a: `report.band_line` and `compact_glyph_summary` add
+  each question-rank move with no sid that is no question move to the open questions' count,
+  and `first:` names the first of them all. R9: a key goes through `term.clean`; `inspect`
+  starts no spec read. R10: 0.11.1 in place of R8's 0.11.0.
 
 ## 3. Interfaces and acceptance
 
 | line | proof |
 |---|---|
 | A1 | `guard.check` passes both forms with an absolute folder; refuses a third form, an extra argument, a relative folder and a folder holding a newline; red at the pin |
-| A2 | a stub answering one waiting entry: `status --json`'s `moves` holds the move of R3 with its paste, rank 3; red at the pin |
+| A2 | a stub answering one waiting entry: `report --json`'s `moves` holds the move of R3 with its paste, rank 3, and `status --json`'s holds it with no paste, as every move there; red at the pin |
 | A3 | a stub answering one key with `held` 2 and three open proposals, one stale: two moves, their texts and pastes R3's |
 | A4 | the stub writes each argv it is started with to a file: after one look over two sessions of one checkout and one of another, the file holds the two forms once for each checkout, each with its `--repo` |
 | A5 | two checkouts whose stubbed answers are equal: one move of each kind, not two |
@@ -88,8 +92,10 @@
 | A10 | 9 waiting entries: 6 moves, then the move that counts 3 more |
 | A11 | with `--ps FILE`: the stub is never started |
 | A12 | by the builder, once, outside the tests: the installed `agentik-spec` (0.11.3) through `guard.run` with both forms over a temp git repo holding one ready requirements file: the first answer's `waiting` holds its key |
-| A13 | the new tests green under `/usr/bin/python3` (3.9) and under 3.12; no existing test edited but one that pins the guard's programs, named in the record |
-| A14 | `git diff --stat main..HEAD` names the may-touch files alone; 0.11.0 in the last commit |
+| A13 | the new tests green under `/usr/bin/python3` (3.9) and under 3.12; no existing test edited but one that pins the guard's programs or the version, named in the record |
+| A14 | `git diff --stat main..HEAD` names the may-touch files alone; the version alone in the last commit |
+| A15 | one spec move and no open question: the band's line says `1 open question; first: <repo>`; one open question and two spec moves: the band and the glyph count 3; red at `5274843` |
+| A16 | A9's key holds no `[31m` and a key's U+202E reaches no output; `inspect` over a stub's fixture never starts it; red at `5274843` |
 
 ## 4. Findings that name this row
 
