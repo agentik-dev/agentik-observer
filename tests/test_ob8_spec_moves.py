@@ -3,6 +3,7 @@
 A stub `agentik-spec` stands in a temp folder on the fixture's temp PATH: it appends its argv
 and its pid to files and prints the answer a test gives it. No test runs the real tool.
 """
+import collections
 import contextlib
 import json
 import os
@@ -18,6 +19,7 @@ from tests import kit
 NOW_ISO = kit.NOW_ISO
 CHECK = "agentik.spec.status-check/1"
 STATUS = "agentik.spec.status/1"
+V = collections.namedtuple("V", "name")
 STUB = r'''#!/usr/bin/python3
 import json, os, sys, time
 with open(os.environ["OB8_STUB"], encoding="utf-8") as fh:
@@ -148,10 +150,14 @@ class TestSpecMoves(SpecCase):
         self.assertEqual(len(moves), 1, moves)
         top = self.tops()[0]
         name = os.path.basename(top)
+        # `status --json` holds the move with no paste, as every move there (slice 3 ruling 2)
         self.assertEqual(moves[0], {"rank": 3, "sid": None, "repo": name,
                                     "text": "%s  requirements loans revision 1 waits for its intake" % name})
+        self.assertNotIn("paste", moves[0])
+        # its paste is read in `report --json`
         you = spec_texts(self.you())
-        self.assertEqual(you[0]["paste"], "agentik spec intake '/x/requirements/loan desk.md'")
+        self.assertEqual((you[0]["rank"], you[0]["sid"], you[0]["text"], you[0]["paste"]),
+                         (3, None, moves[0]["text"], "agentik spec intake '/x/requirements/loan desk.md'"))
 
     def test_a3_held_and_open_proposals(self):
         key = {"key": "loans", "revision": 2, "counts": {"held": 2, "ready": 1}, "ids": [], "questions": [],
@@ -238,12 +244,14 @@ class TestSpecMoves(SpecCase):
         top = [t for t in self.tops() if os.path.basename(t) != "beacon"][0]
         safe = "cd %s && agentik spec status --check" % top
         self.assertEqual([(m["text"].split("  ", 1)[1], m["paste"]) for m in you], [
-            ("requirements lo[31mans revision 1 waits for its intake", safe),
+            ("requirements loans revision 1 waits for its intake", safe),
             ("requirements plain revision 1 waits for its intake", safe),
-            ("requirements lo[31mans: 1 held by an open question", safe)])
+            ("requirements loans: 1 held by an open question", safe)])
         for text in (m["text"] for m in you):
             self.assertFalse(guard.CONTROL.search(text), text)
-        self.assertIn("lo[31mans revision 1", outs[4])
+        for out in outs:  # A16: a whole escape sequence leaves the key, not its ESC alone
+            self.assertNotIn("[31m", out)
+        self.assertIn("loans revision 1", outs[4])
         self.assertIn(safe, outs[4])
 
     def test_a10_nine_waiting_entries_are_six_moves_and_a_count(self):
@@ -267,6 +275,75 @@ class TestSpecMoves(SpecCase):
         moves = [{"rank": verdict.RANK["question"], "sid": None, "repo": "alpha",
                   "text": "alpha  requirements loans revision 1 waits for its intake", "paste": None}]
         self.assertIn("2", report.compact_glyph_summary([], {}, moves * 2, unicode_ok=False))
+
+    def test_a16_a_direction_character_in_a_key_or_path_reaches_no_output(self):
+        key, path = "lo‮ans​", "/x/re‮q .md"
+        held = {"key": key, "revision": 1, "counts": {"held": 1}, "proposals": []}
+        self.answer(check_doc([waiting(key, 1, path)]), status_doc([held]),
+                    **{"check:beacon": check_doc(), "status:beacon": status_doc()})
+        for argv in (("status",), ("status", "--json"), ("report",), ("report", "--json"),
+                     ("watch", "--ticks", "1")):
+            code, out, err = self.run_live(*(argv + ("--now", NOW_ISO)))
+            self.assertIn(code, (0, 1), (argv, err))
+            for char in ("‮", "​", " "):
+                self.assertFalse(char in out or json.dumps(char)[1:-1] in out, (argv, repr(char)))
+        you = spec_texts(self.you())
+        top = [t for t in self.tops() if os.path.basename(t) != "beacon"][0]
+        safe = "cd %s && agentik spec status --check" % top
+        self.assertEqual([(m["text"].split("  ", 1)[1], m["paste"]) for m in you], [
+            ("requirements loans revision 1 waits for its intake", safe),
+            ("requirements loans: 1 held by an open question", safe)])
+
+    def test_a16_inspect_starts_no_spec_read(self):
+        self.answer(check_doc([waiting("loans")]))
+        code, _out, err = self.run_live("inspect", "beacon", "--now", NOW_ISO)
+        self.assertIn(code, (0, 1), err)
+        self.assertEqual(self.argvs(), [])
+        self.run_live("status", "--now", NOW_ISO)  # the same fixture's look does start it
+        self.assertNotEqual(self.argvs(), [])
+
+
+class TestBandCountsSpecMoves(unittest.TestCase):
+    """A15 (R5a): a spec move counts in the band's line and the glyph as an open question does."""
+
+    @staticmethod
+    def spec(*keys):
+        from observer import verdict
+        return verdict.spec_moves([{"top": "/work/beacon", "repo": "beacon",
+                                    "check": check_doc([waiting(k) for k in keys]), "status": status_doc()}])
+
+    @staticmethod
+    def session(sid, repo, questions=None):
+        s = {"sid": sid, "repo": "/work/" + repo, "repo_name": repo}
+        if questions:
+            s["open_questions"] = list(questions)
+        return s
+
+    def test_one_spec_move_and_no_open_question(self):
+        from observer import report
+        sessions = [self.session("f1", "alpha")]
+        verdicts = {"f1": V("busy")}
+        moves = self.spec("loans")
+        self.assertEqual(report.band_line(sessions, verdicts, moves), "1 session; 1 open question; first: beacon")
+        self.assertEqual(report.compact_glyph_summary(sessions, verdicts, moves, unicode_ok=False), "o1 ?1")
+
+    def test_one_open_question_and_two_spec_moves_count_three(self):
+        from observer import report, verdict
+        sessions = [self.session("f1", "alpha", ["1. a question"])]
+        verdicts = {"f1": V("busy")}
+        moves = verdict.question_moves(sessions) + self.spec("loans", "rates")
+        self.assertEqual(report.band_line(sessions, verdicts, moves), "1 session; 3 open questions; first: alpha")
+        self.assertEqual(report.compact_glyph_summary(sessions, verdicts, moves, unicode_ok=False), "o1 ?3")
+
+    def test_no_spec_move_keeps_the_pin(self):
+        from observer import report, verdict
+        sessions = [self.session("f1", "alpha", ["1. a question"]), self.session("f2", "beacon")]
+        verdicts = {"f1": V("busy"), "f2": V("idle")}
+        moves = verdict.question_moves(sessions)
+        self.assertEqual(report.band_line(sessions, verdicts, moves), "2 sessions; 1 open question; first: alpha")
+        self.assertEqual(report.band_line(sessions, verdicts, []), "2 sessions; 1 open question")
+        self.assertEqual(report.compact_glyph_summary(sessions, verdicts, moves, unicode_ok=False), "o2 ?1")
+        self.assertEqual(report.band_line(sessions[1:], verdicts, []), "1 session; nothing waits on you")
 
 
 class TestNoTool(SpecCase):

@@ -1551,6 +1551,16 @@ def question_moves(sessions, copy_safe=False):
 SPEC_MOVES = 6
 
 
+class SpecMove(dict):
+    """A move of `spec_moves`: a plain move to every reader and in its JSON, and one the band's
+    line and the glyph count as an open question (packet ob8-spec-moves R5a)."""
+
+
+def is_spec_move(move):
+    """True for a move of `spec_moves`."""
+    return isinstance(move, SpecMove)
+
+
 def _plural(n, word, words):
     return "%d %s" % (n, word if n == 1 else words)
 
@@ -1573,7 +1583,7 @@ def spec_moves(reads):
     def add(ident, name, text, paste):
         if ident not in seen:
             seen.add(ident)
-            found.append(_move(RANK["question"], None, name, text, paste))
+            found.append(SpecMove(_move(RANK["question"], None, name, text, paste)))
 
     for read in reads or ():
         top, name = read["top"], read["repo"]
@@ -1609,9 +1619,9 @@ def spec_moves(reads):
                 safe)
     if len(found) > SPEC_MOVES:
         rest = len(found) - SPEC_MOVES
-        found = found[:SPEC_MOVES] + [_move(RANK["question"], None, "requirements",
-                                            "requirements  %s" % _plural(rest, "more move", "more moves"),
-                                            "agentik spec status")]
+        found = found[:SPEC_MOVES] + [SpecMove(_move(RANK["question"], None, "requirements",
+                                                     "requirements  %s" % _plural(rest, "more move", "more moves"),
+                                                     "agentik spec status"))]
     return found
 
 
